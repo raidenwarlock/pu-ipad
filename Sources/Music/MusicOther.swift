@@ -1,0 +1,445 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - queue
+
+struct QueueScreen: View {
+    @EnvironmentObject var player: MusicPlayer
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MusicTopBar("Queue · \(player.queue.count)")
+            if player.queue.isEmpty { EmptyNote("The queue is empty. Play a song first.") }
+            else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(player.queue.enumerated()), id: \.offset) { i, s in
+                                HStack(spacing: 12) {
+                                    Thumb(song: s, size: 48, px: 128)
+                                    RowText(title: s.title, sub: s.artist, hot: i == player.index)
+                                    Spacer()
+                                    SongMenu(song: s)
+                                    Button { player.removeAt(i) } label: {
+                                        Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44)
+                                    }
+                                }
+                                .padding(.leading, 12).padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                                .onTapGesture { player.playAt(i) }
+                                .id(i)
+                            }
+                        }
+                        .padding(.bottom, 16)
+                    }
+                    .onAppear { proxy.scrollTo(max(player.index - 2, 0), anchor: .top) }
+                }
+            }
+            MiniPlayer()
+        }
+    }
+}
+
+// MARK: - search
+
+struct SearchScreen: View {
+    let songs: [Song]
+    @State private var q = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let t = q.trimmingCharacters(in: .whitespaces)
+        let hits = t.isEmpty ? [] : songs.filter { $0.title.localizedCaseInsensitiveContains(t) || $0.artist.localizedCaseInsensitiveContains(t) || $0.album.localizedCaseInsensitiveContains(t) }
+        VStack(spacing: 0) {
+            MusicTopBar("Search")
+            TextField("Songs, artists, albums", text: $q)
+                .focused($focused).padding(12)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                .padding(.horizontal, 16)
+            if q.isEmpty || t.isEmpty { EmptyNote("Type to search your music.") }
+            else if hits.isEmpty { EmptyNote("No matches.") }
+            else { SongList(list: hits) }
+            MiniPlayer()
+        }
+        .onAppear { focused = true }
+    }
+}
+
+// MARK: - equalizer
+
+struct VSlider: View {
+    let value: Float
+    let min: Float
+    let max: Float
+    let color: Color
+    let onChange: (Float) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let r: CGFloat = 14
+            let f = CGFloat((value - min) / (max - min))
+            let ty = r + (1 - Swift.min(Swift.max(f, 0), 1)) * (geo.size.height - 2 * r)
+            ZStack {
+                Capsule().fill(Color.white.opacity(0.16)).frame(width: 6, height: geo.size.height - 2 * r)
+                Capsule().fill(color).frame(width: 6, height: Swift.max(geo.size.height - r - ty, 0))
+                    .position(x: geo.size.width / 2, y: ty + (geo.size.height - r - ty) / 2)
+                Circle().fill(color).frame(width: r * 2, height: r * 2).position(x: geo.size.width / 2, y: ty)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                let p = 1 - Swift.min(Swift.max((v.location.y - r) / (geo.size.height - 2 * r), 0), 1)
+                onChange(min + Float(p) * (max - min))
+            })
+        }
+        .frame(width: 56)
+    }
+}
+
+struct EqualizerScreen: View {
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MusicTopBar("Equalizer")
+            Menu {
+                ForEach(Array(MusicPlayer.presets.enumerated()), id: \.offset) { i, p in Button(p.0) { player.setPreset(i) } }
+            } label: {
+                Text(MusicPlayer.presets.indices.contains(player.eqPreset) ? MusicPlayer.presets[player.eqPreset].0 : "Custom")
+                    .font(.system(size: 20)).foregroundStyle(.white).frame(maxWidth: .infinity).frame(height: 56)
+                    .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color(hex: 0x5A6070), lineWidth: 1))
+            }
+            .padding(.horizontal, 24).padding(.vertical, 12)
+
+            HStack(spacing: 0) {
+                ForEach(0..<5, id: \.self) { b in
+                    VStack {
+                        Text(String(format: "%.1f", player.eqLevels[b])).font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4))
+                        VSlider(value: player.eqLevels[b], min: -12, max: 12, color: st.accentColor) { player.setBand(b, $0) }
+                            .padding(.vertical, 8)
+                        Text(MusicPlayer.eqLabels[b]).font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.horizontal, 8)
+            Divider().overlay(Color.white.opacity(0.15)).padding(.top, 12)
+            effect("Bass", value: player.bass) { player.setBass($0) }
+            effect("3D", value: player.virt) { player.setVirt($0) }
+            Spacer().frame(height: 8)
+        }
+    }
+
+    private func effect(_ label: String, value: Int, _ set: @escaping (Int) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.system(size: 15)).foregroundStyle(.white)
+                .padding(.horizontal, 14).padding(.vertical, 5)
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(hex: 0x5A6070), lineWidth: 1))
+            HStack {
+                Slider(value: Binding(get: { Double(value) }, set: { set(Int($0)) }), in: 0...100)
+                Text("\(value)").font(.system(size: 15)).foregroundStyle(Color(hex: 0xB4B9C4)).frame(width: 36)
+            }
+        }
+        .padding(.horizontal, 20).padding(.vertical, 4)
+    }
+}
+
+// MARK: - settings
+
+struct SettingsScreen: View {
+    let songs: [Song]
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var lib: MusicLibrary
+    @EnvironmentObject var ui: MusicUI
+    @State private var sheet: SettingSheet?
+    @State private var pickFolder = false
+    @State private var newSource = ""
+
+    enum SettingSheet: String, Identifiable { case folders, about, lyrics; var id: String { rawValue } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MusicTopBar("Settings")
+            ScrollView {
+                VStack(spacing: 0) {
+                    section("Look")
+                    row("Theme") {
+                        HStack(spacing: 10) {
+                            ForEach(Array(Accents.all.enumerated()), id: \.offset) { i, a in
+                                Circle().fill(a.1).frame(width: 28, height: 28)
+                                    .overlay(Circle().stroke(.white, lineWidth: st.accent == i ? 2.5 : 0))
+                                    .onTapGesture { st.accent = i }
+                            }
+                        }
+                    }
+                    row("Start screen") {
+                        Picker("", selection: $st.startScreen) {
+                            Text("Playlists").tag(0); Text("Songs").tag(1); Text("Artists").tag(2); Text("Folders").tag(3)
+                            if st.infinity { Text("∞").tag(4) }
+                        }.labelsHidden()
+                    }
+                    section("Library")
+                    row("Hide short clips") {
+                        Picker("", selection: $st.minSecs) {
+                            Text("Off").tag(0); Text("15 s").tag(15); Text("30 s").tag(30); Text("60 s").tag(60); Text("120 s").tag(120)
+                        }.labelsHidden()
+                    }
+                    tap("Choose folders") { sheet = .folders }
+                    tap("Clean names") { ui.cleanDlg = true }
+                    row("Fast-forward / rewind") {
+                        Picker("", selection: $st.ffSecs) {
+                            Text("5 s").tag(5); Text("10 s").tag(10); Text("15 s").tag(15); Text("30 s").tag(30)
+                        }.labelsHidden()
+                    }
+                    tap("Lyrics sources") { sheet = .lyrics }
+                    section("∞ gallery")
+                    row("Show the ∞ tab") { Toggle("", isOn: $st.infinity).labelsHidden() }
+                    if st.infinity {
+                        row("Display names in ∞") {
+                            Picker("", selection: $st.infinityNames) {
+                                ForEach(0..<3, id: \.self) { Text(InfinityNames.labels[$0]).tag($0) }
+                            }.labelsHidden()
+                        }
+                        row("Tiles at once: \(st.infinityDensity)") {
+                            Slider(value: Binding(get: { Double(st.infinityDensity) }, set: { st.infinityDensity = Int($0) }), in: 8...36, step: 1).frame(width: 200)
+                        }
+                        row("Use my photos for songs without art") { Toggle("", isOn: $st.useInfinityPhotos).labelsHidden() }
+                        if st.useInfinityPhotos {
+                            ForEach(Array(st.infinityFolders.enumerated()), id: \.offset) { i, d in
+                                HStack {
+                                    Text(folderName(d)).foregroundStyle(.white).lineLimit(1)
+                                    Spacer()
+                                    Button { st.infinityFolders.remove(at: i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
+                                }.padding(.horizontal, 24).padding(.vertical, 8)
+                            }
+                            tap("Add photo folder") { pickFolder = true }
+                        }
+                    }
+                    section("About")
+                    tap("About") { sheet = .about }
+                }
+            }
+            MiniPlayer()
+        }
+        .sheet(item: $sheet) { s in
+            switch s {
+            case .folders: FoldersSheet()
+            case .about: AboutSheet()
+            case .lyrics: LyricSourcesSheet()
+            }
+        }
+        .fileImporter(isPresented: $pickFolder, allowedContentTypes: [.folder]) { r in
+            if case .success(let url) = r {
+                let ok = url.startAccessingSecurityScopedResource()
+                defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                if let b = try? url.bookmarkData() { st.infinityFolders.append(b); ui.toast("Photo folder added") }
+            }
+        }
+    }
+
+    private func folderName(_ d: Data) -> String {
+        var stale = false
+        return (try? URL(resolvingBookmarkData: d, bookmarkDataIsStale: &stale))?.lastPathComponent ?? "Folder"
+    }
+    private func section(_ t: String) -> some View {
+        Text(t.uppercased()).font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 4)
+    }
+    private func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack { Text(title).font(.system(size: 17)).foregroundStyle(.white); Spacer(); content() }
+            .padding(.horizontal, 24).padding(.vertical, 10)
+    }
+    private func tap(_ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack { Text(title).font(.system(size: 17)).foregroundStyle(.white); Spacer(); Image(systemName: "chevron.right").foregroundStyle(.white.opacity(0.4)) }
+                .padding(.horizontal, 24).padding(.vertical, 12)
+        }
+    }
+}
+
+struct FoldersSheet: View {
+    @EnvironmentObject var lib: MusicLibrary
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let folders = Array(Set(lib.songs.map(\.folder))).sorted()
+        NavigationStack {
+            List {
+                Text("Untick a folder to hide its songs.").font(.footnote).foregroundStyle(.secondary)
+                ForEach(folders, id: \.self) { f in
+                    Button { st.toggleFolder(f) } label: {
+                        HStack {
+                            Image(systemName: st.excluded.contains(f) ? "square" : "checkmark.square.fill")
+                            Text(f.isEmpty ? "Music" : f)
+                            Spacer()
+                            Text("\(lib.songs.filter { $0.folder == f }.count)").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Button("Add music from Files…") { dismiss(); ui.addMusic = true }
+            }
+            .navigationTitle("Choose folders").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+struct LyricSourcesSheet: View {
+    @EnvironmentObject var st: MusicSettings
+    @Environment(\.dismiss) private var dismiss
+    @State private var url = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Text("LRCLIB is always tried first. Add your own sources as links with {title}, {artist} or {query} in them; they are tried after it.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                ForEach(st.lyricSources, id: \.self) { s in Text(s).font(.footnote) }
+                    .onDelete { st.lyricSources.remove(atOffsets: $0) }
+                HStack {
+                    TextField("https://…?q={query}", text: $url).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button("Add") { st.addLyricSource(url); url = "" }.disabled(url.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .navigationTitle("Lyrics sources").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+struct AboutSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text("A music player for the songs in this app's Music folder: queue, playlists, sleep timer, a 5-band equalizer, bass boost and 3D, synced lyrics, the turntable Now playing card and the ∞ gallery.\n\nOpen the Files app › On My iPad › probably useless › Music to add songs, or tap Add music.")
+                    .padding(20)
+            }
+            .navigationTitle("About").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+// MARK: - dialogs
+
+struct MusicDialogs: View {
+    let songs: [Song]
+    let sorted: [Song]
+    @EnvironmentObject var ui: MusicUI
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var lib: MusicLibrary
+    @State private var text = ""
+
+    var body: some View {
+        Color.clear.allowsHitTesting(false)
+            .confirmationDialog("Sort by", isPresented: $ui.sortDlg) {
+                ForEach(Array(["Title A–Z", "Title Z–A", "Artist", "Recently added", "Longest"].enumerated()), id: \.offset) { i, n in
+                    Button((st.sort == i ? "✓ " : "") + n) { st.sort = i }
+                }
+            }
+            .sheet(isPresented: $ui.cleanDlg) { CleanNamesSheet() }
+            .confirmationDialog("Sleep timer", isPresented: $ui.sleepDlg) {
+                if let at = player.sleepAt { Button("Stops in \(max(Int(at.timeIntervalSinceNow / 60) + 1, 1)) min — turn off", role: .destructive) { player.setSleep(0) } }
+                else { Button("Off") { player.setSleep(0) } }
+                ForEach([5, 10, 15, 30, 45, 60, 90, 120], id: \.self) { m in
+                    Button("\(m) minutes") { player.setSleep(m); ui.toast("Sleep timer: \(m) min") }
+                }
+            }
+            .sheet(item: $ui.addTo) { song in AddToPlaylistSheet(song: song) }
+            .alert("New playlist", isPresented: Binding(get: { ui.newPlaylistFor != nil }, set: { if !$0 { ui.newPlaylistFor = nil } })) {
+                TextField("Name", text: $text)
+                Button("Cancel", role: .cancel) { text = "" }
+                Button("Create") {
+                    if let n = st.createPlaylist(text), let s = ui.newPlaylistFor?.song { st.addToPlaylist(n, s.id); ui.toast("Added to \(n)") }
+                    text = ""
+                }
+            }
+            .alert("Delete this song?", isPresented: Binding(get: { ui.deleteAsk != nil }, set: { if !$0 { ui.deleteAsk = nil } })) {
+                Button("Cancel", role: .cancel) {}
+                Button("Delete", role: .destructive) { if let s = ui.deleteAsk { deleteWithUndo(s) } }
+            } message: { Text("\(ui.deleteAsk?.title ?? "")\nThe file is removed from the iPad.") }
+            .alert("Rename", isPresented: Binding(get: { ui.renameAsk != nil }, set: { if !$0 { ui.renameAsk = nil } })) {
+                TextField("Name", text: $text)
+                Button("Cancel", role: .cancel) { text = "" }
+                Button("Save") {
+                    if let s = ui.renameAsk { TitleCleaner.rename(s, to: text); lib.refreshNames() }
+                    text = ""
+                }
+            } message: { Text("Only changes how the name is shown here. The file isn't touched.") }
+            .onChange(of: ui.renameAsk) { _, s in if let s { text = s.title } }
+            .onChange(of: ui.newPlaylistFor?.id) { _, _ in text = "" }
+    }
+
+    /// The song leaves the lists now; the file goes when the 5 seconds are up.
+    private func deleteWithUndo(_ s: Song) {
+        lib.hidden.insert(s.id)
+        if player.current?.id == s.id { player.next(); if player.current?.id == s.id { player.stopAll() } }
+        ui.postUndo("Deleted", undo: { lib.hidden.remove(s.id) }, commit: {
+            player.removeSong(id: s.id); st.forgetSong(s.id); lib.delete(s)
+        })
+    }
+}
+
+struct AddToPlaylistSheet: View {
+    let song: Song
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button("New playlist…") { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { ui.newPlaylistFor = .init(song: song) } }
+                ForEach([FAVOURITES] + st.playlists.keys.filter { $0 != FAVOURITES }.sorted(), id: \.self) { n in
+                    Button { st.addToPlaylist(n, song.id); ui.toast("Added to \(n)"); dismiss() } label: {
+                        HStack { Image(systemName: n == FAVOURITES ? "heart" : "list.bullet"); Text(n) }
+                    }
+                }
+            }
+            .navigationTitle("Add to playlist").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Cancel") { dismiss() } }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+struct CleanNamesSheet: View {
+    @EnvironmentObject var lib: MusicLibrary
+    @EnvironmentObject var ui: MusicUI
+    @Environment(\.dismiss) private var dismiss
+    @State private var changes: [TitleCleaner.Change] = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Text("Tidies download leftovers such as “(Official Video)” or “[Lyrics]” from song names. Only how a name is shown changes; your files and tags are never touched.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if changes.isEmpty { Text("Nothing to clean.").foregroundStyle(.secondary) }
+                ForEach(changes) { c in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(c.from).font(.footnote).strikethrough().foregroundStyle(.secondary)
+                        Text(c.to)
+                    }
+                }
+                if !changes.isEmpty {
+                    Button("Clean \(changes.count) name\(changes.count == 1 ? "" : "s")") {
+                        TitleCleaner.apply(changes); lib.refreshNames(); ui.toast("Names cleaned"); dismiss()
+                    }
+                }
+                if TitleCleaner.count > 0 {
+                    Button("Restore originals (\(TitleCleaner.count))", role: .destructive) {
+                        TitleCleaner.restoreAll(); lib.refreshNames(); ui.toast("Names restored"); dismiss()
+                    }
+                }
+            }
+            .navigationTitle("Clean names").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Close") { dismiss() } }
+            .onAppear { changes = TitleCleaner.plan(lib.songs) }
+        }
+    }
+}

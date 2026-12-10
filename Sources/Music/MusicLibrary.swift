@@ -1,0 +1,284 @@
+import SwiftUI
+import AVFoundation
+import ImageIO
+import UIKit
+
+/// Scans Documents/Music (including sub-folders) and reads tags with AVFoundation.
+@MainActor
+final class MusicLibrary: ObservableObject {
+    @Published var songs: [Song] = []
+    @Published var scanned = false
+    @Published var hidden: Set<Int64> = []        // deleted with "undo" pending
+    @Published var nameRevision = 0               // bumped when shown names change (rename / clean)
+    func refreshNames() { nameRevision += 1 }
+
+    nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "flac", "alac", "mp4"]
+    nonisolated static var root: URL { Library.folder("Music") }
+
+    private struct Meta: Codable { var title: String; var artist: String; var album: String; var duration: Double; var mtime: Double }
+    private var cache: [Int64: Meta] = [:]
+    private var cacheURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("music_meta.json")
+    }
+
+    init() {
+        if let d = try? Data(contentsOf: cacheURL),
+           let m = try? JSONDecoder().decode([Int64: Meta].self, from: d) { cache = m }
+    }
+
+    var visible: [Song] { songs.filter { !hidden.contains($0.id) } }
+
+    func add(_ urls: [URL]) {
+        for src in urls {
+            let ok = src.startAccessingSecurityScopedResource()
+            defer { if ok { src.stopAccessingSecurityScopedResource() } }
+            var dest = Self.root.appendingPathComponent(src.lastPathComponent)
+            var n = 1
+            while FileManager.default.fileExists(atPath: dest.path) {
+                dest = Self.root.appendingPathComponent("\(src.deletingPathExtension().lastPathComponent) (\(n)).\(src.pathExtension)")
+                n += 1
+            }
+            try? FileManager.default.copyItem(at: src, to: dest)
+        }
+        reload()
+    }
+
+    func reload() {
+        let rootURL = Self.root
+        let known = cache
+        Task {
+            let found: [(URL, String, Date, Double)] = await Task.detached(priority: .userInitiated) {
+                var out: [(URL, String, Date, Double)] = []
+                let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
+                guard let en = FileManager.default.enumerator(at: rootURL, includingPropertiesForKeys: keys,
+                                                              options: [.skipsHiddenFiles]) else { return out }
+                while let url = en.nextObject() as? URL {
+                    guard MusicLibrary.exts.contains(url.pathExtension.lowercased()) else { continue }
+                    let v = try? url.resourceValues(forKeys: Set(keys))
+                    guard v?.isRegularFile == true else { continue }
+                    let m = v?.contentModificationDate ?? Date()
+                    let rel = url.path.replacingOccurrences(of: rootURL.path + "/", with: "")
+                    out.append((url, rel, m, m.timeIntervalSince1970))
+                }
+                return out
+            }.value
+
+            // first pass: show everything straight away, with cached tags where we have them
+            var list: [Song] = found.map { (url, rel, date, mt) in
+                let id = stableId(rel)
+                let folder = (rel as NSString).deletingLastPathComponent
+                if let m = known[id], m.mtime == mt {
+                    return Song(id: id, title: m.title, artist: m.artist, album: m.album, duration: m.duration, url: url, added: date, folder: folder)
+                }
+                return Song(id: id, title: url.deletingPathExtension().lastPathComponent, artist: "Unknown artist",
+                            album: "", duration: 0, url: url, added: date, folder: folder)
+            }
+            self.songs = list
+            self.scanned = true
+
+            // second pass: read tags for files we haven't seen before
+            var changed = false
+            for (i, s) in list.enumerated() {
+                let mt = found[i].3
+                if let m = known[s.id], m.mtime == mt { continue }
+                let meta = await Self.readTags(s.url)
+                var s2 = s
+                if let t = meta.title, !t.isEmpty { s2.title = t }
+                if let a = meta.artist, !a.isEmpty { s2.artist = a }
+                if let al = meta.album { s2.album = al }
+                s2.duration = meta.duration
+                list[i] = s2
+                self.cache[s.id] = Meta(title: s2.title, artist: s2.artist, album: s2.album, duration: s2.duration, mtime: mt)
+                changed = true
+                if i % 25 == 24 { self.songs = list }
+            }
+            if changed {
+                self.songs = list
+                if let d = try? JSONEncoder().encode(self.cache) { try? d.write(to: self.cacheURL, options: .atomic) }
+            }
+        }
+    }
+
+    nonisolated static func readTags(_ url: URL) async -> (title: String?, artist: String?, album: String?, duration: Double) {
+        let asset = AVURLAsset(url: url)
+        var title: String?, artist: String?, album: String?
+        var dur = 0.0
+        if let d = try? await asset.load(.duration), d.isNumeric { dur = d.seconds }
+        if let items = try? await asset.load(.commonMetadata) {
+            func str(_ id: AVMetadataIdentifier) async -> String? {
+                guard let it = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: id).first else { return nil }
+                return try? await it.load(.stringValue)
+            }
+            title = await str(.commonIdentifierTitle)
+            artist = await str(.commonIdentifierArtist)
+            album = await str(.commonIdentifierAlbumName)
+        }
+        return (title, artist, album, dur)
+    }
+
+    func delete(_ s: Song) {
+        try? FileManager.default.removeItem(at: s.url)
+        songs.removeAll { $0.id == s.id }
+        hidden.remove(s.id)
+        cache[s.id] = nil
+    }
+}
+
+// MARK: - artwork
+
+final class ArtStore: @unchecked Sendable {
+    static let shared = ArtStore()
+    private let cache = NSCache<NSString, UIImage>()
+    private let lock = NSLock()
+    private var none = Set<Int64>()
+
+    init() { cache.countLimit = 400 }
+
+    private func k(_ s: Song, _ px: Int) -> NSString { "\(s.id)@\(px)" as NSString }
+
+    func peek(_ s: Song, px: Int) -> UIImage? { cache.object(forKey: k(s, px)) }
+
+    func hasNone(_ s: Song) -> Bool { lock.lock(); defer { lock.unlock() }; return none.contains(s.id) }
+
+    /// Embedded artwork first, then cover.jpg / folder.jpg next to the file.
+    func load(_ s: Song, px: Int) async -> UIImage? {
+        if let hit = peek(s, px: px) { return hit }
+        if hasNone(s) { return nil }
+        var data: Data?
+        let asset = AVURLAsset(url: s.url)
+        if let items = try? await asset.load(.commonMetadata),
+           let art = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first {
+            data = try? await art.load(.dataValue)
+        }
+        if data == nil {
+            let dir = s.url.deletingLastPathComponent()
+            for n in ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "Cover.jpg", "Folder.jpg"] {
+                if let d = try? Data(contentsOf: dir.appendingPathComponent(n)) { data = d; break }
+            }
+        }
+        guard let data, let img = Self.thumbnail(data, px: px) else {
+            lock.lock(); none.insert(s.id); lock.unlock()
+            return nil
+        }
+        cache.setObject(img, forKey: k(s, px))
+        return img
+    }
+
+    static func thumbnail(_ data: Data, px: Int) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: px,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// Album cover with the same coloured placeholder as the Android app when a song has no artwork.
+struct Thumb: View {
+    let song: Song?
+    var size: CGFloat
+    var px: Int = 160
+    var corner: CGFloat = 8
+    @State private var img: UIImage?
+
+    var body: some View {
+        let hue = song?.hue ?? 0
+        ZStack {
+            LinearGradient(colors: [Color(hue: hue / 360, saturation: 0.45, brightness: 0.42),
+                                    Color(hue: (hue + 40).truncatingRemainder(dividingBy: 360) / 360, saturation: 0.55, brightness: 0.22)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let img {
+                Image(uiImage: img).resizable().aspectRatio(contentMode: size >= 140 ? .fit : .fill)
+                    .frame(width: size, height: size).clipped()
+            } else {
+                Image(systemName: "music.note").font(.system(size: size / 2.4)).foregroundStyle(.white.opacity(0.55))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .task(id: song?.id) {
+            guard let s = song else { img = nil; return }
+            img = ArtStore.shared.peek(s, px: px)
+            if img == nil { img = await ArtStore.shared.load(s, px: px) }
+        }
+    }
+}
+
+/// The whole tab sits on the current song's artwork, blurred and darkened (a 24 px copy stretched over the screen).
+struct ArtBackground: View {
+    let song: Song?
+    @State private var img: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color(hex: 0x0B0D11)
+            if let img, song != nil {
+                Image(uiImage: img).resizable().interpolation(.high).scaledToFill()
+                Color.black.opacity(0.62)
+            }
+        }
+        .ignoresSafeArea()
+        .task(id: song?.id) {
+            guard let s = song, let big = await ArtStore.shared.load(s, px: 128) else { img = nil; return }
+            let r = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24))
+            img = r.image { _ in big.draw(in: CGRect(x: 0, y: 0, width: 24, height: 24)) }
+        }
+    }
+}
+
+// MARK: - ∞ gallery cover sources
+
+enum InfinityCovers {
+    static let count = 12
+    private static var cache: [Int: UIImage] = [:]
+    private static let lock = NSLock()
+
+    static func at(_ index: Int) -> UIImage? {
+        let i = (0..<count).contains(index) ? index : Int.random(in: 0..<count)
+        lock.lock(); defer { lock.unlock() }
+        if let c = cache[i] { return c }
+        guard let p = Bundle.main.path(forResource: String(format: "infinity_cover_%02d", i + 1), ofType: "jpg"),
+              let img = UIImage(contentsOfFile: p) else { return nil }
+        cache[i] = img
+        return img
+    }
+}
+
+/// Random photos from folders the person picked (stored as security-scoped bookmarks).
+enum FolderCovers {
+    private static var key = ""
+    private static var images: [URL] = []
+    private static let lock = NSLock()
+    private static let imgExt: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
+
+    static func random(_ bookmarks: [Data]) -> UIImage? {
+        guard !bookmarks.isEmpty else { return nil }
+        lock.lock()
+        let k = bookmarks.map { String($0.hashValue) }.sorted().joined(separator: "|")
+        if k != key {
+            var found: [URL] = []
+            for b in bookmarks {
+                var stale = false
+                guard let url = try? URL(resolvingBookmarkData: b, bookmarkDataIsStale: &stale) else { continue }
+                _ = url.startAccessingSecurityScopedResource()          // kept open on purpose: files are read later
+                if let en = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                    var n = 0
+                    for case let f as URL in en where imgExt.contains(f.pathExtension.lowercased()) {
+                        found.append(f); n += 1
+                        if n > 1500 { break }
+                    }
+                }
+            }
+            images = found; key = k
+        }
+        let pick = images.randomElement()
+        lock.unlock()
+        guard let pick, let data = try? Data(contentsOf: pick) else { return nil }
+        return ArtStore.thumbnail(data, px: 256)
+    }
+}

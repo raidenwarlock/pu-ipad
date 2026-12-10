@@ -1,0 +1,739 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum MusicScreen: Hashable {
+    case main, now, queue, search, eq, settings
+    case detail(kind: Int, key: String)     // kind 0 artist, 1 folder, 2 playlist
+}
+
+struct UndoItem { let id = UUID(); let label: String; let undo: () -> Void; let commit: () -> Void }
+
+/// Navigation and dialog state shared by every Music screen.
+@MainActor
+final class MusicUI: ObservableObject {
+    @Published var stack: [MusicScreen] = []
+    @Published var sortDlg = false
+    @Published var cleanDlg = false
+    @Published var sleepDlg = false
+    @Published var addTo: Song?
+    @Published var newPlaylistFor: NewPlaylist?
+    @Published var deleteAsk: Song?
+    @Published var renameAsk: Song?
+    @Published var addMusic = false
+    @Published var mainPage = -1
+    @Published var toastText: String?
+    @Published var toastColor: Color = .white
+    @Published var undo: UndoItem?
+    private var undoTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+
+    struct NewPlaylist: Identifiable { let id = UUID(); let song: Song? }
+
+    var top: MusicScreen { stack.last ?? .main }
+    func push(_ s: MusicScreen) { if stack.last != s { stack.append(s) } }
+    func pop() { if !stack.isEmpty { stack.removeLast() } }
+
+    func toast(_ t: String, color: Color = .white) {
+        toastText = t; toastColor = color
+        toastTask?.cancel()
+        toastTask = Task { try? await Task.sleep(nanoseconds: 2_500_000_000); if !Task.isCancelled { toastText = nil } }
+    }
+
+    /// The change happens now; the real work (deleting a file) waits a few seconds so it can be undone.
+    func postUndo(_ label: String, undo: @escaping () -> Void, commit: @escaping () -> Void) {
+        if let old = self.undo { old.commit() }
+        let item = UndoItem(label: label, undo: undo, commit: commit)
+        self.undo = item
+        undoTask?.cancel()
+        undoTask = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, self.undo?.id == item.id else { return }
+            item.commit(); self.undo = nil
+        }
+    }
+    func doUndo() { undoTask?.cancel(); undo?.undo(); undo = nil }
+}
+
+/// Opens the Music player full screen; closing it returns to the carousel.
+struct MusicEntry: View {
+    @Binding var selection: AppSection?
+    @State private var presented = false
+    var body: some View {
+        Color.black.ignoresSafeArea()
+            .onAppear { presented = true }
+            .fullScreenCover(isPresented: $presented, onDismiss: { selection = .home }) {
+                MusicRootView(close: { presented = false })
+            }
+    }
+}
+
+// MARK: - root
+
+struct MusicRootView: View {
+    let close: () -> Void
+    @EnvironmentObject var lib: MusicLibrary
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
+    @StateObject private var ui = MusicUI()
+
+    @State private var songs: [Song] = []
+    @State private var sorted: [Song] = []
+    @State private var renameText = ""
+    @State private var newName = ""
+
+    var body: some View {
+        ZStack {
+            ArtBackground(song: player.current)
+            Group {
+                switch ui.top {
+                case .main: MainScreen(songs: songs, sorted: sorted, close: close)
+                case .now: NowPlayingScreen()
+                case .queue: QueueScreen()
+                case .search: SearchScreen(songs: songs)
+                case .eq: EqualizerScreen()
+                case .settings: SettingsScreen(songs: songs)
+                case .detail(let kind, let key): DetailScreen(kind: kind, key: key, songs: songs)
+                }
+            }
+            .id(ui.top)
+            .transition(.opacity)
+            .animation(.easeInOut(duration: 0.2), value: ui.top)
+
+            MusicDialogs(songs: songs, sorted: sorted)
+            overlays
+        }
+        .environmentObject(ui)
+        .environmentObject(player.clock)
+        .tint(st.accentColor)
+        .preferredColorScheme(.dark)
+        .onAppear { rebuild(); lib.reload() }
+        .onChange(of: lib.songs) { _, _ in rebuild() }
+        .onChange(of: lib.hidden) { _, _ in rebuild() }
+        .onChange(of: lib.nameRevision) { _, _ in rebuild() }
+        .onChange(of: st.minSecs) { _, _ in rebuild() }
+        .onChange(of: st.excluded) { _, _ in rebuild() }
+        .onChange(of: st.sort) { _, _ in rebuild() }
+        .fileImporter(isPresented: $ui.addMusic, allowedContentTypes: [.audio], allowsMultipleSelection: true) { r in
+            if case .success(let urls) = r { lib.add(urls); ui.toast("Adding songs…") }
+        }
+    }
+
+    private var overlays: some View {
+        VStack {
+            if let t = ui.toastText {
+                Text(t).font(.system(size: 15, weight: .medium)).foregroundStyle(ui.toastColor)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(Capsule().fill(Color.black.opacity(0.85)))
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .padding(.top, 60)
+            }
+            Spacer()
+            if let u = ui.undo {
+                HStack {
+                    Text(u.label).foregroundStyle(.white)
+                    Spacer()
+                    Button("Undo") { ui.doUndo() }.fontWeight(.bold)
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Color(hex: 0x2B2E33)))
+                .padding(.horizontal, 20).padding(.bottom, 96)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: ui.undo?.id)
+        .animation(.easeInOut(duration: 0.25), value: ui.toastText)
+        .allowsHitTesting(ui.undo != nil)
+    }
+
+    /// Filters, tidies names and sorts. Done only when something changes, never while a song plays.
+    private func rebuild() {
+        let clean = TitleCleaner.saved(), manual = TitleCleaner.savedManual()
+        let list = lib.visible
+            .filter { $0.duration == 0 || $0.duration >= Double(st.minSecs) }
+            .filter { !st.excluded.contains($0.folder) }
+            .map { s -> Song in var c = s; c.title = TitleCleaner.displayTitle(s, clean: clean, manual: manual); return c }
+        songs = list
+        switch st.sort {
+        case 0: sorted = list.sorted { $0.title.lowercased() < $1.title.lowercased() }
+        case 1: sorted = list.sorted { $0.title.lowercased() > $1.title.lowercased() }
+        case 2: sorted = list.sorted { ($0.artist.lowercased(), $0.title.lowercased()) < ($1.artist.lowercased(), $1.title.lowercased()) }
+        case 4: sorted = list.sorted { $0.duration > $1.duration }
+        default: sorted = list.sorted { $0.added > $1.added }
+        }
+        player.syncTitles(list)
+        player.restore(from: list)
+    }
+}
+
+// MARK: - main screen (tabs, pages, ∞ mode)
+
+struct MainScreen: View {
+    let songs: [Song]
+    let sorted: [Song]
+    let close: () -> Void
+    @EnvironmentObject var lib: MusicLibrary
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+
+    @State private var pageId: Int? = nil
+    @State private var showTopTabs = false
+    @State private var topTabsPulse = 0
+    @State private var showControls = true
+    @State private var controlsPulse = 0
+    @State private var infSearch = false
+    @State private var infFocus: InfinityFocus?
+
+    private var pages: [Int] { st.infinity ? [0, 4, 1, 2, 3] : [0, 1, 2, 3] }
+    private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞"]
+    private var current: Int { pageId ?? startId }
+    private var onInf: Bool { current == 4 && st.infinity }
+    private var startId: Int { (st.startScreen == 4 && !st.infinity) ? 1 : st.startScreen }
+
+    var body: some View {
+        let onInf = self.onInf
+        VStack(spacing: 0) {
+            if !onInf { header(onInf: false) }
+            ZStack {
+                pager
+                if onInf { infOverlays }
+                if current == 1 && !sorted.isEmpty && !onInf {
+                    VStack { Spacer(); HStack { Spacer()
+                        Button { player.shuffleAll(sorted) } label: {
+                            Image(systemName: "shuffle").font(.system(size: 22)).foregroundStyle(.white)
+                                .frame(width: 56, height: 56).background(Circle().fill(Color.white.opacity(0.18)))
+                        }.padding(16)
+                    } }
+                }
+            }
+            if !onInf {
+                HStack {
+                    ForEach([("slider.vertical.3", MusicScreen.eq), ("magnifyingglass", MusicScreen.search), ("list.bullet", MusicScreen.queue), ("gearshape", MusicScreen.settings)], id: \.1) { icon, scr in
+                        Spacer()
+                        Button { ui.push(scr) } label: { Image(systemName: icon).font(.system(size: 20)).foregroundStyle(.white).frame(width: 48, height: 48) }
+                        Spacer()
+                    }
+                }
+                MiniPlayer()
+            }
+        }
+        .background(onInf ? Color.black : Color.clear)
+        .animation(.easeInOut(duration: 0.3), value: onInf)
+        .onAppear {
+            if pageId == nil {
+                let remembered = pages.contains(ui.mainPage) ? ui.mainPage : nil
+                pageId = remembered ?? (pages.contains(startId) ? startId : 1)
+            }
+        }
+        .onChange(of: pageId) { _, p in if let p { ui.mainPage = p } }
+        .onChange(of: st.infinity) { _, _ in if !pages.contains(pageId ?? -1) { pageId = 1 } }
+        .onChange(of: onInf) { _, v in showTopTabs = !v; if v { controlsPulse += 1 } else { infSearch = false } }
+        // the tabs hide 5 s after the last touch while on ∞
+        .task(id: "\(onInf)-\(showTopTabs)-\(topTabsPulse)") {
+            guard onInf && showTopTabs else { return }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if !Task.isCancelled { showTopTabs = false }
+        }
+        // the ∞ controls hide 3 s after the last pulse
+        .task(id: "\(onInf)-\(controlsPulse)") {
+            if onInf {
+                showControls = true
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if !Task.isCancelled { showControls = false }
+            } else { showControls = false }
+        }
+    }
+
+    // MARK: header
+
+    private func header(onInf: Bool) -> some View {
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(pages, id: \.self) { id in
+                        let sel = current == id
+                        Button {
+                            topTabsPulse += 1
+                            withAnimation(.easeInOut(duration: 0.3)) { pageId = id }
+                        } label: {
+                            VStack(spacing: 6) {
+                                Text(Self.titles[id]).font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(sel ? st.accentColor : .white.opacity(0.5)).lineLimit(1)
+                                Rectangle().fill(sel ? st.accentColor : .clear).frame(height: 2.5)
+                            }
+                            .padding(.horizontal, 14).padding(.top, 12)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
+            Menu {
+                Button("Add music…") { ui.addMusic = true }
+                Button("Sort") { ui.sortDlg = true }
+                Button("Clean names") { ui.cleanDlg = true }
+                Button("Refresh") { lib.reload(); ui.toast("Scanning…") }
+                Button("Search") { ui.push(.search) }
+                Button("Sleep Timer") { ui.sleepDlg = true }
+                Button("Equalizer") { ui.push(.eq) }
+                Button("Settings") { ui.push(.settings) }
+                Button("Close player") { close() }
+                Button("Quit", role: .destructive) { player.stopAll() }
+            } label: { Image(systemName: "ellipsis").font(.system(size: 20)).foregroundStyle(.white).frame(width: 48, height: 48) }
+            .simultaneousGesture(TapGesture().onEnded { topTabsPulse += 1 })
+        }
+        .background(onInf ? AnyShapeStyle(Color(red: 0.08, green: 0.08, blue: 0.08).opacity(0.9)) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 28))
+        .padding(.horizontal, onInf ? 12 : 0).padding(.vertical, onInf ? 8 : 0)
+        .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in topTabsPulse += 1 })
+    }
+
+    // MARK: pages
+
+    private var pager: some View {
+        GeometryReader { geo in
+            if songs.isEmpty && lib.scanned {
+                VStack(spacing: 14) {
+                    Image(systemName: "music.note.list").font(.system(size: 54)).foregroundStyle(.white.opacity(0.5))
+                    Text("No music yet").font(.title3.bold()).foregroundStyle(.white)
+                    Text("Tap Add music, or copy songs into Files › On My iPad › probably useless › Music, then tap Refresh.\nCheck Settings → Hide short clips / Choose folders if you expected songs.")
+                        .font(.footnote).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.6))
+                    Button("Add music…") { ui.addMusic = true }.buttonStyle(.borderedProminent)
+                }
+                .padding(32).frame(width: geo.size.width, height: geo.size.height)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(pages, id: \.self) { id in
+                            page(id).frame(width: geo.size.width, height: geo.size.height).id(id)
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $pageId)
+                .scrollDisabled(onInf)       // ∞ uses left/right swipes itself; leave it via the tab row
+            }
+        }
+    }
+
+    @ViewBuilder private func page(_ id: Int) -> some View {
+        switch id {
+        case 0: PlaylistsPage(songs: songs)
+        case 1: SongList(list: sorted, stateKey: "songs")
+        case 2: ArtistsPage(songs: songs)
+        case 4: infinityPage
+        default: FoldersPage(songs: songs)
+        }
+    }
+
+    private var infinityPage: some View {
+        // a shuffled visual order for the field; playback still uses the normal sorted library as its queue
+        InfinityHost(sorted: sorted, active: onInf, focus: infFocus, onPlay: { song in
+            if let qi = sorted.firstIndex(where: { $0.id == song.id }) { player.playList(sorted, start: qi) }
+            controlsPulse += 1
+        }, onPinch: { controlsPulse += 1 })
+    }
+
+    // MARK: ∞ overlays
+
+    private var infOverlays: some View {
+        ZStack {
+            if showControls {
+                VStack {
+                    HStack {
+                        Button { ui.push(.now) } label: { Image(systemName: "music.note").font(.system(size: 20)).foregroundStyle(.white).frame(width: 48, height: 48) }
+                        Spacer()
+                    }
+                    .padding(12).padding(.top, showTopTabs ? 56 : 0)
+                    Spacer()
+                }
+                .transition(.opacity)
+            }
+            if showControls && !infSearch {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 0) {
+                        if player.current != nil {
+                            ctl("backward.fill") { player.prev() }
+                            ctl(player.playing ? "pause.fill" : "play.fill") { player.toggle() }
+                            ctl("forward.fill") { player.next() }
+                        }
+                        ctl("magnifyingglass") { infSearch = true }
+                    }
+                    .background(Capsule().fill(Color.white.opacity(0.10)))
+                    .padding(.bottom, 16)
+                }
+                .transition(.opacity)
+            }
+            if infSearch {
+                InfinitySearch(songs: sorted, onClose: { infSearch = false }) { song in
+                    infSearch = false
+                    infFocus = InfinityFocus(songId: song.id, nonce: (infFocus?.nonce ?? 0) + 1)
+                }
+            }
+            VStack {
+                ZStack(alignment: .top) {
+                    if showTopTabs {
+                        header(onInf: true)
+                            .transition(.asymmetric(
+                                insertion: .scale(scale: 0.82, anchor: .top).combined(with: .move(edge: .top)).combined(with: .opacity),
+                                removal: .scale(scale: 0.9, anchor: .top).combined(with: .move(edge: .top)).combined(with: .opacity)))
+                    } else {
+                        chevron.transition(.opacity)
+                    }
+                }
+                Spacer()
+            }
+            .animation(.spring(response: 0.45, dampingFraction: 0.72), value: showTopTabs)
+        }
+        .animation(.easeInOut(duration: 0.25), value: showControls)
+    }
+
+    private func ctl(_ icon: String, _ action: @escaping () -> Void) -> some View {
+        Button { action(); controlsPulse += 1 } label: {
+            Image(systemName: icon).font(.system(size: 20)).foregroundStyle(.white.opacity(0.8)).frame(width: 52, height: 52)
+        }
+    }
+
+    /// Wide, flat chevron. Generous invisible touch target, no plate.
+    private var chevron: some View {
+        Canvas { ctx, size in
+            let sw: CGFloat = 2.8
+            var p = Path()
+            p.move(to: CGPoint(x: sw / 2, y: sw / 2))
+            p.addLine(to: CGPoint(x: size.width / 2, y: size.height - sw / 2))
+            p.addLine(to: CGPoint(x: size.width - sw / 2, y: sw / 2))
+            let style = { (w: CGFloat) in StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round) }
+            ctx.stroke(p, with: .color(.white.opacity(0.05)), style: style(sw * 3.4))
+            ctx.stroke(p, with: .color(.white.opacity(0.09)), style: style(sw * 2.2))
+            ctx.stroke(p, with: .linearGradient(Gradient(colors: [.white, .white.opacity(0.6)]), startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)), style: style(sw))
+            ctx.stroke(p, with: .color(.white.opacity(0.9)), style: style(sw * 0.3))
+        }
+        .frame(width: 34, height: 9)
+        .padding(.top, 8)
+        .frame(width: 160, height: 40, alignment: .top)
+        .contentShape(Rectangle())
+        .onTapGesture { showTopTabs = true; topTabsPulse += 1 }
+        .gesture(DragGesture().onEnded { v in if v.translation.height > 10 { showTopTabs = true; topTabsPulse += 1 } })
+    }
+}
+
+/// Wraps the UIKit gallery and the "Something has changed…" secret.
+struct InfinityHost: View {
+    let sorted: [Song]
+    let active: Bool
+    let focus: InfinityFocus?
+    let onPlay: (Song) -> Void
+    let onPinch: () -> Void
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+    @State private var order: [Song] = []
+
+    var body: some View {
+        InfiniteGalleryView(
+            songs: order, accent: st.accentColor, active: active, displayNames: st.infinityNames,
+            usePhotos: st.useInfinityPhotos, photoFolders: st.infinityFolders, density: st.infinityDensity,
+            focus: focus, sinsFound: $st.sinsFound,
+            onPlay: { i in if order.indices.contains(i) { onPlay(order[i]) } },
+            onPinch: onPinch,
+            onSecret: {
+                let again = st.sinsFound
+                st.sinsFound = true
+                st.hubSins.toggle()
+                ui.toast(again ? "Something has changed again..." : "Something has changed...", color: Color(hex: 0xDC143C))
+            })
+        .background(Color.black)
+        .onAppear { if order.isEmpty { order = sorted.shuffled() } }
+        .onChange(of: sorted) { _, s in order = s.shuffled() }
+    }
+}
+
+struct InfinitySearch: View {
+    let songs: [Song]
+    let onClose: () -> Void
+    let onPick: (Song) -> Void
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
+    @State private var q = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let t = q.trimmingCharacters(in: .whitespaces)
+        let hits = t.isEmpty ? [] : songs.filter { $0.title.localizedCaseInsensitiveContains(t) || $0.artist.localizedCaseInsensitiveContains(t) || $0.album.localizedCaseInsensitiveContains(t) }
+        VStack(spacing: 0) {
+            HStack {
+                Button { focused = false; onClose() } label: { Image(systemName: "chevron.left").font(.title3).frame(width: 44, height: 44) }
+                TextField("Search songs, artists, albums", text: $q)
+                    .focused($focused).textFieldStyle(.plain).padding(10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                    .padding(.trailing, 12)
+            }
+            .foregroundStyle(.white)
+            if q.isEmpty { emptyText("Type to find a song in the Infinity space.") }
+            else if hits.isEmpty { emptyText("No matches.") }
+            else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(hits) { s in
+                            Button { focused = false; onPick(s) } label: {
+                                HStack(spacing: 12) {
+                                    Thumb(song: s, size: 56, px: 128)
+                                    RowText(title: s.title, sub: s.artist, hot: player.current?.id == s.id)
+                                    Spacer()
+                                }.padding(.horizontal, 12).padding(.vertical, 6)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .background(Color.black.opacity(0.92))
+        .onAppear { focused = true }
+    }
+    private func emptyText(_ t: String) -> some View {
+        Text(t).foregroundStyle(.white.opacity(0.6)).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - small pieces
+
+struct RowText: View {
+    let title: String
+    let sub: String
+    var hot = false
+    @EnvironmentObject var st: MusicSettings
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : .white).lineLimit(1)
+            Text(sub).font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+        }
+    }
+}
+
+struct MusicTopBar<Trailing: View>: View {
+    let title: String
+    let trailing: Trailing
+    @EnvironmentObject var ui: MusicUI
+    init(_ title: String, @ViewBuilder trailing: () -> Trailing) { self.title = title; self.trailing = trailing() }
+    var body: some View {
+        HStack {
+            Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
+            Text(title).font(.system(size: 20)).lineLimit(1)
+            Spacer()
+            trailing
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 4)
+    }
+}
+
+extension MusicTopBar where Trailing == EmptyView {
+    init(_ title: String) { self.title = title; self.trailing = EmptyView() }
+}
+
+struct EmptyNote: View {
+    let text: String
+    init(_ t: String) { text = t }
+    var body: some View {
+        Text(text).foregroundStyle(Color(hex: 0xB4B9C4)).multilineTextAlignment(.center).padding(32)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct MiniPlayer: View {
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var ui: MusicUI
+    var body: some View {
+        if let s = player.current {
+            HStack {
+                RowText(title: s.title, sub: s.artist)
+                Spacer()
+                Button { player.prev() } label: { Image(systemName: "backward.fill").frame(width: 44, height: 44) }
+                Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44) }
+                Button { player.next() } label: { Image(systemName: "forward.fill").frame(width: 44, height: 44) }
+            }
+            .foregroundStyle(.white)
+            .padding(.leading, 16).padding(.trailing, 4).padding(.vertical, 6)
+            .background(Color.black.opacity(0.35))
+            .contentShape(Rectangle())
+            .onTapGesture { ui.push(.now) }
+        }
+    }
+}
+
+// MARK: - lists
+
+struct SongList: View {
+    let list: [Song]
+    var playlist: String? = nil
+    var stateKey: String? = nil
+
+    var body: some View {
+        if list.isEmpty { EmptyNote("Nothing here yet.") }
+        else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, s in SongRow(song: s, list: list, index: i, playlist: playlist) }
+                }
+                .padding(.bottom, 80)
+            }
+        }
+    }
+}
+
+struct SongRow: View {
+    let song: Song
+    let list: [Song]
+    let index: Int
+    let playlist: String?
+    @EnvironmentObject var player: MusicPlayer
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Thumb(song: song, size: 56, px: 128)
+            RowText(title: song.title, sub: song.artist, hot: player.current?.id == song.id)
+            Spacer()
+            SongMenu(song: song, playlist: playlist)
+        }
+        .padding(.leading, 12).padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { player.playList(list, start: index) }
+    }
+}
+
+/// The 3-dot menu every song has: play next, add to queue, add to playlist, rename and delete.
+struct SongMenu: View {
+    let song: Song
+    var playlist: String?
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+
+    var body: some View {
+        Menu {
+            Button("Play next") { player.playNext(song); ui.toast("Playing next") }
+            Button("Add to queue") { player.addToQueue(song); ui.toast("Added to queue") }
+            Button("Add to playlist") { ui.addTo = song }
+            if let playlist { Button("Remove from playlist") { st.removeFromPlaylist(playlist, song.id) } }
+            Button("Rename") { ui.renameAsk = song }
+            Button("Delete", role: .destructive) { ui.deleteAsk = song }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(.white.opacity(0.6)).frame(width: 48, height: 48)
+        }
+    }
+}
+
+struct PlaylistsPage: View {
+    let songs: [Song]
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+
+    var body: some View {
+        let names = [FAVOURITES] + st.playlists.keys.filter { $0 != FAVOURITES }.sorted()
+        let have = Set(songs.map(\.id))
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                Button { ui.newPlaylistFor = .init(song: nil) } label: {
+                    HStack(spacing: 16) { Image(systemName: "plus"); Text("New playlist").font(.system(size: 17)); Spacer() }
+                        .foregroundStyle(st.accentColor).padding(16)
+                }
+                ForEach(names, id: \.self) { n in
+                    let count = (st.playlists[n] ?? []).filter { have.contains($0) }.count
+                    HStack(spacing: 16) {
+                        Image(systemName: n == FAVOURITES ? "heart.fill" : "list.bullet").foregroundStyle(.white.opacity(0.8)).frame(width: 24)
+                        RowText(title: n, sub: "\(count) song\(count == 1 ? "" : "s")")
+                        Spacer()
+                        if n != FAVOURITES {
+                            Menu { Button("Delete playlist", role: .destructive) { st.deletePlaylist(n) } } label: {
+                                Image(systemName: "ellipsis").foregroundStyle(.white.opacity(0.6)).frame(width: 48, height: 48)
+                            }
+                        } else { Spacer().frame(width: 48) }
+                    }
+                    .padding(.leading, 16).padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                    .onTapGesture { ui.push(.detail(kind: 2, key: n)) }
+                }
+            }
+            .padding(.bottom, 24)
+        }
+    }
+}
+
+struct ArtistsPage: View {
+    let songs: [Song]
+    @EnvironmentObject var ui: MusicUI
+    var body: some View {
+        let groups = Dictionary(grouping: songs, by: \.artist).sorted { $0.key.lowercased() < $1.key.lowercased() }
+        if groups.isEmpty { EmptyNote("No artists.") }
+        else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(groups, id: \.key) { g in
+                        HStack(spacing: 12) {
+                            Thumb(song: g.value.first, size: 56, px: 128, corner: 28)
+                            RowText(title: g.key, sub: "\(g.value.count) song\(g.value.count == 1 ? "" : "s")")
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                        .onTapGesture { ui.push(.detail(kind: 0, key: g.key)) }
+                    }
+                }.padding(.bottom, 24)
+            }
+        }
+    }
+}
+
+struct FoldersPage: View {
+    let songs: [Song]
+    @EnvironmentObject var ui: MusicUI
+    var body: some View {
+        let groups = Dictionary(grouping: songs, by: \.folder).sorted { $0.key.lowercased() < $1.key.lowercased() }
+        if groups.isEmpty { EmptyNote("No folders.") }
+        else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(groups, id: \.key) { g in
+                        HStack(spacing: 16) {
+                            Image(systemName: "folder.fill").foregroundStyle(.white.opacity(0.8)).frame(width: 24)
+                            RowText(title: g.key.isEmpty ? "Music" : (g.key as NSString).lastPathComponent,
+                                    sub: "\(g.value.count) songs · /Music" + (g.key.isEmpty ? "" : "/" + g.key))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                        .onTapGesture { ui.push(.detail(kind: 1, key: g.key)) }
+                    }
+                }.padding(.bottom, 24)
+            }
+        }
+    }
+}
+
+struct DetailScreen: View {
+    let kind: Int
+    let key: String
+    let songs: [Song]
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var player: MusicPlayer
+
+    var body: some View {
+        let byId = Dictionary(uniqueKeysWithValues: songs.map { ($0.id, $0) })
+        let list: [Song]
+        switch kind {
+        case 0: list = songs.filter { $0.artist == key }.sorted { $0.title.lowercased() < $1.title.lowercased() }
+        case 1: list = songs.filter { $0.folder == key }.sorted { $0.title.lowercased() < $1.title.lowercased() }
+        default: list = (st.playlists[key] ?? []).compactMap { byId[$0] }
+        }
+        let title = kind == 1 ? (key.isEmpty ? "Music" : (key as NSString).lastPathComponent) : key
+        return VStack(spacing: 0) {
+            MusicTopBar(title)
+            HStack(spacing: 12) {
+                Button("Play") { player.playList(list, start: 0) }.buttonStyle(.borderedProminent).disabled(list.isEmpty)
+                Button("Shuffle") { player.shuffleAll(list) }.buttonStyle(.bordered).disabled(list.isEmpty)
+                Spacer()
+            }.padding(.horizontal, 16).padding(.vertical, 4)
+            SongList(list: list, playlist: kind == 2 ? key : nil)
+            MiniPlayer()
+        }
+    }
+}

@@ -159,7 +159,9 @@ final class ArtStore: @unchecked Sendable {
             }
         }
         guard let data, let img = Self.thumbnail(data, px: px) else {
-            lock.lock(); none.insert(s.id); lock.unlock()
+            lock.withLock {
+                none.insert(s.id)
+            }
             return nil
         }
         cache.setObject(img, forKey: k(s, px))

@@ -83,7 +83,6 @@ struct MusicRootView: View {
 
     var body: some View {
         ZStack {
-            ArtBackground(song: player.current)
             Group {
                 switch ui.top {
                 case .main: MainScreen(songs: songs, sorted: sorted, close: close)
@@ -102,6 +101,7 @@ struct MusicRootView: View {
             MusicDialogs(songs: songs, sorted: sorted)
             overlays
         }
+        .background { ArtBackground(song: player.current) }
         .environmentObject(ui)
         .environmentObject(player.clock)
         .tint(st.accentColor)
@@ -266,6 +266,13 @@ struct MainScreen: View {
                     }
                 }
                 .padding(.horizontal, 8)
+            }
+            if current == 1 && !onInf {
+                Button { withAnimation(.easeInOut(duration: 0.2)) { st.songsGrid.toggle() } } label: {
+                    Image(systemName: st.songsGrid ? "list.bullet" : "square.grid.2x2")
+                        .font(.system(size: 20)).foregroundStyle(.white).frame(width: 48, height: 48)
+                }
+                .accessibilityLabel(st.songsGrid ? "List view" : "Grid view")
             }
             Menu {
                 Button("Add music…") { ui.addMusic = true }
@@ -566,10 +573,22 @@ struct SongList: View {
     let list: [Song]
     var playlist: String? = nil
     var stateKey: String? = nil
+    /// Only the main Songs tab (stateKey "songs") follows the list/grid switch in the top bar.
+    @EnvironmentObject var st: MusicSettings
 
     var body: some View {
         if list.isEmpty { EmptyNote("Nothing here yet.") }
-        else {
+        else if st.songsGrid && stateKey == "songs" {
+            GeometryReader { geo in
+                let cols = max(2, Int(geo.size.width / 190))
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: cols), spacing: 16) {
+                        ForEach(Array(list.enumerated()), id: \.element.id) { i, s in SongTile(song: s, list: list, index: i, playlist: playlist) }
+                    }
+                    .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 90)
+                }
+            }
+        } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(list.enumerated()), id: \.element.id) { i, s in SongRow(song: s, list: list, index: i, playlist: playlist) }
@@ -578,6 +597,34 @@ struct SongList: View {
             }
         }
     }
+}
+
+/// Grid cell of the Songs tab: big cover, title, artist and the 3-dot menu.
+struct SongTile: View {
+    let song: Song
+    let list: [Song]
+    let index: Int
+    let playlist: String?
+    @EnvironmentObject var player: MusicPlayer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Color.clear.aspectRatio(1, contentMode: .fit)
+                .overlay { GeometryReader { g in Thumb(song: song, size: g.size.width, px: 400, corner: 14) } }
+                .clipShape(RoundedCornerShape14())
+            HStack(alignment: .top, spacing: 0) {
+                RowText(title: song.title, sub: song.artist, hot: player.current?.id == song.id)
+                Spacer(minLength: 0)
+                SongMenu(song: song, playlist: playlist).frame(width: 34, height: 34).offset(x: 6)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { player.playList(list, start: index) }
+    }
+}
+
+private struct RoundCornerShape14: Shape {
+    func path(in rect: CGRect) -> Path { RoundedRectangle(cornerRadius: 14, style: .continuous).path(in: rect) }
 }
 
 struct SongRow: View {

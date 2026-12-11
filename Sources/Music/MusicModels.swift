@@ -59,6 +59,7 @@ final class MusicSettings: ObservableObject {
     @Published var excluded: Set<String> { didSet { d.set(Array(excluded), forKey: key("excluded")) } }
     @Published var lyricSources: [String] { didSet { d.set(lyricSources, forKey: key("lyric_sources")) } }
     @Published var playlists: [String: [Int64]] { didSet { savePlaylists() } }
+    @Published var songsGrid: Bool { didSet { d.set(songsGrid, forKey: key("songs_grid")) } }       // Songs tab: grid or list
     @Published var sinsFound: Bool { didSet { d.set(sinsFound, forKey: "sins_found") } }
     @Published var hubSins: Bool { didSet { d.set(hubSins, forKey: "hub_sins") } }
 
@@ -77,6 +78,7 @@ final class MusicSettings: ObservableObject {
         infinityFolders = (d.array(forKey: "music_inf_folders") as? [Data]) ?? []
         excluded = Set((d.array(forKey: "music_excluded") as? [String]) ?? [])
         lyricSources = (d.array(forKey: "music_lyric_sources") as? [String]) ?? []
+        songsGrid = d.bool(forKey: "music_songs_grid")
         sinsFound = d.bool(forKey: "sins_found")
         hubSins = d.bool(forKey: "hub_sins")
         var pl: [String: [Int64]] = [:]

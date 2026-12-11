@@ -63,7 +63,7 @@ struct RootView: View {
             case .battery: BatteryView()
             case .network: NetworkView()
             case .music: MusicEntry(selection: $selection)
-            case .video: VideoView()
+            case .video: VideoEntry(selection: $selection)
             case .pets: PetsView()
             case .settings: SettingsView()
             }

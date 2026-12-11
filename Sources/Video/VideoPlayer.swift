@@ -1,0 +1,1668 @@
+import SwiftUI
+import AVFoundation
+import AVKit
+import MediaPlayer
+import Combine
+import UIKit
+
+// MARK: - small value types
+
+struct PlayerOverlay: Equatable {
+    var serial: Int
+    var icon: String?
+    var text: String
+    var hold: Bool
+}
+
+struct PlayerFlash: Equatable {
+    var serial: Int
+    var icon: String
+}
+
+struct PlayerAspect {
+    let name: String
+    let kind: Int          // 0 fit, 1 stretch, 2 zoom to fill, 3 fixed ratio
+    let ratio: CGFloat
+}
+
+let playerAspects: [PlayerAspect] = [
+    PlayerAspect(name: "Fit", kind: 0, ratio: 0),
+    PlayerAspect(name: "Stretch", kind: 1, ratio: 0),
+    PlayerAspect(name: "Zoom to fill", kind: 2, ratio: 0),
+    PlayerAspect(name: "16:9", kind: 3, ratio: 16.0 / 9.0),
+    PlayerAspect(name: "4:3", kind: 3, ratio: 4.0 / 3.0),
+    PlayerAspect(name: "21:9", kind: 3, ratio: 21.0 / 9.0),
+]
+
+let playerSpeeds: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 2]
+
+// MARK: - the device volume (iOS only lets an app set it through a hidden volume slider)
+
+@MainActor
+final class PlayerSystemVolume {
+    static let shared = PlayerSystemVolume()
+    private var volumeView: MPVolumeView?
+
+    func attach(to host: UIView) {
+        volumeView?.removeFromSuperview()
+        let v = MPVolumeView(frame: CGRect(x: -3000, y: -3000, width: 10, height: 10))
+        v.alpha = 0.01
+        host.addSubview(v)
+        volumeView = v
+    }
+
+    private var slider: UISlider? {
+        guard let v = volumeView else { return nil }
+        for sub in v.subviews {
+            if let s = sub as? UISlider { return s }
+        }
+        return nil
+    }
+
+    func get() -> Float { AVAudioSession.sharedInstance().outputVolume }
+
+    func set(_ value: Float) {
+        guard let s = slider else { return }
+        s.value = min(max(value, 0), 1)
+    }
+}
+
+// MARK: - delegates
+
+final class PlayerLegibleDelegate: NSObject, AVPlayerItemLegibleOutputPushDelegate {
+    var onText: (@Sendable (String) -> Void)?
+
+    func legibleOutput(_ output: AVPlayerItemLegibleOutput,
+                       didOutputAttributedStrings strings: [NSAttributedString],
+                       nativeSampleBuffers nativeSamples: [Any],
+                       forItemTime itemTime: CMTime) {
+        var parts: [String] = []
+        for s in strings {
+            let t: String = s.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { parts.append(t) }
+        }
+        onText?(parts.joined(separator: "\n"))
+    }
+}
+
+final class PlayerPipDelegate: NSObject, AVPictureInPictureControllerDelegate {
+    var onChange: (@Sendable (Bool) -> Void)?
+
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onChange?(true)
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onChange?(false)
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
+    }
+}
+
+enum PlayerSubLoader {
+    static func load(bookmark: Data, fallbackName: String?) -> ExtSub? {
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
+        let ok: Bool = url.startAccessingSecurityScopedResource()
+        defer { if ok { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), data.count <= 8_000_000 else { return nil }
+        let cues: [SubCue] = SubParser.parse(SubParser.decode(data))
+        if cues.isEmpty { return nil }
+        return ExtSub(uri: url.absoluteString, name: fallbackName ?? url.lastPathComponent, cues: cues)
+    }
+}
+
+// MARK: - the player's brain
+
+@MainActor
+final class PlayerModel: ObservableObject {
+    // what the screen shows
+    @Published var hud = true
+    @Published var hudBump = 0                     // restarts the auto-hide timer
+    @Published var locked = false
+    @Published var isPlaying = false
+    @Published var buffering = false
+    @Published var title = ""
+    @Published var pos: Int64 = 0
+    @Published var dur: Int64 = 0
+    @Published var scrub: Double? = nil
+    @Published var ratio: CGFloat = 0
+    @Published var aspectIdx = 0
+    @Published var zoom: CGFloat = 1               // two-finger resize
+    @Published var panX: CGFloat = 0
+    @Published var panY: CGFloat = 0
+    @Published var speedIdx = 2
+    @Published var looping = false
+    @Published var muted = false
+    @Published var overlay: PlayerOverlay? = nil
+    @Published var flash: PlayerFlash? = nil
+    @Published var brightness: Double = 0.5
+    @Published var volume: Double = 1
+    @Published var capStyle = CaptionStyle()
+    @Published var showTracks = false
+    @Published var showCap = false
+    @Published var showSubPicker = false
+    @Published var embeddedText = ""
+    @Published var hasPrev = false
+    @Published var hasNext = false
+    @Published var inPip = false {
+        didSet {
+            if inPip { hud = false; zoom = 1; panX = 0; panY = 0; overlay = nil }
+            else { hud = true; hudBump += 1 }
+        }
+    }
+    @Published var alertTitle: String? = nil
+    @Published var alertText = ""
+    @Published var audioChoices: [TrackChoice] = []
+    @Published var textChoices: [TrackChoice] = []
+    @Published var audioOff = false
+    @Published var textOff = true
+
+    let player = AVPlayer()
+    let sub = SubState()
+    /// Caption box in the gesture view's coordinates (so a finger on it drags / resizes the caption).
+    var captionRect: CGRect? = nil
+
+    // playlist
+    private var items: [PlayItem] = []
+    private var index = 0
+    private var generation = 0
+    private var itemKey = ""
+    private var started = false
+    private var finished = false
+    private var ended = false
+    private var accessURL: URL? = nil
+
+    // observers
+    private var bag = Set<AnyCancellable>()
+    private var itemBag = Set<AnyCancellable>()
+    private let legibleDelegate = PlayerLegibleDelegate()
+
+    // tracks
+    private var audioGroup: AVMediaSelectionGroup? = nil
+    private var textGroup: AVMediaSelectionGroup? = nil
+    private var audioOptions: [AVMediaSelectionOption] = []
+    private var textOptions: [AVMediaSelectionOption] = []
+    private var autoKey = ""
+    private var subReady = false
+    private var tracksReady = false
+
+    // levels
+    private var initialBrightness: CGFloat = 0.5
+    private var brightnessTouched = false
+    private var volumeTouched = false
+    private var levelItem: PlayItem? = nil
+
+    // window
+    private var prevIdle = false
+    private var orientationMode = 0
+    private var serial = 0
+
+    // picture in picture
+    private var pipController: AVPictureInPictureController? = nil
+    private let pipDelegate = PlayerPipDelegate()
+
+    // MARK: start / stop
+
+    func start(_ request: PlayRequest) {
+        if started { return }
+        started = true
+        items = request.items
+        index = min(max(request.start, 0), max(items.count - 1, 0))
+        initialBrightness = UIScreen.main.brightness
+        brightness = Double(initialBrightness)
+        prevIdle = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        capStyle = CaptionPrefs.load()
+
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setActive(true)
+        volume = Double(PlayerSystemVolume.shared.get())
+
+        player.actionAtItemEnd = .none
+        player.allowsExternalPlayback = true
+        player.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] st in
+                guard let self = self else { return }
+                self.isPlaying = (st == .playing)
+                self.buffering = (st == .waitingToPlayAtSpecifiedRate)
+            }
+            .store(in: &bag)
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.didBackground() }
+            .store(in: &bag)
+
+        legibleDelegate.onText = { [weak self] text in
+            Task { @MainActor in self?.embeddedText = text }
+        }
+        pipDelegate.onChange = { [weak self] on in
+            Task { @MainActor in self?.inPip = on }
+        }
+
+        if items.isEmpty {
+            alertTitle = "Nothing to play"
+            alertText = ""
+            return
+        }
+        load(index)
+    }
+
+    func shutdown() {
+        if finished { return }
+        finished = true
+        if !started { return }
+        savePosition()
+        if let it = levelItem { saveLevels(it) }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        itemBag.removeAll()
+        bag.removeAll()
+        endAccess()
+        if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
+        UIScreen.main.brightness = initialBrightness
+        UIApplication.shared.isIdleTimerDisabled = prevIdle
+        requestOrientation(.all)
+    }
+
+    private func didBackground() {
+        savePosition()
+        if let it = levelItem { saveLevels(it) }
+        // with picture-in-picture available the system shrinks the video; otherwise stop it (like leaving the page on Android)
+        if pipController?.isPictureInPictureActive == true { return }
+        if AVPictureInPictureController.isPictureInPictureSupported() { return }
+        player.pause()
+    }
+
+    // MARK: loading an item
+
+    private func load(_ i: Int) {
+        guard items.indices.contains(i) else { return }
+        if player.currentItem != nil { savePosition() }
+        if let old = levelItem { saveLevels(old) }
+        generation += 1
+        let gen: Int = generation
+        endAccess()
+        itemBag.removeAll()
+        index = i
+        let item: PlayItem = items[i]
+        title = item.title
+        itemKey = item.key
+        hasPrev = i > 0
+        hasNext = i < items.count - 1
+        ended = false
+        pos = 0
+        dur = 0
+        scrub = nil
+        ratio = 0
+        embeddedText = ""
+        audioChoices = []
+        textChoices = []
+        audioGroup = nil
+        textGroup = nil
+        audioOptions = []
+        textOptions = []
+        audioOff = false
+        textOff = true
+        tracksReady = false
+        subReady = false
+        applyMute()
+
+        let url: URL = resolveURL(item)
+        VideoHistory.record(uri: item.key, title: item.title, bookmark: item.bookmark)
+        switchLevels(to: item)
+
+        let pItem = AVPlayerItem(url: url)
+        let out = AVPlayerItemLegibleOutput(mediaSubtypesForNativeRepresentation: [])
+        out.suppressesPlayerRendering = true
+        out.setDelegate(legibleDelegate, queue: DispatchQueue.main)
+        pItem.add(out)
+
+        pItem.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] st in
+                guard let self = self else { return }
+                if st == .failed {
+                    self.alertTitle = "Can't play this video"
+                    self.alertText = pItem.error?.localizedDescription ?? ""
+                } else if st == .readyToPlay {
+                    let d: Int64 = self.itemDurationMs()
+                    if d > 0 { self.dur = d }
+                }
+            }
+            .store(in: &itemBag)
+        pItem.publisher(for: \.presentationSize)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] size in
+                if size.width > 0 && size.height > 0 { self?.ratio = size.width / size.height }
+            }
+            .store(in: &itemBag)
+        NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime, object: pItem)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.itemEnded() }
+            .store(in: &itemBag)
+
+        player.replaceCurrentItem(with: pItem)
+        let saved: Int64 = PerVideo.get(item.key).positionMs ?? 0
+        if saved > 0 {
+            pos = saved
+            player.seek(to: cm(saved), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor in self?.startPlayback() }
+            }
+        } else {
+            startPlayback()
+        }
+        loadTracks(for: pItem, gen: gen)
+        restoreExternalSub(for: item, gen: gen)
+    }
+
+    private func startPlayback() {
+        ended = false
+        player.defaultRate = Float(playerSpeeds[speedIdx])
+        player.play()
+    }
+
+    private func resolveURL(_ item: PlayItem) -> URL {
+        var url: URL = item.url
+        if let bm = item.bookmark {
+            var stale = false
+            if let u = try? URL(resolvingBookmarkData: bm, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) { url = u }
+        }
+        if item.scoped || item.bookmark != nil {
+            if url.startAccessingSecurityScopedResource() { accessURL = url }
+        }
+        return url
+    }
+
+    private func endAccess() {
+        accessURL?.stopAccessingSecurityScopedResource()
+        accessURL = nil
+    }
+
+    private func itemEnded() {
+        if looping {
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor in self?.player.play() }
+            }
+        } else if hasNext {
+            savePosition()
+            load(index + 1)
+        } else {
+            player.pause()
+            ended = true
+            hud = true
+            hudBump += 1
+        }
+    }
+
+    func next() { if index + 1 < items.count { load(index + 1) } }
+    func prev() { if index > 0 { load(index - 1) } }
+
+    // MARK: position / seeking
+
+    func cm(_ ms: Int64) -> CMTime { CMTime(value: ms, timescale: 1000) }
+
+    func currentMs() -> Int64 {
+        let s: Double = player.currentTime().seconds
+        return s.isFinite ? Int64(max(s, 0) * 1000) : 0
+    }
+
+    func itemDurationMs() -> Int64 {
+        guard let d = player.currentItem?.duration, d.isNumeric else { return 0 }
+        let s: Double = d.seconds
+        return s.isFinite && s > 0 ? Int64(s * 1000) : 0
+    }
+
+    /// Fresh duration (0 = not known yet).
+    func durationNow() -> Int64 {
+        let d: Int64 = itemDurationMs()
+        if d > 0 { dur = d }
+        return d
+    }
+
+    func refreshPosition() {
+        if scrub != nil { return }
+        pos = currentMs()
+        let d: Int64 = itemDurationMs()
+        if d > 0 { dur = d }
+    }
+
+    var wantsPlay: Bool { player.timeControlStatus != .paused }
+
+    func pausePlayback() { player.pause() }
+    func resumePlayback() { player.play() }
+
+    func togglePlay() {
+        if wantsPlay {
+            player.pause()
+        } else {
+            if ended { seekExact(0) }
+            ended = false
+            player.play()
+        }
+    }
+
+    func seekExact(_ ms: Int64) {
+        player.seek(to: cm(ms), toleranceBefore: .zero, toleranceAfter: .zero)
+        pos = ms
+    }
+
+    /// Seeks while a finger is still dragging: a little slack keeps the frames following smoothly.
+    func seekScrub(_ ms: Int64) {
+        let tol: CMTime = CMTime(seconds: 0.25, preferredTimescale: 600)
+        player.seek(to: cm(ms), toleranceBefore: tol, toleranceAfter: tol)
+    }
+
+    func seekBy(_ delta: Int64) {
+        let d: Int64 = itemDurationMs()
+        let top: Int64 = d > 0 ? d : Int64.max
+        let target: Int64 = min(max(currentMs() + delta, 0), top)
+        seekExact(target)
+        setOverlay(delta > 0 ? "forward.fill" : "backward.fill", delta > 0 ? "+10s" : "−10s")
+    }
+
+    func savePosition() {
+        guard player.currentItem != nil, index < items.count else { return }
+        let it: PlayItem = items[index]
+        let d: Int64 = itemDurationMs()
+        let p: Int64 = currentMs()
+        if d > 0 { VideoHistory.updateProgress(uri: it.key, positionMs: p, durationMs: d) }
+        let keep: Bool = d > 0 && p > 5_000 && p < d - 8_000
+        PerVideo.update(it.key) { $0.positionMs = keep ? p : nil }
+    }
+
+    // MARK: overlay + flash
+
+    func setOverlay(_ icon: String?, _ text: String, hold: Bool = false) {
+        serial += 1
+        overlay = PlayerOverlay(serial: serial, icon: icon, text: text, hold: hold)
+    }
+
+    func releaseOverlay() {
+        guard var o = overlay else { return }
+        serial += 1
+        o.serial = serial
+        o.hold = false
+        overlay = o
+    }
+
+    func showFlash(_ icon: String) {
+        serial += 1
+        flash = PlayerFlash(serial: serial, icon: icon)
+    }
+
+    // MARK: buttons
+
+    func cycleSpeed() {
+        speedIdx = (speedIdx + 1) % playerSpeeds.count
+        let r: Float = Float(playerSpeeds[speedIdx])
+        player.defaultRate = r
+        if player.timeControlStatus != .paused { player.rate = r }
+        hudBump += 1
+    }
+
+    func toggleLoop() { looping.toggle(); hudBump += 1 }
+
+    func toggleMute() { muted.toggle(); applyMute(); hudBump += 1 }
+
+    func applyMute() { player.isMuted = muted || audioOff }
+
+    func cycleAspect() {
+        aspectIdx = (aspectIdx + 1) % playerAspects.count
+        zoom = 1; panX = 0; panY = 0
+        setOverlay(nil, playerAspects[aspectIdx].name)
+        hudBump += 1
+    }
+
+    func rotateTapped() {
+        setOverlay("rotate.left", cycleOrientation())
+        hudBump += 1
+    }
+
+    private func cycleOrientation() -> String {
+        orientationMode = (orientationMode + 1) % 3
+        if orientationMode == 1 { requestOrientation(.landscape); return "Landscape" }
+        if orientationMode == 2 { requestOrientation(.portrait); return "Portrait" }
+        requestOrientation(.all)
+        return "Auto-rotate"
+    }
+
+    private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
+        var scene: UIWindowScene? = nil
+        for s in UIApplication.shared.connectedScenes {
+            if let ws = s as? UIWindowScene { scene = ws; break }
+        }
+        guard let sc = scene else { return }
+        sc.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self] _ in
+            Task { @MainActor in self?.setOverlay("rotate.left", "Rotation isn't available in this window") }
+        }
+    }
+
+    func saveCaption() { CaptionPrefs.save(capStyle) }
+
+    // MARK: brightness / volume
+
+    func setBrightness(_ b: Double) {
+        brightness = min(max(b, 0.01), 1)
+        brightnessTouched = true
+        UIScreen.main.brightness = CGFloat(brightness)
+    }
+
+    func setVolume(_ v: Double) {
+        volume = min(max(v, 0), 1)
+        volumeTouched = true
+        PlayerSystemVolume.shared.set(Float(volume))
+    }
+
+    /// Saves the levels of the video that was playing, then applies the next one's (or the device's own, if new).
+    private func switchLevels(to item: PlayItem) {
+        levelItem = item
+        let d: PerVideoData = PerVideo.get(item.key)
+        if let b = d.brightness {
+            brightness = min(max(b, 0.01), 1)
+            UIScreen.main.brightness = CGFloat(brightness)
+            brightnessTouched = true
+        } else {
+            UIScreen.main.brightness = initialBrightness
+            brightness = Double(initialBrightness)
+            brightnessTouched = false
+        }
+        if let v = d.volume {
+            volume = min(max(v, 0), 1)
+            PlayerSystemVolume.shared.set(Float(volume))
+            volumeTouched = true
+        } else {
+            volume = Double(PlayerSystemVolume.shared.get())
+            volumeTouched = false
+        }
+    }
+
+    private func saveLevels(_ item: PlayItem) {
+        let b: Double? = brightnessTouched ? Double(UIScreen.main.brightness) : nil
+        let v: Double? = volumeTouched ? volume : nil
+        if b == nil && v == nil { return }
+        PerVideo.update(item.key) { d in
+            if let b = b { d.brightness = b }
+            if let v = v { d.volume = v }
+        }
+    }
+
+    // MARK: picture in picture
+
+    func attachLayer(_ layer: AVPlayerLayer) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let c = AVPictureInPictureController(playerLayer: layer)
+        c?.delegate = pipDelegate
+        c?.canStartPictureInPictureAutomaticallyFromInline = true
+        pipController = c
+    }
+
+    func enterPip() {
+        guard AVPictureInPictureController.isPictureInPictureSupported(), let c = pipController else {
+            setOverlay(nil, "Picture-in-picture isn't available on this device")
+            return
+        }
+        if c.isPictureInPicturePossible { c.startPictureInPicture() }
+        else { setOverlay(nil, "Picture-in-picture isn't ready yet") }
+    }
+
+    func stopPip() {
+        if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
+    }
+
+    // MARK: audio / subtitle tracks
+
+    static func subPref() -> Bool? {
+        let d = UserDefaults.standard
+        return d.object(forKey: "video_sub_on") == nil ? nil : d.bool(forKey: "video_sub_on")
+    }
+    static func setSubPref(_ on: Bool) { UserDefaults.standard.set(on, forKey: "video_sub_on") }
+
+    private func loadTracks(for item: AVPlayerItem, gen: Int) {
+        Task { @MainActor in
+            let asset: AVAsset = item.asset
+            let aud: AVMediaSelectionGroup? = try? await asset.loadMediaSelectionGroup(for: .audible)
+            let leg: AVMediaSelectionGroup? = try? await asset.loadMediaSelectionGroup(for: .legible)
+            if gen != self.generation { return }
+            self.audioGroup = aud
+            self.textGroup = leg
+            if let g = aud { self.audioOptions = AVMediaSelectionGroup.playableMediaSelectionOptions(from: g.options) }
+            else { self.audioOptions = [] }
+            if let g = leg { self.textOptions = AVMediaSelectionGroup.playableMediaSelectionOptions(from: g.options) }
+            else { self.textOptions = [] }
+            self.tracksReady = true
+            self.refreshChoices()
+            if self.sub.ext != nil && self.sub.extOn { self.disableText(true) }
+            self.applySubPref()
+        }
+    }
+
+    private func optionLabel(_ o: AVMediaSelectionOption, _ n: Int) -> String {
+        let name: String = o.displayName
+        return name.isEmpty ? "Track \(n + 1)" : name
+    }
+
+    private func refreshChoices() {
+        guard let item = player.currentItem else { return }
+        let sel: AVMediaSelection = item.currentMediaSelection
+        if let g = audioGroup {
+            let chosen: AVMediaSelectionOption? = sel.selectedMediaOption(in: g)
+            var out: [TrackChoice] = []
+            for (i, o) in audioOptions.enumerated() {
+                out.append(TrackChoice(id: i, label: optionLabel(o, i), selected: chosen != nil && chosen == o))
+            }
+            audioChoices = out
+        } else {
+            audioChoices = []
+        }
+        if let g = textGroup {
+            let chosen: AVMediaSelectionOption? = sel.selectedMediaOption(in: g)
+            var out: [TrackChoice] = []
+            for (i, o) in textOptions.enumerated() {
+                out.append(TrackChoice(id: i, label: optionLabel(o, i), selected: chosen != nil && chosen == o))
+            }
+            textChoices = out
+            textOff = (chosen == nil)
+        } else {
+            textChoices = []
+            textOff = true
+        }
+    }
+
+    func setAudioOff() {
+        audioOff = true
+        applyMute()
+        hudBump += 1
+    }
+
+    func selectAudio(_ i: Int) {
+        guard let item = player.currentItem, let g = audioGroup, audioOptions.indices.contains(i) else { return }
+        item.select(audioOptions[i], in: g)
+        audioOff = false
+        applyMute()
+        refreshChoices()
+        hudBump += 1
+    }
+
+    func disableText(_ off: Bool) {
+        guard let item = player.currentItem, let g = textGroup else { return }
+        if off {
+            if g.allowsEmptySelection { item.select(nil, in: g) }
+        } else {
+            item.selectMediaOptionAutomatically(in: g)
+        }
+        refreshChoices()
+    }
+
+    func setTextOff() {
+        disableText(true)
+        hudBump += 1
+    }
+
+    func selectText(_ i: Int) {
+        guard let item = player.currentItem, let g = textGroup, textOptions.indices.contains(i) else { return }
+        item.select(textOptions[i], in: g)
+        refreshChoices()
+        hudBump += 1
+    }
+
+    /// Carries the last on/off choice over to this video's own subtitle tracks.
+    private func applySubPref() {
+        guard subReady, tracksReady, sub.ext == nil, let want = PlayerModel.subPref(),
+              let item = player.currentItem, let g = textGroup, !textOptions.isEmpty else { return }
+        let chosen: AVMediaSelectionOption? = item.currentMediaSelection.selectedMediaOption(in: g)
+        if !want {
+            if chosen != nil { disableText(true) }
+        } else if autoKey != itemKey {
+            autoKey = itemKey
+            if chosen == nil, let first = textOptions.first {
+                item.select(first, in: g)
+                refreshChoices()
+            }
+        }
+    }
+
+    // MARK: opened subtitle file (kept per video, with its sync)
+
+    private func restoreExternalSub(for item: PlayItem, gen: Int) {
+        Task { @MainActor in
+            let d: PerVideoData = PerVideo.get(item.key)
+            var loaded: ExtSub? = nil
+            if let bm = d.subBookmark {
+                let name: String? = d.subName
+                loaded = await Task.detached { PlayerSubLoader.load(bookmark: bm, fallbackName: name) }.value
+            }
+            if gen != self.generation { return }
+            if let e = loaded {
+                self.sub.ext = e
+                self.sub.extOn = PlayerModel.subPref() != false
+                self.sub.offsetMs = d.subOffsetMs ?? 0
+                self.sub.speed = d.subSpeed ?? 1
+                self.sub.disabledByExt = true
+                if self.tracksReady { self.disableText(true) }
+            } else {
+                self.sub.ext = nil
+                self.sub.extOn = false
+                self.sub.offsetMs = 0
+                self.sub.speed = 1
+                self.sub.disabledByExt = false
+            }
+            self.subReady = true
+            self.applySubPref()
+        }
+    }
+
+    func saveSubState() {
+        guard subReady, index < items.count else { return }
+        let key: String = items[index].key
+        let hasExt: Bool = sub.ext != nil
+        let off: Int64 = sub.offsetMs
+        let spd: Double = sub.speed
+        PerVideo.update(key) { d in
+            if !hasExt {
+                d.subBookmark = nil; d.subName = nil; d.subOffsetMs = nil; d.subSpeed = nil
+            } else {
+                d.subOffsetMs = off
+                d.subSpeed = spd
+            }
+        }
+    }
+
+    func pickedSubtitle(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first, index < items.count else { return }
+        let key: String = items[index].key
+        Task { @MainActor in
+            let loaded: (ExtSub, Data?)? = await Task.detached { () -> (ExtSub, Data?)? in
+                let ok: Bool = url.startAccessingSecurityScopedResource()
+                defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url), data.count <= 8_000_000 else { return nil }
+                let cues: [SubCue] = SubParser.parse(SubParser.decode(data))
+                if cues.isEmpty { return nil }
+                let bm: Data? = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                return (ExtSub(uri: url.absoluteString, name: url.lastPathComponent, cues: cues), bm)
+            }.value
+            guard let (e, bm) = loaded else {
+                self.alertTitle = "Couldn't read that subtitle file"
+                self.alertText = "SRT, VTT and ASS files work."
+                return
+            }
+            if key != (self.index < self.items.count ? self.items[self.index].key : "") { return }
+            self.sub.ext = e
+            self.sub.extOn = true
+            self.sub.offsetMs = 0
+            self.sub.speed = 1
+            self.sub.disabledByExt = true
+            self.disableText(true)
+            PlayerModel.setSubPref(true)
+            PerVideo.update(key) { d in
+                d.subBookmark = bm
+                d.subName = e.name
+                d.subOffsetMs = 0
+                d.subSpeed = 1
+            }
+            self.subReady = true
+        }
+    }
+}
+
+// MARK: - picture layer (aspect presets, two-finger resize)
+
+final class PlayerLayerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { return layer as! AVPlayerLayer }
+}
+
+final class PlayerContainerView: UIView {
+    let picture = PlayerLayerView()
+    private var kind = 0
+    private var ratio: CGFloat = 0
+    private var zoom: CGFloat = 1
+    private var panX: CGFloat = 0
+    private var panY: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        addSubview(picture)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(kind: Int, ratio: CGFloat, zoom: CGFloat, panX: CGFloat, panY: CGFloat) {
+        self.kind = kind
+        self.ratio = ratio
+        self.zoom = zoom
+        self.panX = panX
+        self.panY = panY
+        applyLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyLayout()
+    }
+
+    private func applyLayout() {
+        let b: CGRect = bounds
+        var f: CGRect = b
+        switch kind {
+        case 1:
+            picture.playerLayer.videoGravity = .resize
+        case 2:
+            picture.playerLayer.videoGravity = .resizeAspectFill
+        case 3:
+            picture.playerLayer.videoGravity = .resize
+            if ratio > 0 && b.width > 0 && b.height > 0 {
+                var w: CGFloat = b.width
+                var h: CGFloat = w / ratio
+                if h > b.height { h = b.height; w = h * ratio }
+                f = CGRect(x: (b.width - w) / 2, y: (b.height - h) / 2, width: w, height: h)
+            }
+        default:
+            picture.playerLayer.videoGravity = .resizeAspect
+        }
+        picture.transform = .identity
+        picture.frame = f
+        if zoom != 1 || panX != 0 || panY != 0 {
+            picture.transform = CGAffineTransform(translationX: panX, y: panY).scaledBy(x: zoom, y: zoom)
+        }
+    }
+}
+
+struct PlayerPictureView: UIViewRepresentable {
+    @ObservedObject var model: PlayerModel
+
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let v = PlayerContainerView()
+        v.picture.playerLayer.player = model.player
+        let layer: AVPlayerLayer = v.picture.playerLayer
+        let m: PlayerModel = model
+        Task { @MainActor in m.attachLayer(layer) }
+        return v
+    }
+
+    func updateUIView(_ v: PlayerContainerView, context: Context) {
+        let idx: Int = min(max(model.aspectIdx, 0), playerAspects.count - 1)
+        let a: PlayerAspect = playerAspects[idx]
+        let pip: Bool = model.inPip
+        let r: CGFloat = a.kind == 3 ? a.ratio : 0
+        v.update(kind: pip ? 0 : a.kind, ratio: r, zoom: pip ? 1 : model.zoom, panX: pip ? 0 : model.panX, panY: pip ? 0 : model.panY)
+    }
+}
+
+// MARK: - gesture layer: the Android pointer state machine, ported touch by touch
+
+@MainActor
+final class PlayerGestureView: UIView {
+    weak var model: PlayerModel?
+
+    private var active: [UITouch] = []
+    private var started = false
+    private var axis = 0            // 0 undecided / tap, 1 horizontal seek, 2 vertical, 3 pinch, 4 caption drag, 5 caption resize, 6 swipe down (PiP)
+    private var zone = 1
+    private var leftSide = true
+    private var capHit = false
+    private var pipFired = false
+    private var dx: CGFloat = 0
+    private var dy: CGFloat = 0
+    private var downTime: Double = 0
+    private var lastTime: Double = 0
+
+    // kept between gestures (double taps)
+    private var lastTap: Double = 0
+    private var lastTapZone = -1
+    private var chainUntil: Double = 0
+    private var hudBefore = true
+
+    // live scrubbing
+    private var seekStart: Int64 = 0
+    private var seekTarget: Int64 = 0
+    private var seekSpan: Int64 = 60_000
+    private var scrubbing = false
+    private var wasPlaying = false
+    private var lastSeekAt: Double = 0
+
+    private let slop: CGFloat = 10
+    private let capPad: CGFloat = 28
+    private let pipDist: CGFloat = 72
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        backgroundColor = .clear
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches { active.append(t) }
+        if !started, let first = active.first { begin(first) }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard started, let m = model else { return }
+        if let t = touches.first { lastTime = t.timestamp * 1000 }
+        if m.locked { return }
+        let w: CGFloat = max(bounds.width, 1)
+        let h: CGFloat = max(bounds.height, 1)
+        if active.count >= 2 { pinch(m, w, h); return }
+        if axis == 3 || axis == 5 { return }          // one finger left after a pinch: ignore
+        guard let ch = active.first else { return }
+        let p: CGPoint = ch.location(in: self)
+        let pp: CGPoint = ch.previousLocation(in: self)
+        let d = CGPoint(x: p.x - pp.x, y: p.y - pp.y)
+        if axis == 0 { decide(m, d, w, h) } else { act(m, d, w, h) }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            lastTime = t.timestamp * 1000
+            active.removeAll { $0 === t }
+        }
+        if active.isEmpty && started { finish(lifted: true) }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            lastTime = t.timestamp * 1000
+            active.removeAll { $0 === t }
+        }
+        if active.isEmpty && started { finish(lifted: false) }
+    }
+
+    private func begin(_ t: UITouch) {
+        guard let m = model else { return }
+        started = true
+        let p: CGPoint = t.location(in: self)
+        let w: CGFloat = max(bounds.width, 1)
+        let xFrac: CGFloat = p.x / w
+        zone = xFrac < 0.33 ? 0 : (xFrac > 0.67 ? 2 : 1)
+        leftSide = xFrac < 0.5
+        capHit = false
+        if !m.locked, let r = m.captionRect {
+            capHit = r.insetBy(dx: -capPad, dy: -capPad).contains(p)
+        }
+        axis = 0
+        pipFired = false
+        dx = 0
+        dy = 0
+        downTime = t.timestamp * 1000
+        lastTime = downTime
+    }
+
+    private func clampD(_ v: Double, _ lo: Double, _ hi: Double) -> Double { return min(max(v, lo), hi) }
+
+    private func moveCaption(_ m: PlayerModel, _ ddx: CGFloat, _ ddy: CGFloat, _ w: CGFloat, _ h: CGFloat) {
+        var s: CaptionStyle = m.capStyle
+        s.dx = clampD(s.dx + Double(ddx / w), -0.5, 0.5)
+        s.dy = clampD(s.dy + Double(ddy / h), -0.95, 0.08)
+        m.capStyle = s
+    }
+
+    private func decide(_ m: PlayerModel, _ d: CGPoint, _ w: CGFloat, _ h: CGFloat) {
+        dx += d.x
+        dy += d.y
+        if abs(dx) <= slop && abs(dy) <= slop { return }
+        if capHit { axis = 4 }
+        else if abs(dx) > abs(dy) { axis = 1 }
+        else if zone == 1 { axis = 6 }
+        else { axis = 2 }
+
+        if axis == 6 {
+            // middle of the screen: only a swipe DOWN does something (shrink into picture-in-picture)
+            dx = 0
+        } else if axis == 4 {
+            // dragging a caption: it follows the finger from the first pixel
+            moveCaption(m, dx, dy, w, h)
+            dx = 0
+            dy = 0
+        } else if axis == 1 {
+            seekStart = m.currentMs()
+            let total: Int64 = m.durationNow()
+            seekSpan = total <= 0 ? 60_000 : min(max(total / 2, 60_000), 300_000)
+            dx = 0
+            // live scrubbing: hold playback, show the progress bar, and let the frames follow the finger
+            seekTarget = seekStart
+            wasPlaying = m.wantsPlay
+            scrubbing = true
+            lastSeekAt = 0
+            m.pausePlayback()
+            m.hud = true
+            m.hudBump += 1
+        } else {
+            dy = 0
+            if !leftSide { m.volume = Double(PlayerSystemVolume.shared.get()) }     // pick up hardware-key changes
+        }
+    }
+
+    private func act(_ m: PlayerModel, _ d: CGPoint, _ w: CGFloat, _ h: CGFloat) {
+        if axis == 6 {
+            dy += d.y
+            if !pipFired && dy > pipDist {
+                pipFired = true
+                if m.wantsPlay {
+                    m.setOverlay(nil, "Picture-in-picture")
+                    m.enterPip()
+                } else {
+                    m.setOverlay(nil, "Play the video to use picture-in-picture")
+                }
+            } else if !pipFired && dy > pipDist / 3 {
+                m.setOverlay(nil, "Keep swiping down for picture-in-picture", hold: true)
+            }
+        } else if axis == 4 {
+            moveCaption(m, d.x, d.y, w, h)
+        } else if axis == 1 {
+            dx += d.x
+            let total: Int64 = m.durationNow()
+            let delta: Int64 = Int64(dx / w * CGFloat(seekSpan))
+            let top: Int64 = total > 0 ? total : Int64.max
+            seekTarget = min(max(seekStart + delta, 0), top)
+            let diff: Int64 = (seekTarget - seekStart) / 1000
+            let sign: String = diff >= 0 ? "+" : "−"
+            // the picture follows the finger and the bar moves with it
+            if lastTime - lastSeekAt >= 60 {
+                lastSeekAt = lastTime
+                m.seekScrub(seekTarget)
+            }
+            m.pos = seekTarget
+            if total > 0 { m.scrub = Double(seekTarget) / Double(total) }
+            m.hudBump += 1
+            let text: String = "\(sign)\(fmtDuration(abs(diff) * 1000))   \(fmtDuration(seekTarget))"
+            m.setOverlay(diff >= 0 ? "forward.fill" : "backward.fill", text, hold: true)
+        } else {
+            let f: Double = Double(-d.y / h)
+            if leftSide {
+                m.setBrightness(m.brightness + f * 1.2)
+                m.setOverlay("sun.max.fill", "\(Int((m.brightness * 100).rounded()))%")
+            } else {
+                m.setVolume(m.volume + f * 1.6)
+                if m.muted && m.volume > 0 { m.muted = false; m.applyMute() }
+                let icon: String = m.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
+                m.setOverlay(icon, "\(Int((m.volume * 100).rounded()))%")
+            }
+        }
+    }
+
+    private func pinch(_ m: PlayerModel, _ w: CGFloat, _ h: CGFloat) {
+        guard active.count >= 2 else { return }
+        let a: UITouch = active[0]
+        let b: UITouch = active[1]
+        let a1: CGPoint = a.location(in: self)
+        let a0: CGPoint = a.previousLocation(in: self)
+        let b1: CGPoint = b.location(in: self)
+        let b0: CGPoint = b.previousLocation(in: self)
+        let cur: CGFloat = hypot(a1.x - b1.x, a1.y - b1.y)
+        let prev: CGFloat = hypot(a0.x - b0.x, a0.y - b0.y)
+        let factor: CGFloat = prev > 0.5 ? cur / prev : 1
+        let mid = CGPoint(x: (a1.x + b1.x) / 2, y: (a1.y + b1.y) / 2)
+        let panDX: CGFloat = (a1.x + b1.x) / 2 - (a0.x + b0.x) / 2
+        let panDY: CGFloat = (a1.y + b1.y) / 2 - (a0.y + b0.y) / 2
+
+        if axis != 3 && axis != 5 {
+            var onCap: Bool = capHit
+            if !onCap, let r = m.captionRect { onCap = r.insetBy(dx: -capPad, dy: -capPad).contains(mid) }
+            axis = onCap ? 5 : 3
+        }
+        if axis == 5 {
+            var s: CaptionStyle = m.capStyle
+            s.scale = clampD(s.scale * Double(factor), 0.4, 4)
+            m.capStyle = s
+            m.setOverlay(nil, "Caption \(Int((s.scale * 100).rounded()))%", hold: true)
+            return
+        }
+        m.zoom = min(max(m.zoom * factor, 0.5), 4)
+        let mx: CGFloat = max(0, m.zoom - 1) * w / 2
+        let my: CGFloat = max(0, m.zoom - 1) * h / 2
+        m.panX = min(max(m.panX + panDX, -mx), mx)
+        m.panY = min(max(m.panY + panDY, -my), my)
+        m.setOverlay("plus.magnifyingglass", "\(Int((m.zoom * 100).rounded()))%", hold: true)
+    }
+
+    private func finish(lifted: Bool) {
+        started = false
+        guard let m = model else { return }
+        if scrubbing {
+            // finger up (or a second finger arrived): settle on the exact frame under the finger and carry on
+            scrubbing = false
+            if axis == 1 { m.seekExact(seekTarget) }
+            m.scrub = nil
+            if wasPlaying { m.resumePlayback() }
+        }
+        switch axis {
+        case 1, 3, 6:
+            m.releaseOverlay()
+        case 4, 5:
+            m.saveCaption()
+            m.releaseOverlay()
+        case 0:
+            if lifted && lastTime - downTime < 350 { handleTap(m) }
+        default:
+            break
+        }
+    }
+
+    private func handleTap(_ m: PlayerModel) {
+        let now: Double = lastTime
+        let chain: Bool = zone != 1 && now < chainUntil                 // keep tapping the side to keep seeking
+        let dbl: Bool = lastTapZone == zone && now - lastTap < 300
+        if !m.locked && (chain || dbl) {
+            lastTap = 0
+            lastTapZone = -1
+            m.hud = hudBefore
+            if zone == 1 {
+                m.togglePlay()
+                m.showFlash(m.wantsPlay ? "play.fill" : "pause.fill")
+            } else if zone == 0 {
+                m.seekBy(-10_000)
+            } else {
+                m.seekBy(10_000)
+            }
+            if zone != 1 { chainUntil = now + 450 }
+        } else {
+            hudBefore = m.hud
+            m.hud.toggle()
+            m.hudBump += 1
+            lastTap = now
+            lastTapZone = zone
+        }
+    }
+}
+
+struct PlayerGestureLayer: UIViewRepresentable {
+    let model: PlayerModel
+
+    func makeUIView(context: Context) -> PlayerGestureView {
+        let v = PlayerGestureView()
+        v.model = model
+        PlayerSystemVolume.shared.attach(to: v)
+        return v
+    }
+
+    func updateUIView(_ uiView: PlayerGestureView, context: Context) {
+        uiView.model = model
+    }
+}
+
+// MARK: - small controls
+
+struct PlayerThinSeekBar: View {
+    let progress: Double
+    let onChange: (Double) -> Void
+    let onFinish: () -> Void
+    @State private var dragging = false
+
+    var body: some View {
+        GeometryReader { g in
+            Canvas { ctx, size in
+                let cy: CGFloat = size.height / 2
+                let th: CGFloat = 3
+                let x: CGFloat = CGFloat(min(max(progress, 0), 1)) * size.width
+                let track = CGRect(x: 0, y: cy - th / 2, width: size.width, height: th)
+                ctx.fill(Path(roundedRect: track, cornerRadius: th / 2), with: .color(Color.white.opacity(0.33)))
+                let done = CGRect(x: 0, y: cy - th / 2, width: x, height: th)
+                ctx.fill(Path(roundedRect: done, cornerRadius: th / 2), with: .color(VP.accent))
+                let r: CGFloat = dragging ? 8 : 6
+                ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: cy - r, width: r * 2, height: r * 2)), with: .color(VP.accent))
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        dragging = true
+                        onChange(Double(min(max(v.location.x / max(g.size.width, 1), 0), 1)))
+                    }
+                    .onEnded { _ in
+                        dragging = false
+                        onFinish()
+                    }
+            )
+        }
+        .frame(height: 30)
+    }
+}
+
+struct PlayerAspectIcon: View {
+    let tint: Color
+    var body: some View {
+        Canvas { ctx, size in
+            let sw: CGFloat = 2
+            let rect = CGRect(x: sw / 2, y: size.height * 0.2, width: size.width - sw, height: size.height * 0.6)
+            ctx.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(tint), lineWidth: sw)
+            let cy: CGFloat = size.height / 2
+            let l: CGFloat = size.width * 0.28
+            let r: CGFloat = size.width * 0.72
+            let a: CGFloat = 3
+            var p = Path()
+            p.move(to: CGPoint(x: l, y: cy)); p.addLine(to: CGPoint(x: r, y: cy))
+            p.move(to: CGPoint(x: l, y: cy)); p.addLine(to: CGPoint(x: l + a, y: cy - a))
+            p.move(to: CGPoint(x: l, y: cy)); p.addLine(to: CGPoint(x: l + a, y: cy + a))
+            p.move(to: CGPoint(x: r, y: cy)); p.addLine(to: CGPoint(x: r - a, y: cy - a))
+            p.move(to: CGPoint(x: r, y: cy)); p.addLine(to: CGPoint(x: r - a, y: cy + a))
+            ctx.stroke(p, with: .color(tint), style: StrokeStyle(lineWidth: sw, lineCap: .butt))
+        }
+        .frame(width: 26, height: 26)
+    }
+}
+
+struct PlayerPipIcon: View {
+    let tint: Color
+    var body: some View {
+        Canvas { ctx, size in
+            let sw: CGFloat = 2
+            let rect = CGRect(x: sw / 2, y: size.height * 0.2, width: size.width - sw, height: size.height * 0.6)
+            ctx.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(tint), lineWidth: sw)
+            let small = CGRect(x: size.width * 0.5, y: size.height * 0.5, width: size.width * 0.38, height: size.height * 0.22)
+            ctx.fill(Path(small), with: .color(tint))
+            let a: CGFloat = 3
+            let s = CGPoint(x: size.width * 0.2, y: size.height * 0.35)
+            let e = CGPoint(x: size.width * 0.42, y: size.height * 0.55)
+            var p = Path()
+            p.move(to: s); p.addLine(to: e)
+            p.move(to: e); p.addLine(to: CGPoint(x: e.x - a * 1.4, y: e.y))
+            p.move(to: e); p.addLine(to: CGPoint(x: e.x, y: e.y - a * 1.4))
+            ctx.stroke(p, with: .color(tint), style: StrokeStyle(lineWidth: sw, lineCap: .butt))
+        }
+        .frame(width: 26, height: 26)
+    }
+}
+
+struct PlayerRoundBtn<Content: View>: View {
+    let action: () -> Void
+    let content: Content
+
+    init(action: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.action = action
+        self.content = content()
+    }
+
+    var body: some View {
+        Button(action: action) {
+            content
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(Color(hex: 0x555555).opacity(0.4)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 8)
+    }
+}
+
+struct PlayerHudIcon: View {
+    let symbol: String
+    var enabled: Bool = true
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 22, weight: .regular))
+                .foregroundStyle(Color.white.opacity(enabled ? 1 : 0.3))
+                .frame(width: 46, height: 46)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+}
+
+private struct PlayerCCButton: View {
+    @ObservedObject var sub: SubState
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text("CC").font(.system(size: 15, weight: .bold))
+                .foregroundStyle((sub.ext != nil && sub.extOn) ? VP.accent : Color.white)
+                .frame(width: 46, height: 46)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - captions on the picture
+
+struct PlayerCaptionLayer: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject var sub: SubState
+    let size: CGSize
+    @State private var extText = ""
+
+    var body: some View {
+        let useExt: Bool = sub.ext != nil && sub.extOn
+        let text: String = useExt ? extText : model.embeddedText
+        ZStack(alignment: .bottom) {
+            Color.clear
+            if !text.isEmpty {
+                CaptionText(text: text, style: model.capStyle)
+                    .background(
+                        GeometryReader { g in
+                            Color.clear
+                                .onAppear { model.captionRect = g.frame(in: .named("pl")) }
+                                .onChange(of: g.frame(in: .named("pl"))) { _, r in model.captionRect = r }
+                                .onDisappear { model.captionRect = nil }
+                        }
+                    )
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 36)
+                    .offset(x: CGFloat(model.capStyle.dx) * size.width, y: CGFloat(model.capStyle.dy) * size.height)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .allowsHitTesting(false)
+        .task(id: "\(sub.ext != nil)-\(sub.extOn)") {
+            if sub.ext != nil && sub.extOn {
+                while !Task.isCancelled {
+                    let t: String = sub.at(model.currentMs())
+                    if t != extText { extText = t }
+                    try? await Task.sleep(nanoseconds: 70_000_000)
+                }
+            } else if !extText.isEmpty {
+                extText = ""
+            }
+        }
+    }
+}
+
+/// Saves the subtitle file's sync whenever it changes.
+private struct PlayerSubSync: View {
+    @ObservedObject var sub: SubState
+    let model: PlayerModel
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: sub.offsetMs) { _, _ in model.saveSubState() }
+            .onChange(of: sub.speed) { _, _ in model.saveSubState() }
+            .onChange(of: sub.ext?.uri) { _, _ in model.saveSubState() }
+    }
+}
+
+// MARK: - the HUD
+
+struct PlayerHUD: View {
+    @ObservedObject var model: PlayerModel
+    let safe: EdgeInsets
+    let onBack: () -> Void
+
+    var body: some View {
+        ZStack {
+            if model.locked {
+                lockedView
+            } else {
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer(minLength: 0)
+                    bottomBar
+                }
+            }
+        }
+    }
+
+    private var lockedView: some View {
+        HStack {
+            Button { model.locked = false; model.hudBump += 1 } label: {
+                Image(systemName: "lock.fill").font(.system(size: 24)).foregroundStyle(VP.accent)
+                    .frame(width: 52, height: 52)
+                    .background(Circle().fill(Color.black.opacity(0.6)))
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 24)
+            Spacer()
+        }
+    }
+
+    private var speedLabel: String {
+        let s: String = String(playerSpeeds[model.speedIdx]) + "X"
+        return s.replacingOccurrences(of: ".0X", with: "X").uppercased()
+    }
+
+    private var topBar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                PlayerHudIcon(symbol: "arrow.left", action: onBack)
+                Text(model.title)
+                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+                    .allowsHitTesting(false)
+            }
+            HStack(spacing: 0) {
+                PlayerRoundBtn(action: { model.cycleSpeed() }) {
+                    Text(speedLabel).font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
+                }
+                PlayerRoundBtn(action: { model.toggleLoop() }) {
+                    Image(systemName: model.looping ? "repeat.1" : "repeat").font(.system(size: 20))
+                        .foregroundStyle(model.looping ? VP.accent : Color.white)
+                }
+                PlayerRoundBtn(action: { model.toggleMute() }) {
+                    Image(systemName: model.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").font(.system(size: 20))
+                        .foregroundStyle(model.muted ? VP.accent : Color.white)
+                }
+                PlayerRoundBtn(action: { model.showTracks = true; model.hudBump += 1 }) {
+                    Image(systemName: "headphones").font(.system(size: 20)).foregroundStyle(.white)
+                }
+                PlayerRoundBtn(action: { model.rotateTapped() }) {
+                    Image(systemName: "rotate.left").font(.system(size: 20)).foregroundStyle(.white)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 6)
+            .padding(.top, 4)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .padding(.top, safe.top)
+        .background(
+            LinearGradient(colors: [Color.black.opacity(0.7), Color.clear], startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private var bottomBar: some View {
+        let shownMs: Int64 = model.scrub != nil ? Int64((model.scrub ?? 0) * Double(model.dur)) : model.pos
+        let progress: Double = model.scrub ?? (model.dur > 0 ? min(max(Double(model.pos) / Double(model.dur), 0), 1) : 0)
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text(fmtDuration(shownMs)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.white)
+                    .allowsHitTesting(false)
+                PlayerThinSeekBar(
+                    progress: progress,
+                    onChange: { f in model.scrub = f; model.hudBump += 1 },
+                    onFinish: {
+                        if let f = model.scrub { model.seekExact(Int64(f * Double(model.dur))) }
+                        model.scrub = nil
+                    }
+                )
+                .padding(.horizontal, 12)
+                Text("-" + fmtDuration(max(model.dur - model.pos, 0))).font(.system(size: 13).monospacedDigit()).foregroundStyle(.white)
+                    .allowsHitTesting(false)
+            }
+            ZStack {
+                HStack(spacing: 0) {
+                    PlayerHudIcon(symbol: "lock.fill") { model.locked = true; model.hud = true; model.hudBump += 1 }
+                    PlayerCCButton(sub: model.sub) { model.showTracks = true; model.hudBump += 1 }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 0) {
+                    PlayerHudIcon(symbol: "backward.end.fill", enabled: model.hasPrev) { model.prev() }
+                    Button { model.togglePlay(); model.hudBump += 1 } label: {
+                        Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 34)).foregroundStyle(.white)
+                            .frame(width: 56, height: 56)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 18)
+                    PlayerHudIcon(symbol: "forward.end.fill", enabled: model.hasNext) { model.next() }
+                }
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    // picture size: presets (Fit, Stretch, Zoom, 16:9, 4:3, 21:9); pinch with two fingers for any size
+                    Button { model.cycleAspect() } label: {
+                        PlayerAspectIcon(tint: .white).frame(width: 46, height: 46).contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    Button { model.enterPip() } label: {
+                        PlayerPipIcon(tint: .white).frame(width: 46, height: 46).contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 4)
+        .padding(.bottom, safe.bottom)
+        .background(
+            LinearGradient(colors: [Color.clear, Color.black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+        )
+    }
+}
+
+private struct PlayerOverlayPill: View {
+    let overlay: PlayerOverlay
+    var body: some View {
+        HStack(spacing: 10) {
+            if let icon = overlay.icon {
+                Image(systemName: icon).font(.system(size: 18)).foregroundStyle(.white)
+            }
+            Text(overlay.text).font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 24).fill(Color.black.opacity(0.7)))
+    }
+}
+
+// MARK: - the screen
+
+struct VideoPlayerScreen: View {
+    let request: PlayRequest
+    let close: () -> Void
+    @StateObject private var model = PlayerModel()
+
+    private var alertShown: Binding<Bool> {
+        Binding<Bool>(get: { model.alertTitle != nil }, set: { v in if !v { model.alertTitle = nil } })
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                PlayerPictureView(model: model)
+                PlayerCaptionLayer(model: model, sub: model.sub, size: geo.size)
+                if model.inPip {
+                    pipNote
+                } else {
+                    controls(geo)
+                }
+                if model.showTracks && !model.inPip {
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { model.showTracks = false; model.hudBump += 1 }
+                    VStack {
+                        Spacer(minLength: 0)
+                        TrackPanel(model: model, sub: model.sub, container: geo.size)
+                    }
+                }
+                if model.showCap && !model.inPip {
+                    CaptionDialog(style: model.capStyle,
+                                  onChange: { s in model.capStyle = s; CaptionPrefs.save(s) },
+                                  onClose: { model.showCap = false; model.hudBump += 1 })
+                }
+                PlayerSubSync(sub: model.sub, model: model)
+            }
+            .coordinateSpace(name: "pl")
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .ignoresSafeArea()
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .preferredColorScheme(.dark)
+        .onAppear { model.start(request) }
+        .onDisappear { model.shutdown() }
+        .task(id: model.hud) {
+            // position is polled only while the HUD is showing
+            while model.hud && !Task.isCancelled {
+                model.refreshPosition()
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+        }
+        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)") {
+            // auto-hide the HUD while playing
+            if model.hud && model.isPlaying && !model.showTracks && !model.showCap {
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                if !Task.isCancelled { model.hud = false }
+            }
+        }
+        .task(id: model.overlay?.serial) {
+            if let o = model.overlay, !o.hold {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                if !Task.isCancelled && model.overlay?.serial == o.serial { model.overlay = nil }
+            }
+        }
+        .task(id: model.flash?.serial) {
+            if let f = model.flash {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                if !Task.isCancelled && model.flash?.serial == f.serial { model.flash = nil }
+            }
+        }
+        .fileImporter(isPresented: $model.showSubPicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+            model.pickedSubtitle(result)
+        }
+        .alert(model.alertTitle ?? "", isPresented: alertShown) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(model.alertText)
+        }
+    }
+
+    private func leave() {
+        model.shutdown()
+        close()
+    }
+
+    @ViewBuilder
+    private func controls(_ geo: GeometryProxy) -> some View {
+        ZStack {
+            PlayerGestureLayer(model: model)
+            if let f = model.flash {
+                Image(systemName: f.icon).font(.system(size: 40)).foregroundStyle(.white)
+                    .frame(width: 84, height: 84)
+                    .background(Circle().fill(Color.black.opacity(0.6)))
+                    .allowsHitTesting(false)
+            }
+            if let o = model.overlay {
+                VStack {
+                    PlayerOverlayPill(overlay: o).padding(.top, 56)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+            if model.buffering {
+                ProgressView().progressViewStyle(.circular).tint(VP.accent).scaleEffect(1.4)
+                    .allowsHitTesting(false)
+            }
+            PlayerHUD(model: model, safe: geo.safeAreaInsets, onBack: { leave() })
+                .opacity(model.hud ? 1 : 0)
+                .allowsHitTesting(model.hud)
+                .animation(.easeInOut(duration: 0.25), value: model.hud)
+        }
+    }
+
+    private var pipNote: some View {
+        ZStack {
+            Color.black
+            VStack(spacing: 14) {
+                Text("Playing in picture-in-picture").font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
+                Button { model.stopPip() } label: {
+                    Text("Back to the player").font(.system(size: 15, weight: .medium)).foregroundStyle(.white)
+                        .padding(.horizontal, 18).padding(.vertical, 9)
+                        .background(Capsule().fill(Color.white.opacity(0.2)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}

@@ -215,12 +215,19 @@ struct ArtBackground: View {
     @State private var img: UIImage?
 
     var body: some View {
-        ZStack {
-            Color(hex: 0x0B0D11)
-            if let img, song != nil {
-                Image(uiImage: img).resizable().interpolation(.high).scaledToFill()
-                Color.black.opacity(0.62)
+        // Sized by the space it is given (GeometryReader + clipped) so a "fill" picture can never make the
+        // screen on top of it wider or taller than the display.
+        GeometryReader { geo in
+            ZStack {
+                Color(hex: 0x0B0D11)
+                if let img, song != nil {
+                    Image(uiImage: img).resizable().interpolation(.high).scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height).clipped()
+                    Color.black.opacity(0.62)
+                }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
         .task(id: song?.id) {

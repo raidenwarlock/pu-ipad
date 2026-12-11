@@ -1,0 +1,568 @@
+import SwiftUI
+import AVFoundation
+
+// MARK: - subtitle files (SRT, VTT, ASS/SSA)
+
+struct SubCue {
+    let start: Int64
+    let end: Int64
+    let text: String
+}
+
+/// A subtitle file the viewer opened, already parsed.
+final class ExtSub: @unchecked Sendable {
+    let uri: String
+    let name: String
+    let cues: [SubCue]
+    init(uri: String, name: String, cues: [SubCue]) {
+        self.uri = uri
+        self.name = name
+        self.cues = cues
+    }
+}
+
+enum SubParser {
+    static func decode(_ bytes: Data) -> String {
+        let b: [UInt8] = [UInt8](bytes.prefix(2))
+        if b.count >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+            return String(data: bytes.dropFirst(2), encoding: .utf16LittleEndian) ?? ""
+        }
+        if b.count >= 2 && b[0] == 0xFE && b[1] == 0xFF {
+            return String(data: bytes.dropFirst(2), encoding: .utf16BigEndian) ?? ""
+        }
+        if let s = String(data: bytes, encoding: .utf8) { return s }
+        // old Latin-1 style subtitle files
+        if let s = String(data: bytes, encoding: .windowsCP1252) { return s }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func parse(_ raw: String) -> [SubCue] {
+        var t: String = raw
+        if t.hasPrefix("\u{FEFF}") { t.removeFirst() }
+        t = t.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let isAss: Bool = t.range(of: "[Script Info]", options: .caseInsensitive) != nil || t.contains("\nDialogue:")
+        let cues: [SubCue] = isAss ? ass(t) : srtVtt(t)
+        let good: [SubCue] = cues.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.end > $0.start }
+        return good.sorted { $0.start < $1.start }
+    }
+
+    private static let timeRegex: NSRegularExpression? =
+        try? NSRegularExpression(pattern: "^(?:(\\d+):)?(\\d{1,2}):(\\d{1,2})[.,](\\d{1,3})$")
+
+    /// "01:02:03,500", "02:03.5", "0:01:02.50" -> milliseconds, or -1.
+    static func time(_ raw: String) -> Int64 {
+        let s: String = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ns: NSString = s as NSString
+        guard let rx = timeRegex,
+              let m = rx.firstMatch(in: s, options: [], range: NSRange(location: 0, length: ns.length)) else { return -1 }
+        func g(_ i: Int) -> String {
+            let r: NSRange = m.range(at: i)
+            return r.location == NSNotFound ? "" : ns.substring(with: r)
+        }
+        let h: Int64 = Int64(g(1)) ?? 0
+        let mi: Int64 = Int64(g(2)) ?? 0
+        let se: Int64 = Int64(g(3)) ?? 0
+        var fr: String = g(4)
+        while fr.count < 3 { fr += "0" }
+        let ms: Int64 = Int64(fr) ?? 0
+        return (h * 3600 + mi * 60 + se) * 1000 + ms
+    }
+
+    private static func clean(_ s: String) -> String {
+        var t: String = s.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\{[^}]*\\}", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "&nbsp;", with: " ")
+        t = t.replacingOccurrences(of: "&amp;", with: "&")
+        t = t.replacingOccurrences(of: "&lt;", with: "<")
+        t = t.replacingOccurrences(of: "&gt;", with: ">")
+        let lines: [String] = t.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func srtVtt(_ t: String) -> [SubCue] {
+        var blocks: [[String]] = []
+        var cur: [String] = []
+        for line in t.components(separatedBy: "\n") {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                if !cur.isEmpty { blocks.append(cur); cur = [] }
+            } else {
+                cur.append(line)
+            }
+        }
+        if !cur.isEmpty { blocks.append(cur) }
+
+        var out: [SubCue] = []
+        for lines in blocks {
+            guard let i = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let parts: [String] = lines[i].components(separatedBy: "-->")
+            if parts.count < 2 { continue }
+            let a: Int64 = time(parts[0])
+            let endPart: String = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let endToken: String = endPart.components(separatedBy: " ").first ?? endPart
+            let b: Int64 = time(endToken)
+            if a < 0 || b < 0 { continue }
+            let body: String = lines.dropFirst(i + 1).joined(separator: "\n")
+            out.append(SubCue(start: a, end: b, text: clean(body)))
+        }
+        return out
+    }
+
+    private static func ass(_ t: String) -> [SubCue] {
+        var iStart = 1
+        var iEnd = 2
+        var iText = 9
+        var n = 10
+        var out: [SubCue] = []
+        for line in t.components(separatedBy: "\n") {
+            let l: String = line.trimmingCharacters(in: .whitespaces)
+            let lower: String = l.lowercased()
+            if lower.hasPrefix("format:") && l.contains("Text") {
+                let rest: String = String(l[l.index(after: l.firstIndex(of: ":")!)...])
+                let f: [String] = rest.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                iStart = f.firstIndex(of: "start") ?? -1
+                iEnd = f.firstIndex(of: "end") ?? -1
+                iText = f.firstIndex(of: "text") ?? -1
+                n = f.count
+            } else if lower.hasPrefix("dialogue:") {
+                var rest: String = String(l[l.index(after: l.firstIndex(of: ":")!)...])
+                while rest.hasPrefix(" ") { rest.removeFirst() }
+                let f: [String] = rest.split(separator: ",", maxSplits: max(n - 1, 0), omittingEmptySubsequences: false).map { String($0) }
+                if f.count < n || iStart < 0 || iEnd < 0 || iText < 0 { continue }
+                let a: Int64 = time(f[iStart])
+                let b: Int64 = time(f[iEnd])
+                if a < 0 || b < 0 { continue }
+                var txt: String = f[iText].replacingOccurrences(of: "\\N", with: "\n")
+                txt = txt.replacingOccurrences(of: "\\n", with: "\n")
+                out.append(SubCue(start: a, end: b, text: clean(txt)))
+            }
+        }
+        return out
+    }
+}
+
+/// What the subtitle panel edits: the opened file and its manual sync.
+@MainActor
+final class SubState: ObservableObject {
+    @Published var ext: ExtSub? = nil
+    /// True while the opened file (not an embedded track) is the one being shown.
+    @Published var extOn: Bool = false
+    /// Positive = subtitles appear later.
+    @Published var offsetMs: Int64 = 0
+    /// Subtitle timeline speed (1.0 = same as the video); fixes 23.976 vs 25 fps drift.
+    @Published var speed: Double = 1
+    /// We switched the file's own text track off so it doesn't draw on top of the opened file.
+    var disabledByExt: Bool = false
+
+    /// Text shown at video position [posMs] (overlapping lines are stacked).
+    func at(_ posMs: Int64) -> String {
+        guard let cues = ext?.cues, !cues.isEmpty else { return "" }
+        let t: Int64 = Int64(Double(posMs - offsetMs) * speed)
+        var lo = 0
+        var hi = cues.count - 1
+        var idx = -1
+        while lo <= hi {
+            let mid: Int = (lo + hi) / 2
+            if cues[mid].start <= t { idx = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        if idx < 0 { return "" }
+        var lines: [String] = []
+        var i = idx
+        while i >= 0 && idx - i < 8 {
+            if cues[i].end > t { lines.insert(cues[i].text, at: 0) }
+            i -= 1
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - caption look (global, all videos)
+
+struct CaptionStyle: Equatable {
+    var scale: Double = 1
+    var color: UInt32 = 0xFFFFFF
+    var bgAlpha: Double = 0
+    var edge: Int = 1            // 0 none, 1 outline, 2 shadow
+    var bold: Bool = true
+    var dx: Double = 0           // moved by dragging, as a fraction of the screen width / height
+    var dy: Double = 0
+}
+
+enum CaptionPrefs {
+    private static let d = UserDefaults.standard
+    private static func dbl(_ k: String, _ def: Double) -> Double {
+        d.object(forKey: "video_caption_" + k) == nil ? def : d.double(forKey: "video_caption_" + k)
+    }
+    static func load() -> CaptionStyle {
+        let def = CaptionStyle()
+        var s = CaptionStyle()
+        s.scale = dbl("scale", def.scale)
+        s.color = d.object(forKey: "video_caption_color") == nil ? def.color : UInt32(truncatingIfNeeded: d.integer(forKey: "video_caption_color"))
+        s.bgAlpha = dbl("bg", def.bgAlpha)
+        s.edge = d.object(forKey: "video_caption_edge") == nil ? def.edge : d.integer(forKey: "video_caption_edge")
+        s.bold = d.object(forKey: "video_caption_bold") == nil ? def.bold : d.bool(forKey: "video_caption_bold")
+        s.dx = dbl("dx", def.dx)
+        s.dy = dbl("dy", def.dy)
+        return s
+    }
+    static func save(_ s: CaptionStyle) {
+        d.set(s.scale, forKey: "video_caption_scale")
+        d.set(Int(s.color), forKey: "video_caption_color")
+        d.set(s.bgAlpha, forKey: "video_caption_bg")
+        d.set(s.edge, forKey: "video_caption_edge")
+        d.set(s.bold, forKey: "video_caption_bold")
+        d.set(s.dx, forKey: "video_caption_dx")
+        d.set(s.dy, forKey: "video_caption_dy")
+    }
+}
+
+struct CaptionText: View {
+    let text: String
+    let style: CaptionStyle
+
+    private static let dirs: [CGSize] = [
+        CGSize(width: -1, height: -1), CGSize(width: 0, height: -1), CGSize(width: 1, height: -1),
+        CGSize(width: -1, height: 0), CGSize(width: 1, height: 0),
+        CGSize(width: -1, height: 1), CGSize(width: 0, height: 1), CGSize(width: 1, height: 1),
+    ]
+
+    private func line(_ color: Color) -> some View {
+        Text(text)
+            .font(.system(size: CGFloat(20 * style.scale), weight: style.bold ? .bold : .regular))
+            .foregroundStyle(color)
+            .multilineTextAlignment(.center)
+    }
+
+    var body: some View {
+        let w: CGFloat = CGFloat(1.6 * style.scale)
+        ZStack {
+            if style.edge == 1 {
+                ForEach(0..<CaptionText.dirs.count, id: \.self) { i in
+                    line(Color.black)
+                        .offset(x: CaptionText.dirs[i].width * w, y: CaptionText.dirs[i].height * w)
+                }
+            }
+            if style.edge == 2 {
+                line(Color(hex: style.color)).shadow(color: .black, radius: 3, x: 2, y: 2)
+            } else {
+                line(Color(hex: style.color))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(Color.black.opacity(style.bgAlpha))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+// MARK: - track panel (audio + subtitles)
+
+struct TrackChoice: Identifiable {
+    let id: Int
+    let label: String
+    var selected: Bool
+}
+
+private let panelDim = Color(hex: 0xB0B8C4)
+private let panelAcc = Color(hex: 0xFF3B30)
+
+private func fmtOffset(_ ms: Int64) -> String {
+    let s: String = String(format: "%+.1fs", Double(ms) / 1000.0)
+    return s.replacingOccurrences(of: "+0.0s", with: "0.0s").replacingOccurrences(of: "-0.0s", with: "0.0s")
+}
+
+/// Bottom-centre track sheet: Audio on the left, Subtitles on the right, each with a collapsible header.
+struct TrackPanel: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject var sub: SubState
+    let container: CGSize
+    @State private var audioOpen = true
+    @State private var subOpen = true
+
+    var body: some View {
+        let landscape: Bool = container.width > container.height
+        let w: CGFloat = container.width * (landscape ? 0.56 : 0.96)
+        let h: CGFloat = container.height * (landscape ? 0.66 : 0.5)
+        HStack(spacing: 0) {
+            audioColumn
+            Rectangle().fill(Color.white.opacity(0.27)).frame(width: 1)
+            subtitleColumn
+        }
+        .frame(width: w, height: h)
+        .background(Color.black)
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 10))
+        .contentShape(Rectangle())
+        .onTapGesture { }          // taps inside the panel stay inside
+    }
+
+    private var audioColumn: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                TrackHeader(title: "Audio", open: audioOpen) { audioOpen.toggle() }
+                if audioOpen {
+                    if model.audioChoices.isEmpty {
+                        NoTrackNote()
+                    } else {
+                        TrackItem(selected: model.audioOff, label: "Disable track") { model.setAudioOff() }
+                        ForEach(model.audioChoices) { c in
+                            TrackItem(selected: !model.audioOff && c.selected, label: c.label) { model.selectAudio(c.id) }
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var subtitleColumn: some View {
+        let embeddedOn: Bool = !model.textOff && model.textChoices.contains(where: { $0.selected })
+        let syncOn: Bool = sub.ext != nil && sub.extOn
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                TrackHeader(title: "Subtitles", open: subOpen) { subOpen.toggle() }
+                if subOpen {
+                    if model.textChoices.isEmpty && sub.ext == nil {
+                        NoTrackNote()
+                    } else {
+                        TrackItem(selected: !sub.extOn && !embeddedOn, label: "Disable track") {
+                            sub.extOn = false
+                            model.setTextOff()
+                            PlayerModel.setSubPref(false)
+                        }
+                        if let e = sub.ext {
+                            TrackItem(selected: sub.extOn, label: e.name) {
+                                sub.extOn = true
+                                sub.disabledByExt = true
+                                model.setTextOff()
+                                PlayerModel.setSubPref(true)
+                            }
+                        }
+                        ForEach(model.textChoices) { c in
+                            TrackItem(selected: !sub.extOn && !model.textOff && c.selected, label: c.label) {
+                                sub.extOn = false
+                                model.selectText(c.id)
+                                PlayerModel.setSubPref(true)
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button { model.showSubPicker = true } label: {
+                            Text("Open subtitle file…").font(.system(size: 16)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+                        }
+                        .padding(.top, 8)
+                        if syncOn {
+                            StepRow(label: "Synchronization", value: fmtOffset(sub.offsetMs), bigLabel: "1s", smallLabel: "0.1",
+                                    minusBig: { sub.offsetMs -= 1000 }, minus: { sub.offsetMs -= 100 },
+                                    plus: { sub.offsetMs += 100 }, plusBig: { sub.offsetMs += 1000 })
+                            StepRow(label: "Speed", value: String(format: "%.1f%%", sub.speed * 100), bigLabel: "1%", smallLabel: "0.1",
+                                    minusBig: { sub.speed = min(max(sub.speed - 0.01, 0.8), 1.25) },
+                                    minus: { sub.speed = min(max(sub.speed - 0.001, 0.8), 1.25) },
+                                    plus: { sub.speed = min(max(sub.speed + 0.001, 0.8), 1.25) },
+                                    plusBig: { sub.speed = min(max(sub.speed + 0.01, 0.8), 1.25) })
+                            if sub.offsetMs != 0 || sub.speed != 1 {
+                                Button { sub.offsetMs = 0; sub.speed = 1 } label: {
+                                    Text("Reset sync").font(.system(size: 14)).foregroundStyle(panelAcc).padding(8)
+                                }
+                                .padding(.top, 6)
+                            }
+                        }
+                        Button { model.showCap = true } label: {
+                            Text("Customize captions…").font(.system(size: 16)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+                        }
+                        .padding(.top, 4)
+                    }
+                    .padding(.horizontal, 20)
+                }
+            }
+            .padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+private struct TrackHeader: View {
+    let title: String
+    let open: Bool
+    let toggle: () -> Void
+    var body: some View {
+        Button(action: toggle) {
+            HStack {
+                Text(title).font(.system(size: 18)).foregroundStyle(.white)
+                Spacer()
+                Image(systemName: "chevron.down").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                    .rotationEffect(.degrees(open ? 0 : 180))
+            }
+            .padding(.horizontal, 20).padding(.vertical, 18)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct TrackItem: View {
+    let selected: Bool
+    let label: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 0) {
+                ZStack {
+                    if selected { Text("✓").font(.system(size: 20, weight: .bold)).foregroundStyle(.white) }
+                }
+                .frame(width: 52)
+                Text(label).font(.system(size: 16)).foregroundStyle(selected ? Color.white : panelDim)
+                    .lineLimit(2).padding(.trailing, 12)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct NoTrackNote: View {
+    var body: some View {
+        Text("No track").font(.system(size: 16)).foregroundStyle(panelDim)
+            .frame(maxWidth: .infinity).padding(.vertical, 22)
+    }
+}
+
+private struct StepRow: View {
+    let label: String
+    let value: String
+    let bigLabel: String
+    let smallLabel: String
+    let minusBig: () -> Void
+    let minus: () -> Void
+    let plus: () -> Void
+    let plusBig: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.system(size: 16)).foregroundStyle(.white)
+            HStack(spacing: 0) {
+                StepPill(label: "−" + bigLabel, action: minusBig)
+                StepPill(label: "−" + smallLabel, action: minus)
+                Text(value).font(.system(size: 17)).foregroundStyle(.white).multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                    .background(Color.white.opacity(0.13)).clipShape(RoundedRectangle(cornerRadius: 6))
+                    .padding(.horizontal, 4)
+                StepPill(label: "+" + smallLabel, action: plus)
+                StepPill(label: "+" + bigLabel, action: plusBig)
+            }
+        }
+        .padding(.top, 8)
+    }
+}
+
+private struct StepPill: View {
+    let label: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 44, minHeight: 40)
+                .background(Capsule().fill(Color.white.opacity(0.2)))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 3)
+    }
+}
+
+// MARK: - caption style dialog
+
+private let captionColors: [UInt32] = [0xFFFFFF, 0xFFEB3B, 0x4DD0E1, 0x69F0AE, 0xFFB74D, 0xFF80AB]
+
+/// Caption look for every video: size, colour, background, edge, bold. Saved as you change it.
+struct CaptionDialog: View {
+    let style: CaptionStyle
+    let onChange: (CaptionStyle) -> Void
+    let onClose: () -> Void
+
+    private func scaleBinding() -> Binding<Double> {
+        Binding<Double>(get: { style.scale }, set: { v in var s = style; s.scale = v; onChange(s) })
+    }
+    private func bgBinding() -> Binding<Double> {
+        Binding<Double>(get: { style.bgAlpha }, set: { v in var s = style; s.bgAlpha = v; onChange(s) })
+    }
+    private func boldBinding() -> Binding<Bool> {
+        Binding<Bool>(get: { style.bold }, set: { v in var s = style; s.bold = v; onChange(s) })
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.5).ignoresSafeArea().onTapGesture { onClose() }
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Caption style").font(.system(size: 22)).foregroundStyle(.white).padding(.bottom, 12)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack { Spacer(); CaptionText(text: "Caption preview", style: style); Spacer() }.padding(.bottom, 10)
+                        Text("Size  \(Int((style.scale * 100).rounded()))%").font(.system(size: 13)).foregroundStyle(panelDim)
+                        Slider(value: scaleBinding(), in: 0.5...3)
+                        Text("Text colour").font(.system(size: 13)).foregroundStyle(panelDim)
+                        HStack(spacing: 10) {
+                            ForEach(captionColors, id: \.self) { c in
+                                Button { var s = style; s.color = c; onChange(s) } label: {
+                                    ZStack {
+                                        Circle().fill(Color(hex: c))
+                                        if style.color == c {
+                                            Circle().stroke(panelAcc, lineWidth: 2)
+                                            Text("✓").font(.system(size: 16, weight: .bold)).foregroundStyle(.black)
+                                        }
+                                    }
+                                    .frame(width: 34, height: 34)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                        Text("Background  \(Int((style.bgAlpha * 100).rounded()))%").font(.system(size: 13)).foregroundStyle(panelDim)
+                        Slider(value: bgBinding(), in: 0...1)
+                        Text("Edge").font(.system(size: 13)).foregroundStyle(panelDim)
+                        HStack(spacing: 8) {
+                            edgeChip(0, "None")
+                            edgeChip(1, "Outline")
+                            edgeChip(2, "Shadow")
+                        }
+                        .padding(.vertical, 8)
+                        Toggle(isOn: boldBinding()) { Text("Bold").font(.system(size: 16)).foregroundStyle(.white) }
+                            .padding(.vertical, 6)
+                        Button { var s = style; s.dx = 0; s.dy = 0; onChange(s) } label: {
+                            Text("Move position back to default").font(.system(size: 14)).foregroundStyle(panelAcc).padding(.vertical, 8)
+                        }
+                        .padding(.top, 6)
+                    }
+                }
+                .frame(maxHeight: 420)
+                HStack {
+                    Spacer()
+                    Button { onChange(CaptionStyle()) } label: {
+                        Text("Reset all").font(.system(size: 15, weight: .medium)).foregroundStyle(panelDim).padding(10)
+                    }
+                    Button(action: onClose) {
+                        Text("Done").font(.system(size: 15, weight: .medium)).foregroundStyle(panelAcc).padding(10)
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .padding(24)
+            .frame(width: 380)
+            .background(RoundedRectangle(cornerRadius: 28).fill(Color(hex: 0x1A1523)))
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { }
+        }
+    }
+
+    private func edgeChip(_ k: Int, _ name: String) -> some View {
+        Button { var s = style; s.edge = k; onChange(s) } label: {
+            Text(name).font(.system(size: 14)).foregroundStyle(style.edge == k ? Color.black : Color.white)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(Capsule().fill(style.edge == k ? panelAcc : Color.white.opacity(0.2)))
+        }
+        .buttonStyle(.plain)
+    }
+}

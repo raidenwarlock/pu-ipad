@@ -611,7 +611,7 @@ struct SongTile: View {
         VStack(alignment: .leading, spacing: 6) {
             Color.clear.aspectRatio(1, contentMode: .fit)
                 .overlay { GeometryReader { g in Thumb(song: song, size: g.size.width, px: 400, corner: 14) } }
-                .clipShape(RoundedCornerShape14())
+                .clipShape(RoundCornerShape14())
             HStack(alignment: .top, spacing: 0) {
                 RowText(title: song.title, sub: song.artist, hot: player.current?.id == song.id)
                 Spacer(minLength: 0)

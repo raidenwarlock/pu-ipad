@@ -32,7 +32,9 @@ struct NowPlayingScreen: View {
         let dur = max(player.duration > 0 ? player.duration * 1000 : Double(s.durationMs), 1)
         let pos = seeking ? seekVal : clock.position * 1000
         let accent = st.accentColor
-        return VStack(spacing: 0) {
+        return GeometryReader { root in
+        let land = root.size.width > root.size.height
+        VStack(spacing: 0) {
             HStack {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
                 Text("Now playing").font(.system(size: 18)).foregroundStyle(.white)
@@ -40,7 +42,7 @@ struct NowPlayingScreen: View {
             }
             .foregroundStyle(.white)
 
-            coverPager(s)
+            coverPager(s, land: land)
                 .padding(.vertical, 8)
 
             NowPlayingCard(
@@ -60,6 +62,9 @@ struct NowPlayingScreen: View {
                     lyricDelay = min(max(ms, -10_000), 10_000); Lyrics.setDelay(s.id, lyricDelay)
                 }) : nil
             )
+            // landscape: a narrower tray, centred under the covers
+            .frame(maxWidth: land ? min(560, root.size.width * 0.5) : .infinity)
+            .frame(maxWidth: .infinity)
             .padding(.top, 4)
 
             HStack {
@@ -80,6 +85,7 @@ struct NowPlayingScreen: View {
             .padding(.top, 8).padding(.bottom, 12)
         }
         .padding(.horizontal, 24)
+        }
         .onAppear { page = player.index; lyricDelay = Lyrics.delay(for: s.id) }
         .onChange(of: s.id) { _, _ in lyricDelay = Lyrics.delay(for: s.id); lyricsReload += 1 }
         .task(id: "\(s.id)-\(showLyrics)-\(lyricsReload)-\(st.lyricSources.count)") {
@@ -100,9 +106,10 @@ struct NowPlayingScreen: View {
 
     // MARK: tilted cover carousel
 
-    private func coverPager(_ s: Song) -> some View {
+    private func coverPager(_ s: Song, land: Bool) -> some View {
         GeometryReader { geo in
-            let cover = min(geo.size.width * 0.66, geo.size.height)
+            // portrait: three covers; landscape: five (centre + two each side)
+            let cover = land ? min(geo.size.height, geo.size.width / 4.3) : min(geo.size.width * 0.66, geo.size.height)
             ZStack(alignment: .topLeading) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 0) {
@@ -111,15 +118,19 @@ struct NowPlayingScreen: View {
                                 .frame(width: cover, height: cover)
                                 .id(i)
                                 .onTapGesture { if i != page { withAnimation { page = i } } }
-                                .scrollTransition(axis: .horizontal) { content, phase in
-                                    let v = phase.value                   // -1 left of centre, +1 right of centre
+                                .visualEffect { content, proxy in
+                                    // v: 0 = centred, ±1 = the next cover, ±2 = the one after
+                                    let mid = proxy.frame(in: .named("pager")).midX
+                                    let v = Double((mid - geo.size.width / 2) / max(cover, 1))
                                     let a = min(abs(v), 1)
+                                    let c = max(min(v, 1.5), -1.5)
+                                    let far = max(0, min(abs(v), 2) - 1)
                                     return content
-                                        .scaleEffect(1 - 0.22 * a)
-                                        .rotation3DEffect(.degrees(-max(min(v, 1.5), -1.5) * 38), axis: (x: 0, y: 1, z: 0), perspective: 0.4)
-                                        .rotationEffect(.degrees(max(min(v, 1.5), -1.5) * 3))
-                                        .offset(x: -max(min(v, 1.5), -1.5) * cover * 0.2)
-                                        .opacity(1 - 0.5 * a)
+                                        .scaleEffect(CGFloat(1 - 0.22 * a))
+                                        .rotation3DEffect(.degrees(-c * 34), axis: (x: 0, y: 1, z: 0), perspective: 0.4)
+                                        .rotationEffect(.degrees(c * 3))
+                                        .offset(x: CGFloat(-c * Double(cover) * 0.2))
+                                        .opacity(1 - 0.5 * a - 0.2 * far)
                                 }
                                 .zIndex(i == page ? 1 : 0)
                         }
@@ -148,6 +159,7 @@ struct NowPlayingScreen: View {
                 }
                 .padding(.top, 4)
             }
+            .coordinateSpace(name: "pager")
         }
     }
 
@@ -368,11 +380,12 @@ struct NowPlayingCard: View {
                             let rpm = Int((disc.omega / 6).rounded())
                             Text(rpm == 33 ? "33⅓ rpm" : "\(rpm) rpm").font(.system(size: 11, design: .monospaced)).foregroundStyle(faint)
                                 .lineLimit(1).fixedSize()
-                            if let rpmExtra { rpmExtra }
+                            Spacer(minLength: 0)
+                            if let rpmExtra { rpmExtra }      // the lyrics sync pill sits in the tray's right corner
                         }
                         .padding(.top, 8)
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
 

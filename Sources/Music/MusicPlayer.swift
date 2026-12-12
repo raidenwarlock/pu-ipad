@@ -48,6 +48,10 @@ final class MusicPlayer: ObservableObject {
     private var sleepTask: Task<Void, Never>?
     private var failures = 0
     private var artwork: MPMediaItemArtwork?
+    private var connectedFormat: AVAudioFormat?
+    private var lastPos: Double = 0            // last position we saw the engine actually render
+    private var stalledTicks = 0
+    private var lastSample: Double = -1
 
     var current: Song? { queue.indices.contains(index) ? queue[index] : nil }
 
@@ -66,6 +70,18 @@ final class MusicPlayer: ObservableObject {
         }
         nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.engineChanged() }
+        }
+        // headphones / AirPods connecting, leaving or switching to another device
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            let why = (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            Task { @MainActor in
+                guard let self else { return }
+                if why == .oldDeviceUnavailable { self.pause() }          // unplugged: stop, like every music app
+                else if self.playing, why == .newDeviceAvailable || why == .override || why == .routeConfigurationChange { self.recover() }
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.rebuildAfterReset() }
         }
         setupRemote()
     }
@@ -122,13 +138,31 @@ final class MusicPlayer: ObservableObject {
         try? s.setActive(true)
     }
 
-    private func connect(_ fmt: AVAudioFormat) {
+    private func sameFormat(_ a: AVAudioFormat?, _ b: AVAudioFormat) -> Bool {
+        guard let a else { return false }
+        return a.sampleRate == b.sampleRate && a.channelCount == b.channelCount
+    }
+
+    /// Rewires the graph only when the file's format differs from the last one (or `force`), so changing songs does not
+    /// stop and restart the audio engine every time.
+    private func connect(_ fmt: AVAudioFormat, force: Bool = false) {
+        if !force, engine.isRunning, sameFormat(connectedFormat, fmt) { return }
         if engine.isRunning { engine.stop() }
         engine.disconnectNodeOutput(node); engine.disconnectNodeOutput(eq); engine.disconnectNodeOutput(reverb)
         engine.connect(node, to: eq, format: fmt)
         engine.connect(eq, to: reverb, format: fmt)
         engine.connect(reverb, to: engine.mainMixerNode, format: fmt)
+        connectedFormat = fmt
         engine.prepare()
+    }
+
+    /// Starts the engine, trying once more after re-activating the audio session.
+    @discardableResult private func startEngine() -> Bool {
+        if engine.isRunning { return true }
+        do { try engine.start(); return true } catch {
+            ensureSession()
+            do { try engine.start(); return true } catch { return false }
+        }
     }
 
     func load(_ i: Int, at t: Double = 0, autoplay: Bool = true) {
@@ -142,7 +176,7 @@ final class MusicPlayer: ObservableObject {
             duration = Double(f.length) / f.processingFormat.sampleRate
             ensureSession()
             connect(f.processingFormat)
-            try engine.start()
+            guard startEngine() else { throw CocoaError(.fileReadUnknown) }
             failures = 0
         } catch {
             failures += 1
@@ -177,15 +211,18 @@ final class MusicPlayer: ObservableObject {
                 self.trackEnded()
             }
         }
-        if playing { node.play() }
+        if playing, engine.isRunning { node.play() }
+        lastPos = startOffset; stalledTicks = 0; lastSample = -1
     }
 
     private func currentPosition() -> Double {
         guard playing else { return pausedPos }
-        if let nt = node.lastRenderTime, let pt = node.playerTime(forNodeTime: nt), pt.sampleRate > 0 {
-            return min(duration, startOffset + Double(pt.sampleTime) / pt.sampleRate)
+        if let nt = node.lastRenderTime, let pt = node.playerTime(forNodeTime: nt), pt.sampleRate > 0, pt.sampleTime >= 0 {
+            let p = min(duration, startOffset + Double(pt.sampleTime) / pt.sampleRate)
+            lastPos = p
+            return p
         }
-        return startOffset
+        return lastPos          // not rendering right now: keep the last good position, never jump back
     }
 
     func syncPosition() { position = currentPosition() }
@@ -194,9 +231,9 @@ final class MusicPlayer: ObservableObject {
         guard current != nil else { return }
         if file == nil { load(index, at: pausedPos); return }
         ensureSession()
-        if !engine.isRunning { try? engine.start() }
         playing = true
-        node.play()
+        if !startEngine() { recover(); return }
+        if !node.isPlaying { node.play() }
         startTimer(); updateNowPlaying()
     }
 
@@ -242,20 +279,55 @@ final class MusicPlayer: ObservableObject {
         load(0, autoplay: false)
     }
 
-    private func engineChanged() {
-        guard file != nil else { return }
+    private func engineChanged() { recover() }
+
+    /// The audio route or the engine changed under us (AirPods, another device, system sounds): rebuild the graph and
+    /// carry on from the last position we really rendered, so the sound never goes silent while the clock keeps running.
+    private func recover() {
+        guard let f = file else { return }
         let was = playing
-        let t = currentPosition()
+        let t = was ? (lastPos > 0 ? lastPos : currentPosition()) : pausedPos
         pausedPos = t
+        ensureSession()
+        connect(f.processingFormat, force: true)
         playing = was
-        if let f = file { connect(f.processingFormat); try? engine.start() }
-        schedule(at: t)
+        if startEngine() { schedule(at: t) } else { playing = false; position = t }
+        updateNowPlaying()
+    }
+
+    private func rebuildAfterReset() {
+        node.stop(); engine.stop()
+        connectedFormat = nil
+        recover()
+    }
+
+    /// Runs on the position timer: if we think we are playing but the engine is stopped or the clock is not moving, recover.
+    private func watchdog() {
+        guard playing, file != nil else { stalledTicks = 0; return }
+        if !engine.isRunning || !node.isPlaying { stalledTicks += 1 }
+        else {
+            let now = position
+            if abs(now - lastSample) < 0.001 { stalledTicks += 1 } else { stalledTicks = 0 }
+            lastSample = now
+        }
+        if stalledTicks >= 8 {            // about two seconds
+            stalledTicks = 0
+            recover()
+        }
     }
 
     // MARK: queue
 
-    func playList(_ songs: [Song], start: Int) {
-        guard songs.indices.contains(start) else { return }
+    private func unique(_ l: [Song]) -> [Song] {
+        var seen = Set<Int64>()
+        return l.filter { seen.insert($0.id).inserted }
+    }
+
+    func playList(_ input: [Song], start: Int) {
+        guard input.indices.contains(start) else { return }
+        let startId = input[start].id
+        let songs = unique(input)
+        let start = songs.firstIndex(where: { $0.id == startId }) ?? 0
         base = songs
         if shuffle {
             queue = [songs[start]] + songs.enumerated().filter { $0.offset != start }.map(\.element).shuffled()
@@ -269,7 +341,8 @@ final class MusicPlayer: ObservableObject {
     func shuffleAll(_ songs: [Song]) {
         guard !songs.isEmpty else { return }
         shuffle = true; UserDefaults.standard.set(true, forKey: "music_shuffle")
-        base = songs; queue = songs.shuffled()
+        let u = unique(songs)
+        base = u; queue = u.shuffled()
         load(0)
     }
 
@@ -321,7 +394,7 @@ final class MusicPlayer: ObservableObject {
     }
 
     func syncTitles(_ songs: [Song]) {
-        let by = Dictionary(uniqueKeysWithValues: songs.map { ($0.id, $0) })
+        let by = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         queue = queue.map { by[$0.id] ?? $0 }
         base = base.map { by[$0.id] ?? $0 }
     }
@@ -357,6 +430,7 @@ final class MusicPlayer: ObservableObject {
             Task { @MainActor in
                 guard let self, self.playing else { return }
                 self.position = self.currentPosition()
+                self.watchdog()
             }
         }
     }
@@ -371,8 +445,9 @@ final class MusicPlayer: ObservableObject {
     func restore(from songs: [Song]) {
         guard queue.isEmpty, let d = UserDefaults.standard.dictionary(forKey: "music_queue"),
               let ids = d["ids"] as? [String] else { return }
-        let by = Dictionary(uniqueKeysWithValues: songs.map { ($0.id, $0) })
-        let q = ids.compactMap { Int64($0).flatMap { by[$0] } }
+        let by = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seenQ = Set<Int64>()
+        let q = ids.compactMap { Int64($0).flatMap { by[$0] } }.filter { seenQ.insert($0.id).inserted }
         guard !q.isEmpty else { return }
         queue = q
         base = ((d["base"] as? [String]) ?? []).compactMap { Int64($0).flatMap { by[$0] } }
@@ -383,10 +458,15 @@ final class MusicPlayer: ObservableObject {
     private func loadArtworkForLockScreen(_ s: Song) {
         Task {
             if let img = await ArtStore.shared.load(s, px: 512), current?.id == s.id {
-                artwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                artwork = Self.makeArtwork(img)
                 updateNowPlaying()
             }
         }
+    }
+
+    /// Built outside the main actor: MediaPlayer calls the image closure on a background queue.
+    private nonisolated static func makeArtwork(_ img: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: img.size) { _ in img }
     }
 
     private func updateNowPlaying() {

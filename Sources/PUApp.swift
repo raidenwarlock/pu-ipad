@@ -1,19 +1,21 @@
 import SwiftUI
 
 enum AppSection: String, CaseIterable, Identifiable, Hashable {
-    case home = "Home", battery = "Battery", network = "Network", music = "Music"
-    case video = "Video", pets = "Pets", settings = "Settings"
+    case hub = "Hub", home = "Home", battery = "Battery", network = "Network", music = "Music"
+    case video = "Video", pets = "Pets", documents = "Documents", settings = "Settings"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
+        case .hub: return "line.3.horizontal"
         case .home: return "circle.hexagongrid.fill"
         case .battery: return "bolt.fill"
         case .network: return "globe"
         case .music: return "music.note"
         case .video: return "film"
         case .pets: return "pawprint.fill"
+        case .documents: return "doc.text"
         case .settings: return "gearshape.fill"
         }
     }
@@ -41,17 +43,126 @@ struct PUApp: App {
                 .onAppear { UIApplication.shared.isIdleTimerDisabled = keepAwake }
                 .onChange(of: keepAwake) { _, on in UIApplication.shared.isIdleTimerDisabled = on }
         }
+
+        // Music and Video open in their own windows, like the separate screens on Android. The player, library and
+        // settings are the same objects in every window, so music keeps playing whichever window is in front.
+        WindowGroup("Music", id: "music") {
+            SceneHost(title: "Music") { close in MusicRootView(close: close) }
+                .environmentObject(musicLib)
+                .environmentObject(musicPlayer)
+                .environmentObject(musicSettings)
+                .preferredColorScheme(.dark)
+                .tint(Theme.emerald)
+        }
+        WindowGroup("Video", id: "video") {
+            SceneHost(title: "Video") { close in VideoRootView(close: close) }
+                .preferredColorScheme(.dark)
+                .tint(Theme.emerald)
+        }
+        WindowGroup("Torrent", id: "torrent") {
+            SceneHost(title: "Torrent") { close in TorrentRootView(close: close) }
+                .preferredColorScheme(TT.systemScheme)
+                .tint(TT.accent)
+        }
     }
 }
 
-struct RootView: View {
-    @State private var selection: AppSection? = .home
+// MARK: - separate windows
+
+/// Finds the window scene a view lives in, so the page can name it and close it.
+private struct WindowGrabber: UIViewRepresentable {
+    let onScene: (UIWindowScene?) -> Void
+    func makeUIView(context: Context) -> GrabView { let v = GrabView(); v.cb = onScene; v.isUserInteractionEnabled = false; return v }
+    func updateUIView(_ v: GrabView, context: Context) {}
+    final class GrabView: UIView {
+        var cb: ((UIWindowScene?) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            let s = window?.windowScene
+            DispatchQueue.main.async { [cb] in cb?(s) }
+        }
+    }
+}
+
+/// Windows the user just asked for. A Music or Video window that is NOT on this list was restored by iPadOS from the
+/// previous run (even after the app was swiped away), so it is closed again and the app opens on its home page.
+enum AppWindows {
+    @MainActor static var pending: [String: Int] = [:]
+}
+
+/// Goes back to the app's main window first, then closes this one (closing the front window alone dropped to the home screen).
+@MainActor func closeAppWindow(_ s: UIWindowScene) {
+    let main = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        .first { $0 !== s && $0.title != "Music" && $0.title != "Video" && $0.title != "Torrent" }
+    if let main {
+        UIApplication.shared.requestSceneSessionActivation(main.session, userActivity: nil, options: nil, errorHandler: nil)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil, errorHandler: nil)
+    }
+}
+
+/// Hosts one page (Music, Video …) as the content of its own window; `close` closes that window.
+struct SceneHost<Content: View>: View {
+    let title: String
+    let build: (@escaping () -> Void) -> Content
+    @State private var scene: UIWindowScene?
+    @State private var checked = false
 
     var body: some View {
-        NavigationSplitView {
+        build { if let s = scene { closeAppWindow(s) } }
+            .background(WindowGrabber { s in
+                scene = s
+                guard let s else { return }
+                s.title = title
+                if !checked {
+                    checked = true
+                    if AppWindows.pending[title, default: 0] > 0 { AppWindows.pending[title, default: 0] -= 1 }
+                    else { UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil, errorHandler: nil) }
+                }
+            })
+    }
+}
+
+/// Brings the window to the front if it is already open, otherwise opens a new one.
+@MainActor func openAppWindow(_ id: String, title: String, _ open: OpenWindowAction) {
+    let existing = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.title == title }
+    if let existing {
+        UIApplication.shared.requestSceneSessionActivation(existing.session, userActivity: nil, options: nil, errorHandler: nil)
+    } else {
+        AppWindows.pending[title, default: 0] += 1
+        open(id: id)
+    }
+}
+
+
+struct RootView: View {
+    @State private var selection: AppSection? = .home
+    @State private var columns: NavigationSplitViewVisibility = .automatic
+    @AppStorage("home_pond") private var homePond = 0
+    @EnvironmentObject var musicSettings: MusicSettings
+    @Environment(\.openWindow) private var openWindow
+
+    private var inPond: Bool { (selection ?? .home) == .home && homePond == 1 }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columns) {
             List(selection: $selection) {
                 ForEach(AppSection.allCases) { s in
-                    Label(s.rawValue, systemImage: s.icon).tag(s)
+                    if s == .hub {
+                        HStack(spacing: 12) {
+                            Image(systemName: s.icon).frame(width: 22)
+                            SplitFlapText(musicSettings.sinsFound && musicSettings.hubSins ? "Sins" : "Hub",
+                                          maxTile: 17, sizeChars: 4, tapToReplay: false, color: .primary)
+                                .allowsHitTesting(false)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .tag(s)
+                    } else {
+                        Label(s.rawValue, systemImage: s.icon).tag(s)
+                    }
                 }
             }
             .navigationTitle("probably useless")
@@ -59,16 +170,44 @@ struct RootView: View {
             .background(Theme.bg)
         } detail: {
             switch selection ?? .home {
+            case .hub: HubView(selection: $selection)
             case .home: HomeView(selection: $selection)
             case .battery: BatteryView()
             case .network: NetworkView()
-            case .music: MusicEntry(selection: $selection)
-            case .video: VideoEntry(selection: $selection)
+            case .music, .video: HomeView(selection: $selection)
             case .pets: PetsView()
+            case .documents: DocsView()
             case .settings: SettingsView()
             }
         }
+        .onChange(of: inPond) { _, on in
+            withAnimation { columns = on ? .detailOnly : .automatic }
+        }
+        .onAppear { if inPond { columns = .detailOnly } }
+        // Music and Video open in their own windows
+        .onChange(of: selection) { _, new in
+            switch new {
+            case .music: openAppWindow("music", title: "Music", openWindow); selection = .home
+            case .video: openAppWindow("video", title: "Video", openWindow); selection = .home
+            default: break
+            }
+        }
+        // The Hub's Torrent page, and magnet links / .torrent files opened from other apps, open the Torrent window.
+        .onReceive(NotificationCenter.default.publisher(for: .openTorrent)) { _ in
+            openAppWindow("torrent", title: "Torrent", openWindow)
+        }
+        .onOpenURL { url in
+            guard url.scheme?.lowercased() == "magnet" || url.isFileURL else { return }
+            TorrentEngine.shared.pendingURL = url
+            openAppWindow("torrent", title: "Torrent", openWindow)
+            NotificationCenter.default.post(name: .torrentPending, object: nil)
+        }
     }
+}
+
+extension Notification.Name {
+    static let openTorrent = Notification.Name("pu.openTorrent")
+    static let torrentPending = Notification.Name("pu.torrentPending")
 }
 
 struct SettingsView: View {

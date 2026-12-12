@@ -128,13 +128,34 @@ final class MusicLibrary: ObservableObject {
 
 // MARK: - artwork
 
+/// Lets only a few cover reads run at once (hundreds at the same time starve each other and fail).
+actor ArtGate {
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let limit = 4
+    func acquire() async {
+        if running < limit { running += 1 } else { await withCheckedContinuation { waiters.append($0) } }
+    }
+    func release() {
+        if waiters.isEmpty { running -= 1 } else { waiters.removeFirst().resume() }
+    }
+}
+
 final class ArtStore: @unchecked Sendable {
     static let shared = ArtStore()
     private let cache = NSCache<NSString, UIImage>()
     private let lock = NSLock()
     private var none = Set<Int64>()
+    private let gate = ArtGate()
 
-    init() { cache.countLimit = 400 }
+    /// Bounded by memory, not by count, so a long session cannot grow until the system kills the app.
+    init() {
+        cache.countLimit = 600
+        cache.totalCostLimit = 96 * 1024 * 1024
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
 
     private func k(_ s: Song, _ px: Int) -> NSString { "\(s.id)@\(px)" as NSString }
 
@@ -143,28 +164,46 @@ final class ArtStore: @unchecked Sendable {
     func hasNone(_ s: Song) -> Bool { lock.lock(); defer { lock.unlock() }; return none.contains(s.id) }
 
     /// Embedded artwork first, then cover.jpg / folder.jpg next to the file.
+    /// A song is only remembered as "has no cover" when the file was read fine and really had none; a read that
+    /// failed or was cancelled is simply tried again next time (it used to be remembered, so covers vanished for good).
     func load(_ s: Song, px: Int) async -> UIImage? {
         if let hit = peek(s, px: px) { return hit }
         if hasNone(s) { return nil }
+        await gate.acquire()
+        defer { Task { await gate.release() } }
+        if Task.isCancelled { return nil }
+        if let hit = peek(s, px: px) { return hit }
+
         var data: Data?
+        var readOK = false
         let asset = AVURLAsset(url: s.url)
-        if let items = try? await asset.load(.commonMetadata),
-           let art = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first {
-            data = try? await art.load(.dataValue)
+        do {
+            let common = try await asset.load(.commonMetadata)
+            readOK = true
+            if let art = AVMetadataItem.metadataItems(from: common, filteredByIdentifier: .commonIdentifierArtwork).first {
+                data = try? await art.load(.dataValue)
+            }
+            if data == nil, let all = try? await asset.load(.metadata) {
+                for it in all where it.commonKey == .commonKeyArtwork
+                    || it.identifier == .id3MetadataAttachedPicture || it.identifier == .iTunesMetadataCoverArt {
+                    if let d = try? await it.load(.dataValue) { data = d; break }
+                }
+            }
+        } catch {
+            readOK = false
         }
+        if Task.isCancelled { return nil }
         if data == nil {
             let dir = s.url.deletingLastPathComponent()
-            for n in ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "Cover.jpg", "Folder.jpg"] {
+            for n in ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "Cover.jpg", "Folder.jpg", "cover.jpeg", "folder.jpeg"] {
                 if let d = try? Data(contentsOf: dir.appendingPathComponent(n)) { data = d; break }
             }
         }
         guard let data, let img = Self.thumbnail(data, px: px) else {
-            lock.withLock {
-                none.insert(s.id)
-            }
+            if readOK { lock.lock(); none.insert(s.id); lock.unlock() }
             return nil
         }
-        cache.setObject(img, forKey: k(s, px))
+        cache.setObject(img, forKey: k(s, px), cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4))
         return img
     }
 
@@ -207,6 +246,11 @@ struct Thumb: View {
             guard let s = song else { img = nil; return }
             img = ArtStore.shared.peek(s, px: px)
             if img == nil { img = await ArtStore.shared.load(s, px: px) }
+            // a failed read is not final: look again a little later (unless the song really has no cover)
+            if img == nil, !ArtStore.shared.hasNone(s), !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if !Task.isCancelled { img = await ArtStore.shared.load(s, px: px) }
+            }
         }
     }
 }

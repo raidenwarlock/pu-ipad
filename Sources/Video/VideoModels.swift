@@ -400,9 +400,7 @@ enum VideoThumbs {
 
     static func load(key: String, url: URL, scoped: Bool = false, bookmark: Data? = nil) async -> UIImage? {
         if let i = peek(key) { return i }
-        let gone = lock.withLock {
-            missing.contains(key)
-        }
+        lock.lock(); let gone = missing.contains(key); lock.unlock()
         if gone { return nil }
         await gate.enter()
         let img: UIImage? = await Task.detached(priority: .utility) { () -> UIImage? in
@@ -422,18 +420,9 @@ enum VideoThumbs {
         }.value
         await gate.leave()
         if let img { cache.setObject(img, forKey: key as NSString, cost: Int(img.size.width * img.size.height * 4)) }
-        else {
-            lock.withLock {
-                missing.add(key)
-            }
-        }
+        else { lock.lock(); missing.add(key); lock.unlock() }
         return img
     }
 
-    static func forget(_ key: String) {
-        cache.removeObject(forKey: key as NSString)
-        lock.withLock {
-            missing.remove(key)
-        }
-    }
+    static func forget(_ key: String) { cache.removeObject(forKey: key as NSString); lock.lock(); missing.remove(key); lock.unlock() }
 }

@@ -113,8 +113,8 @@ struct MusicRootView: View {
         .onChange(of: st.minSecs) { _, _ in rebuild() }
         .onChange(of: st.excluded) { _, _ in rebuild() }
         .onChange(of: st.sort) { _, _ in rebuild() }
-        .fileImporter(isPresented: $ui.addMusic, allowedContentTypes: [.audio], allowsMultipleSelection: true) { r in
-            if case .success(let urls) = r { lib.add(urls); ui.toast("Adding songs…") }
+        .fileImporter(isPresented: $ui.addMusic, allowedContentTypes: [.audio, .folder], allowsMultipleSelection: true) { r in
+            if case .success(let urls) = r { lib.add(urls); ui.toast("Linking songs…") }
         }
     }
 
@@ -275,7 +275,7 @@ struct MainScreen: View {
                 .accessibilityLabel(st.songsGrid ? "List view" : "Grid view")
             }
             Menu {
-                Button("Add music…") { ui.addMusic = true }
+                Button("Add music or a folder…") { ui.addMusic = true }
                 Button("Sort") { ui.sortDlg = true }
                 Button("Clean names") { ui.cleanDlg = true }
                 Button("Refresh") { lib.reload(); ui.toast("Scanning…") }
@@ -303,7 +303,7 @@ struct MainScreen: View {
                     Text("No music yet").font(.title3.bold()).foregroundStyle(.white)
                     Text("Tap Add music, or copy songs into Files › On My iPad › probably useless › Music, then tap Refresh.\nCheck Settings → Hide short clips / Choose folders if you expected songs.")
                         .font(.footnote).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.6))
-                    Button("Add music…") { ui.addMusic = true }.buttonStyle(.borderedProminent)
+                    Button("Add music or a folder…") { ui.addMusic = true }.buttonStyle(.borderedProminent)
                 }
                 .padding(32).frame(width: geo.size.width, height: geo.size.height)
             } else {
@@ -611,7 +611,7 @@ struct SongTile: View {
         VStack(alignment: .leading, spacing: 6) {
             Color.clear.aspectRatio(1, contentMode: .fit)
                 .overlay { GeometryReader { g in Thumb(song: song, size: g.size.width, px: 400, corner: 14) } }
-                .clipShape(RoundCornerShape14())
+                .clipShape(RoundedCornerShape14())
             HStack(alignment: .top, spacing: 0) {
                 RowText(title: song.title, sub: song.artist, hot: player.current?.id == song.id)
                 Spacer(minLength: 0)

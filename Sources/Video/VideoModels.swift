@@ -97,24 +97,33 @@ final class VideoStore: ObservableObject {
     }
 
     nonisolated static func scan() -> [Video] {
-        let rootURL = root.resolvingSymlinksInPath()
-        let rootPath = rootURL.path
         let cache = DurationCache.load()
         var out: [Video] = []
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
-        guard let en = FileManager.default.enumerator(at: rootURL, includingPropertiesForKeys: keys,
-                                                      options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
-        while let url = en.nextObject() as? URL {
-            guard exts.contains(url.pathExtension.lowercased()) else { continue }
+        func add(_ url: URL, rel: String) {
             let v = try? url.resourceValues(forKeys: Set(keys))
-            guard v?.isRegularFile == true else { continue }
-            var rel = url.path
-            if rel.hasPrefix(rootPath) { rel = String(rel.dropFirst(rootPath.count)) }
-            while rel.hasPrefix("/") { rel.removeFirst() }
+            guard v?.isRegularFile == true else { return }
             let size = Int64(v?.fileSize ?? 0)
             let ts = v?.contentModificationDate?.timeIntervalSince1970 ?? 0
             let dur = cache[rel].flatMap { $0.size == size ? $0.ms : nil } ?? 0
             out.append(Video(url: url, rel: rel, title: url.lastPathComponent, size: size, added: ts, durationMs: dur))
+        }
+        func scanDir(_ base: URL, prefix: String) {
+            guard let en = FileManager.default.enumerator(at: base, includingPropertiesForKeys: keys,
+                                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return }
+            let n = base.pathComponents.count
+            while let url = en.nextObject() as? URL {
+                guard exts.contains(url.pathExtension.lowercased()) else { continue }
+                let rel = prefix + Array(url.pathComponents.dropFirst(n)).joined(separator: "/")
+                add(url, rel: rel)
+            }
+        }
+        scanDir(root.resolvingSymlinksInPath(), prefix: "")
+        // folders and files you pointed to: played where they are, never copied
+        for s in LinkedMedia.all("video") {
+            guard let u = LinkedMedia.resolve(s, kind: "video") else { continue }
+            if s.isDir { scanDir(u, prefix: s.name + "/") }
+            else if exts.contains(u.pathExtension.lowercased()) { add(u, rel: s.name) }
         }
         out.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         return out

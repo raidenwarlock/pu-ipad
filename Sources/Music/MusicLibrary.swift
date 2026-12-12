@@ -30,45 +30,56 @@ final class MusicLibrary: ObservableObject {
 
     var visible: [Song] { songs.filter { !hidden.contains($0.id) } }
 
+    /// Songs are never copied: a picked folder or file is remembered and played where it is.
     func add(_ urls: [URL]) {
+        let rootPath = Self.root.resolvingSymlinksInPath().path
         for src in urls {
-            let ok = src.startAccessingSecurityScopedResource()
-            defer { if ok { src.stopAccessingSecurityScopedResource() } }
-            var dest = Self.root.appendingPathComponent(src.lastPathComponent)
-            var n = 1
-            while FileManager.default.fileExists(atPath: dest.path) {
-                dest = Self.root.appendingPathComponent("\(src.deletingPathExtension().lastPathComponent) (\(n)).\(src.pathExtension)")
-                n += 1
-            }
-            try? FileManager.default.copyItem(at: src, to: dest)
+            if src.resolvingSymlinksInPath().path.hasPrefix(rootPath) { _ = src.startAccessingSecurityScopedResource(); continue }
+            LinkedMedia.add(src, kind: "music")
         }
         reload()
     }
 
+    func removeLinked(_ id: String) { LinkedMedia.remove(id, kind: "music"); reload() }
+
     func reload() {
         let rootURL = Self.root
+        let srcs = LinkedMedia.all("music")
         let known = cache
         Task {
-            let found: [(URL, String, Date, Double)] = await Task.detached(priority: .userInitiated) {
-                var out: [(URL, String, Date, Double)] = []
+            let found: [(URL, String, Date, Double, String)] = await Task.detached(priority: .userInitiated) {
+                var out: [(URL, String, Date, Double, String)] = []
                 let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
-                guard let en = FileManager.default.enumerator(at: rootURL, includingPropertiesForKeys: keys,
-                                                              options: [.skipsHiddenFiles]) else { return out }
-                while let url = en.nextObject() as? URL {
-                    guard MusicLibrary.exts.contains(url.pathExtension.lowercased()) else { continue }
-                    let v = try? url.resourceValues(forKeys: Set(keys))
-                    guard v?.isRegularFile == true else { continue }
-                    let m = v?.contentModificationDate ?? Date()
-                    let rel = url.path.replacingOccurrences(of: rootURL.path + "/", with: "")
-                    out.append((url, rel, m, m.timeIntervalSince1970))
+                func scan(_ base: URL, idPrefix: String, label: String) {
+                    guard let en = FileManager.default.enumerator(at: base, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
+                    let n = base.pathComponents.count
+                    while let url = en.nextObject() as? URL {
+                        guard MusicLibrary.exts.contains(url.pathExtension.lowercased()) else { continue }
+                        let v = try? url.resourceValues(forKeys: Set(keys))
+                        guard v?.isRegularFile == true else { continue }
+                        let m = v?.contentModificationDate ?? Date()
+                        let comps = Array(url.pathComponents.dropFirst(n))
+                        let rel = comps.joined(separator: "/")
+                        let dir = comps.dropLast().joined(separator: "/")
+                        let folder = label.isEmpty ? dir : (dir.isEmpty ? label : label + "/" + dir)
+                        out.append((url, idPrefix + rel, m, m.timeIntervalSince1970, folder))
+                    }
+                }
+                scan(rootURL.resolvingSymlinksInPath(), idPrefix: "", label: "")
+                for s in srcs {
+                    guard let u = LinkedMedia.resolve(s, kind: "music") else { continue }
+                    if s.isDir { scan(u, idPrefix: "@\(s.id)/", label: s.name) }
+                    else if MusicLibrary.exts.contains(u.pathExtension.lowercased()) {
+                        let m = ((try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate) ?? Date()
+                        out.append((u, "@\(s.id)/" + u.lastPathComponent, m, m.timeIntervalSince1970, "Added songs"))
+                    }
                 }
                 return out
             }.value
 
             // first pass: show everything straight away, with cached tags where we have them
-            var list: [Song] = found.map { (url, rel, date, mt) in
+            var list: [Song] = found.map { (url, rel, date, mt, folder) in
                 let id = stableId(rel)
-                let folder = (rel as NSString).deletingLastPathComponent
                 if let m = known[id], m.mtime == mt {
                     return Song(id: id, title: m.title, artist: m.artist, album: m.album, duration: m.duration, url: url, added: date, folder: folder)
                 }

@@ -279,7 +279,20 @@ struct FoldersSheet: View {
                         }
                     }
                 }
-                Button("Add music from Files…") { dismiss(); ui.addMusic = true }
+                Button("Add a music folder or songs…") { dismiss(); ui.addMusic = true }
+                let linked = LinkedMedia.all("music")
+                if !linked.isEmpty {
+                    Section("Linked (played where they are, not copied)") {
+                        ForEach(linked) { l in
+                            HStack {
+                                Image(systemName: l.isDir ? "folder" : "music.note")
+                                Text(l.name).lineLimit(1)
+                                Spacer()
+                                Button(role: .destructive) { lib.removeLinked(l.id) } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
             }
             .navigationTitle("Choose folders").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }

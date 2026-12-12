@@ -64,6 +64,11 @@ struct PUApp: App {
                 .preferredColorScheme(TT.systemScheme)
                 .tint(TT.accent)
         }
+        WindowGroup("Files", id: "files") {
+            SceneHost(title: "Files") { close in FilesRootView(close: close) }
+                .preferredColorScheme(.dark)
+                .tint(FC.blue)
+        }
     }
 }
 
@@ -93,7 +98,7 @@ enum AppWindows {
 /// Goes back to the app's main window first, then closes this one (closing the front window alone dropped to the home screen).
 @MainActor func closeAppWindow(_ s: UIWindowScene) {
     let main = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        .first { $0 !== s && $0.title != "Music" && $0.title != "Video" && $0.title != "Torrent" }
+        .first { $0 !== s && $0.title != "Music" && $0.title != "Video" && $0.title != "Torrent" && $0.title != "Files" }
     if let main {
         UIApplication.shared.requestSceneSessionActivation(main.session, userActivity: nil, options: nil, errorHandler: nil)
     }
@@ -196,6 +201,9 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .openTorrent)) { _ in
             openAppWindow("torrent", title: "Torrent", openWindow)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .openFiles)) { _ in
+            openAppWindow("files", title: "Files", openWindow)
+        }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "magnet" || url.isFileURL else { return }
             TorrentEngine.shared.pendingURL = url
@@ -207,6 +215,7 @@ struct RootView: View {
 
 extension Notification.Name {
     static let openTorrent = Notification.Name("pu.openTorrent")
+    static let openFiles = Notification.Name("pu.openFiles")
     static let torrentPending = Notification.Name("pu.torrentPending")
 }
 

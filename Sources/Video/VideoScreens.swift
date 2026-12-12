@@ -151,11 +151,12 @@ struct VideoRootView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             // a second .fileImporter on the same view would silently replace the first, so this one sits one level down
-            .fileImporter(isPresented: $adding, allowedContentTypes: [.movie, .audiovisualContent], allowsMultipleSelection: true) { r in
+            .fileImporter(isPresented: $adding, allowedContentTypes: [.movie, .audiovisualContent, .folder], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r {
-                    Library.importFiles(urls, into: "Videos")
+                    let top = Set((try? FileManager.default.contentsOfDirectory(atPath: VideoStore.root.path)) ?? [])
+                    for u in urls { LinkedMedia.add(u, kind: "video", taken: top) }
                     store.reload()
-                    show("Added \(plural(urls.count, "video"))")
+                    show("Linked \(plural(urls.count, "item"))")
                 }
             }
         }
@@ -637,7 +638,11 @@ struct VideoUndo: Identifiable {
 /// File work for the long-press menu. Everything stays inside Documents/Videos.
 enum VideoFiles {
     static var root: URL { VideoStore.root }
-    static func url(_ rel: String) -> URL { rel.isEmpty ? root : root.appendingPathComponent(rel) }
+    static func url(_ rel: String) -> URL {
+        if rel.isEmpty { return root }
+        if let linked = LinkedMedia.videoURL(rel) { return linked }
+        return root.appendingPathComponent(rel)
+    }
     static let trashRoot: URL = {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return docs.appendingPathComponent(".VideoTrash", isDirectory: true)
@@ -742,7 +747,8 @@ enum VideoFiles {
     /// Hidden, not erased: Undo can bring it back during the next few seconds.
     static func stash(_ rel: String) -> (from: URL, trash: URL)? {
         let from = url(rel)
-        let dir = trashRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        // a hidden folder next to the file, so it is an instant rename on any drive (no copy)
+        let dir = from.deletingLastPathComponent().appendingPathComponent(".vtrash~" + UUID().uuidString.prefix(8), isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let to = dir.appendingPathComponent(from.lastPathComponent)

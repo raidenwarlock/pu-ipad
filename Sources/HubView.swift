@@ -73,6 +73,7 @@ struct HubView: View {
             Button {
                 if let s = pg.section { selection = s }
                 else if pg.real == "Torrent" { NotificationCenter.default.post(name: .openTorrent, object: nil) }
+                else if pg.real == "Files" { NotificationCenter.default.post(name: .openFiles, object: nil) }
                 else { unavailable = pg.real }
             } label: {
                 HStack(spacing: 14) {

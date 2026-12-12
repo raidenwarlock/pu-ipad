@@ -1,0 +1,95 @@
+name: Build iPad app
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install xcodegen
+
+      # Best effort: build the libtorrent engine for iPad. If this step fails the app still builds,
+      # the Torrent pages work but nothing can download (the page says so).
+      - name: Build the torrent engine (libtorrent)
+        id: lt
+        continue-on-error: true
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          set -eo pipefail
+          brew install boost cmake
+          git clone https://github.com/XITRIX/LibTorrent-Swift.git ThirdParty-LT
+          cd ThirdParty-LT
+          git checkout 3fb5883
+          git submodule update --init --recursive
+          zsh ./make.sh
+          xcodebuild \
+            -project LibTorrent.xcodeproj \
+            -scheme LibTorrent \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../lt-build \
+            ONLY_ACTIVE_ARCH=NO ARCHS=arm64 SUPPORTS_MACCATALYST=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tail -n 40
+          cd ..
+          mkdir -p lt-out
+          FW=$(find lt-build/Build/Products -name "LibTorrent.framework" -path "*iphoneos*" | head -n 1)
+          test -n "$FW"
+          cp -R "$FW" lt-out/
+          ls lt-out/LibTorrent.framework
+          echo "ok=1" >> "$GITHUB_OUTPUT"
+
+      - name: Generate the Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        shell: bash
+        run: |
+          build() {
+            xcodebuild \
+              -project ProbablyUseless.xcodeproj \
+              -scheme ProbablyUseless \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              "$@" > build.log 2>&1
+          }
+          USE_LT=0
+          if [ "${{ steps.lt.outputs.ok }}" = "1" ]; then
+            echo "Linking the torrent engine"
+            if build FRAMEWORK_SEARCH_PATHS="$PWD/lt-out" OTHER_LDFLAGS="-framework LibTorrent" LD_RUNPATH_SEARCH_PATHS='$(inherited) @executable_path/Frameworks'; then
+              USE_LT=1
+            else
+              echo "Build with the torrent engine failed, building without it. Last lines:"
+              grep -E "error:" build.log | head -n 30 || true
+              rm -rf build
+            fi
+          fi
+          if [ "$USE_LT" = "0" ]; then
+            build || { grep -E "error:" build.log | head -n 60; tail -n 40 build.log; exit 1; }
+          fi
+          echo "USE_LT=$USE_LT" >> "$GITHUB_ENV"
+
+      - name: Package .ipa
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/ProbablyUseless.app Payload/
+          if [ "$USE_LT" = "1" ]; then
+            mkdir -p Payload/ProbablyUseless.app/Frameworks
+            cp -R lt-out/LibTorrent.framework Payload/ProbablyUseless.app/Frameworks/
+          fi
+          zip -qr ProbablyUseless.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProbablyUseless-ipa
+          path: ProbablyUseless.ipa

@@ -362,6 +362,18 @@ enum FsZip {
     static let maxEntries = 200_000
     static let maxBytes: Int64 = 20 << 30
 
+private struct Entry {
+    var name: String
+    var crc: UInt32
+    var csize: UInt32
+    var usize: UInt32
+    var method: Int
+    var offset: UInt32
+    var dir: Bool
+    var time: UInt16
+    var date: UInt16
+}
+
     private static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
         var c = UInt32(i)
         for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }

@@ -1,0 +1,246 @@
++ set -eo pipefail
++ brew install boost cmake
+[33mWarning:[0m cmake 4.5.1 is already installed and up-to-date.
+To reinstall 4.5.1, run:
+  brew reinstall cmake
+[32m==>[0m [1mDownloading bottle manifests[0m
+✔︎ Bottle Manifest boost (1.92.0_1)
+[32m==>[0m [1mFetching downloads for: [32mboost[39m[0m
+✔︎ Bottle boost (1.92.0_1)
+[34m==>[0m [1mPouring boost--1.92.0_1.arm64_sequoia.bottle.tar.gz[0m
+🍺  /opt/homebrew/Cellar/boost/1.92.0_1: 16,678 files, 357.6MB
++ git clone https://github.com/XITRIX/LibTorrent-Swift.git ThirdParty-LT
+Cloning into 'ThirdParty-LT'...
++ cd ThirdParty-LT
++ git checkout 3fb5883
+HEAD is now at 3fb5883 Fix reannounce
++ git submodule update --init --recursive
+Submodule 'Thirdparty/libtorrent' (https://github.com/arvidn/libtorrent.git) registered for path 'Thirdparty/libtorrent'
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent'...
+Submodule path 'Thirdparty/libtorrent': checked out '87b77c039e98200e0e7625ddc5bdc55b44c7f2c1'
+Submodule 'deps/asio-gnutls' (https://github.com/paullouisageneau/boost-asio-gnutls.git) registered for path 'Thirdparty/libtorrent/deps/asio-gnutls'
+Submodule 'deps/libdatachannel' (https://github.com/paullouisageneau/libdatachannel.git) registered for path 'Thirdparty/libtorrent/deps/libdatachannel'
+Submodule 'deps/try_signal' (https://github.com/arvidn/try_signal.git) registered for path 'Thirdparty/libtorrent/deps/try_signal'
+Submodule 'simulation/libsimulator' (https://github.com/arvidn/libsimulator.git) registered for path 'Thirdparty/libtorrent/simulation/libsimulator'
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/asio-gnutls'...
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/libdatachannel'...
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/try_signal'...
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/simulation/libsimulator'...
+Submodule path 'Thirdparty/libtorrent/deps/asio-gnutls': checked out 'a57d4d36923c5fafa9698e14be16b8bc2913700a'
+Submodule path 'Thirdparty/libtorrent/deps/libdatachannel': checked out '6c50b6d88fd691957f1d7df0d80875e9cd57606b'
+Submodule 'deps/json' (https://github.com/nlohmann/json.git) registered for path 'Thirdparty/libtorrent/deps/libdatachannel/deps/json'
+Submodule 'deps/libjuice' (https://github.com/paullouisageneau/libjuice.git) registered for path 'Thirdparty/libtorrent/deps/libdatachannel/deps/libjuice'
+Submodule 'deps/libsrtp' (https://github.com/cisco/libsrtp.git) registered for path 'Thirdparty/libtorrent/deps/libdatachannel/deps/libsrtp'
+Submodule 'deps/plog' (https://github.com/SergiusTheBest/plog.git) registered for path 'Thirdparty/libtorrent/deps/libdatachannel/deps/plog'
+Submodule 'deps/usrsctp' (https://github.com/paullouisageneau/usrsctp.git) registered for path 'Thirdparty/libtorrent/deps/libdatachannel/deps/usrsctp'
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/libdatachannel/deps/json'...
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/libdatachannel/deps/libjuice'...
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/libdatachannel/deps/libsrtp'...
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/libdatachannel/deps/plog'...
+Cloning into '/Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/Thirdparty/libtorrent/deps/libdatachannel/deps/usrsctp'...
+From https://github.com/nlohmann/json
+ * branch              55f93686c01528224f448c19128836e7df245f72 -> FETCH_HEAD
+Submodule path 'Thirdparty/libtorrent/deps/libdatachannel/deps/json': checked out '55f93686c01528224f448c19128836e7df245f72'
+Submodule path 'Thirdparty/libtorrent/deps/libdatachannel/deps/libjuice': checked out '4fa015bb029c254443e01f1ead24360df40ceb2e'
+From https://github.com/cisco/libsrtp
+ * branch            24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5 -> FETCH_HEAD
+Submodule path 'Thirdparty/libtorrent/deps/libdatachannel/deps/libsrtp': checked out '24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5'
+From https://github.com/SergiusTheBest/plog
+ * branch            94899e0b926ac1b0f4750bfbd495167b4a6ae9ef -> FETCH_HEAD
+Submodule path 'Thirdparty/libtorrent/deps/libdatachannel/deps/plog': checked out '94899e0b926ac1b0f4750bfbd495167b4a6ae9ef'
+From https://github.com/paullouisageneau/usrsctp
+ * branch            6a768c4618ca2442cfda21064075f84ff94c1863 -> FETCH_HEAD
+Submodule path 'Thirdparty/libtorrent/deps/libdatachannel/deps/usrsctp': checked out '6a768c4618ca2442cfda21064075f84ff94c1863'
+Submodule path 'Thirdparty/libtorrent/deps/try_signal': checked out '105cce59972f925a33aa6b1c3109e4cd3caf583d'
+Submodule path 'Thirdparty/libtorrent/simulation/libsimulator': checked out '9f5802b2060526be842994bafcc6be870c1a8460'
++ zsh ./make.sh
+-- The C compiler identification is AppleClang 17.0.0.17000013
+-- The CXX compiler identification is AppleClang 17.0.0.17000013
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Performing Test HAVE_CXX_ATOMICS_WITHOUT_LIB
+-- Performing Test HAVE_CXX_ATOMICS_WITHOUT_LIB - Success
+-- Performing Test HAVE_CXX_ATOMICS8_WITHOUT_LIB
+-- Performing Test HAVE_CXX_ATOMICS8_WITHOUT_LIB - Success
+-- Performing Test HAVE_CXX_ATOMICS64_WITHOUT_LIB
+-- Performing Test HAVE_CXX_ATOMICS64_WITHOUT_LIB - Success
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:10 (add_feature_info)
+  CMakeLists.txt:737 (feature_option)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:10 (add_feature_info)
+  CMakeLists.txt:738 (feature_option)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:10 (add_feature_info)
+  CMakeLists.txt:739 (feature_option)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:36 (add_feature_info)
+  CMakeLists.txt:743 (target_optional_compile_definitions)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:36 (add_feature_info)
+  CMakeLists.txt:758 (target_optional_compile_definitions)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:36 (add_feature_info)
+  CMakeLists.txt:762 (target_optional_compile_definitions)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:36 (add_feature_info)
+  CMakeLists.txt:764 (target_optional_compile_definitions)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:36 (add_feature_info)
+  CMakeLists.txt:766 (target_optional_compile_definitions)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at /opt/homebrew/share/cmake/Modules/FeatureSummary.cmake:969 (cmake_policy):
+  Policy CMP0183 is not set: add_feature_info() supports full Condition
+  Syntax.  Run "cmake --help-policy CMP0183" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+Call Stack (most recent call first):
+  cmake/Modules/LibtorrentMacros.cmake:36 (add_feature_info)
+  CMakeLists.txt:769 (target_optional_compile_definitions)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+-- Found OpenSSL: /opt/homebrew/Cellar/openssl@4/4.1.1/lib/libcrypto.dylib (found version "4.1.1")
+CMake Warning (policy) at cmake/Modules/LibtorrentMacros.cmake:43 (find_package):
+  Policy CMP0167 is not set: The FindBoost module is removed.  Run "cmake
+  --help-policy CMP0167" for policy details.  Use the cmake_policy command to
+  set the policy and suppress this warning.
+Call Stack (most recent call first):
+  CMakeLists.txt:895 (find_public_dependency)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+-- Found Boost: /opt/homebrew/lib/cmake/Boost-1.92.0/BoostConfig.cmake (found version "1.92.0")
+-- The following features have been enabled:
+
+ * dht, enable support for Mainline DHT
+ * encryption, Enables encryption in libtorrent
+ * exceptions, build with exception support
+ * extensions, Enables protocol extensions
+ * i2p, build with I2P support
+ * logging, build with logging
+ * mutable-torrents, Enables mutable torrent support
+ * streaming, Enables support for piece deadline
+ * super-seeding, Enables super seeding feature
+ * share-mode, Enables share-mode feature
+ * predictive-pieces, Enables predictive piece announce feature
+ * mmap-disk-io, Enables mmap disk storage
+
+-- The following RECOMMENDED packages have been found:
+
+ * OpenSSL, Full-strength general purpose cryptography library, <https://www.openssl.org/>
+   Provides HTTPS support to libtorrent
+
+-- The following REQUIRED packages have been found:
+
+ * Threads
+ * boost_headers (required version == 1.92.0)
+ * Boost
+
+-- The following features have been disabled:
+
+ * BUILD_SHARED_LIBS, build libtorrent as a shared library
+ * static_runtime, build libtorrent with static runtime
+ * build_tests, build tests
+ * build_examples, build examples
+ * build_tools, build tools
+ * python-bindings, build python bindings
+ * python-egg-info, generate python egg info
+ * python-install-system-dir, Install python bindings to the system installation directory rather than the CMake installation prefix
+ * deprecated-functions, enable deprecated functions for backwards compatibility
+ * gnutls, build using GnuTLS instead of OpenSSL
+ * webtorrent, build with WebTorrent support
+ * fpic, Force build with -fPIC
+
+-- Configuring done (40.4s)
+-- Generating done (0.1s)
+-- Build files have been written to: /Users/runner/work/pu-ipad/pu-ipad/ThirdParty-LT/libtorrent-build
++ ls libtorrent-build
++ head
+bindings
+cmake_install.cmake
+CMakeCache.txt
+CMakeFiles
+CMakeScripts
+libtorrent.xcodeproj
+LibtorrentRasterbar
+torrent-rasterbar-pkgconfig
++ xcodebuild -project LibTorrent.xcodeproj -scheme LibTorrent -configuration Release -destination generic/platform=iOS -derivedDataPath ../lt-build ONLY_ACTIVE_ARCH=NO ARCHS=arm64 SUPPORTS_MACCATALYST=NO IPHONEOS_DEPLOYMENT_TARGET=17.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=
++ cd ..
++ mkdir -p lt-out
+++ find lt-build/Build/Products -name LibTorrent.framework -path '*iphoneos*'
+++ head -n 1
++ FW=lt-build/Build/Products/Release-iphoneos/LibTorrent.framework
++ test -n lt-build/Build/Products/Release-iphoneos/LibTorrent.framework
++ cp -R lt-build/Build/Products/Release-iphoneos/LibTorrent.framework lt-out/
++ ls lt-out/LibTorrent.framework
+Headers
+Info.plist
+LibTorrent
+Modules
++ echo ok=1

@@ -2,7 +2,12 @@ name: Build iPad app
 
 on:
   push:
+    paths-ignore:
+      - 'logs/**'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -13,32 +18,42 @@ jobs:
       - name: Install tools
         run: brew install xcodegen
 
-      # Best effort: build the libtorrent engine for iPad. If this step fails the app still builds,
-      # the Torrent pages work but nothing can download (the page says so).
+      - name: Prepare log folder
+        run: mkdir -p ci-logs && echo "run $GITHUB_RUN_ID, commit $GITHUB_SHA" > ci-logs/summary.txt
+
+      # Best effort: build the libtorrent engine for iPad. If this step fails the app still builds without it
+      # (the Torrent pages work but nothing can download). The logs are published to the ci-logs branch.
       - name: Build the torrent engine (libtorrent)
         id: lt
         continue-on-error: true
-        timeout-minutes: 60
+        timeout-minutes: 75
         shell: bash
         run: |
+          exec > >(tee ci-logs/lt.log) 2>&1
+          set -x
           set -eo pipefail
-          brew install boost cmake
+          brew install boost cmake || true
           git clone https://github.com/XITRIX/LibTorrent-Swift.git ThirdParty-LT
           cd ThirdParty-LT
           git checkout 3fb5883
           git submodule update --init --recursive
-          zsh ./make.sh
+          if ! zsh ./make.sh; then
+            echo "=== make.sh failed, retrying without OpenSSL (-Dencryption=OFF) ==="
+            rm -rf libtorrent-build
+            sed -i '' 's/-Dwebtorrent=OFF/-Dwebtorrent=OFF -Dencryption=OFF/' make.sh
+            zsh ./make.sh
+          fi
+          ls libtorrent-build | head
           xcodebuild \
             -project LibTorrent.xcodeproj \
             -scheme LibTorrent \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath ../lt-build \
             ONLY_ACTIVE_ARCH=NO ARCHS=arm64 SUPPORTS_MACCATALYST=NO \
             IPHONEOS_DEPLOYMENT_TARGET=17.0 \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            | tail -n 40
+            > ../ci-logs/lt-xcodebuild.log 2>&1 || { tail -n 80 ../ci-logs/lt-xcodebuild.log; grep -E "error:" ../ci-logs/lt-xcodebuild.log | head -n 40; exit 1; }
           cd ..
           mkdir -p lt-out
           FW=$(find lt-build/Build/Products -name "LibTorrent.framework" -path "*iphoneos*" | head -n 1)
@@ -61,23 +76,28 @@ jobs:
               -destination 'generic/platform=iOS' \
               -derivedDataPath build \
               CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-              "$@" > build.log 2>&1
+              "$@" > "$LOG" 2>&1
           }
           USE_LT=0
+          echo "lt step ok flag: '${{ steps.lt.outputs.ok }}'" >> ci-logs/summary.txt
           if [ "${{ steps.lt.outputs.ok }}" = "1" ]; then
-            echo "Linking the torrent engine"
+            LOG=ci-logs/app-with-engine.log
             if build FRAMEWORK_SEARCH_PATHS="$PWD/lt-out" OTHER_LDFLAGS="-framework LibTorrent" LD_RUNPATH_SEARCH_PATHS='$(inherited) @executable_path/Frameworks'; then
               USE_LT=1
             else
-              echo "Build with the torrent engine failed, building without it. Last lines:"
-              grep -E "error:" build.log | head -n 30 || true
+              echo "Build WITH the engine failed:" >> ci-logs/summary.txt
+              grep -E "error:" "$LOG" | head -n 40 >> ci-logs/summary.txt || true
               rm -rf build
             fi
+          else
+            echo "The engine step did not finish OK (see lt.log)" >> ci-logs/summary.txt
           fi
           if [ "$USE_LT" = "0" ]; then
-            build || { grep -E "error:" build.log | head -n 60; tail -n 40 build.log; exit 1; }
+            LOG=ci-logs/app-no-engine.log
+            build || { grep -E "error:" "$LOG" | head -n 60; tail -n 40 "$LOG"; exit 1; }
           fi
           echo "USE_LT=$USE_LT" >> "$GITHUB_ENV"
+          echo "RESULT: engine linked = $USE_LT" >> ci-logs/summary.txt
 
       - name: Package .ipa
         run: |
@@ -86,10 +106,26 @@ jobs:
           if [ "$USE_LT" = "1" ]; then
             mkdir -p Payload/ProbablyUseless.app/Frameworks
             cp -R lt-out/LibTorrent.framework Payload/ProbablyUseless.app/Frameworks/
+            zip -qr ProbablyUseless-WITH-ENGINE.ipa Payload
+          else
+            zip -qr ProbablyUseless-NO-ENGINE.ipa Payload
           fi
-          zip -qr ProbablyUseless.ipa Payload
+          ls -la *.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ProbablyUseless-ipa
-          path: ProbablyUseless.ipa
+          name: ProbablyUseless-ipa-${{ env.USE_LT == '1' && 'WITH-ENGINE' || 'NO-ENGINE' }}
+          path: "*.ipa"
+
+      # Publish the logs so they can be read without opening GitHub (branch ci-logs).
+      - name: Publish logs
+        if: always()
+        shell: bash
+        run: |
+          for f in ci-logs/*.log; do [ -f "$f" ] && tail -n 600 "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done
+          rm -rf /tmp/lg && mkdir /tmp/lg && cp ci-logs/* /tmp/lg/
+          cd /tmp/lg
+          git init -q && git checkout -q -b ci-logs
+          git config user.name "ci" && git config user.email "ci@example.com"
+          git add -A && git commit -q -m "logs for run $GITHUB_RUN_ID"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ci-logs || true

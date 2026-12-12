@@ -416,15 +416,28 @@ enum FsZip {
     }
 
     // ---- writer
-    private struct Entry { var name: String; var crc: UInt32; var csize: UInt32; var usize: UInt32; var method: Int; var offset: UInt32; var dir: Bool; var time: UInt16; var date: UInt16 }
+   private static func dos(_ d: Date) -> (UInt16, UInt16) {
+    let c = Calendar.current.dateComponents(
+        [.year, .month, .day, .hour, .minute, .second],
+        from: d
+    )
 
-    private static func dos(_ d: Date) -> (UInt16, UInt16) {
-        let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: d)
-        let y = max((c.year ?? 1980) - 1980, 0)
-        let date = UInt16((y << 9) | ((c.month ?? 1) << 5) | (c.day ?? 1))
-        let time = UInt16(((c.hour ?? 0) << 11) | ((c.minute ?? 0) << 5) | ((c.second ?? 0) / 2))
-        return (time, date)
-    }
+    let year = max((c.year ?? 1980) - 1980, 0)
+    let month = c.month ?? 1
+    let day = c.day ?? 1
+
+    let hour = c.hour ?? 0
+    let minute = c.minute ?? 0
+    let second = c.second ?? 0
+
+    let dateBits = (year << 9) | (month << 5) | day
+    let timeBits = (hour << 11) | (minute << 5) | (second / 2)
+
+    let date = UInt16(dateBits)
+    let time = UInt16(timeBits)
+
+    return (time, date)
+}
 
     /// Zips [paths] into dir/name (a free name is chosen). Returns the new path, or nil on failure. Files over 4 GB are not supported.
     static func zip(_ paths: [String], into dir: String, name: String) -> String? {

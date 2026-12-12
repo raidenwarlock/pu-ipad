@@ -429,7 +429,11 @@ enum VideoThumbs {
         }.value
         await gate.leave()
         if let img { cache.setObject(img, forKey: key as NSString, cost: Int(img.size.width * img.size.height * 4)) }
-        else { lock.lock(); missing.add(key); lock.unlock() }
+        else {
+            lock.withLock {
+                missing.add(key)
+            }
+        }
         return img
     }
 

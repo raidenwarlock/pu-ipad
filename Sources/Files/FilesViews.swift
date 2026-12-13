@@ -285,6 +285,7 @@ struct FilesTopBar: View {
                     tabBtn("internaldrive", 0); tabBtn("clock", 1); tabBtn("folder", 2)
                 }
                 Spacer(minLength: 0)
+                barBtn("lock.fill") { nav.showVault = true }
                 barBtn("magnifyingglass") { m.beginSearch() }
                 barBtn("xmark") { close() }
             }
@@ -336,9 +337,11 @@ struct FilesPullScroll<Content: View>: View {
     var body: some View {
         ScrollView {
             content()
+                .frame(minHeight: h + 1, alignment: .top)    // always taller than the screen, so it can be pulled
                 .background(GeometryReader { g in Color.clear.preference(key: PullKey.self, value: g.frame(in: .named("fpull")).minY) })
         }
         .coordinateSpace(name: "fpull")
+        .scrollBounceBehavior(.always)
         .background(GeometryReader { g in Color.clear.onAppear { h = g.size.height }.onChange(of: g.size.height) { _, v in h = v } })
         .onPreferenceChange(PullKey.self) { y in changed(max(0, y)) }
         .simultaneousGesture(DragGesture(minimumDistance: 0).onEnded { _ in released() })

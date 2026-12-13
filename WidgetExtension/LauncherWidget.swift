@@ -133,7 +133,7 @@ private struct LauncherView: View {
 
 struct LauncherWidget: Widget {
     var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: "PULauncher", intent: LauncherWidgetIntent.self, provider: PUProvider<LauncherWidgetIntent>()) { e in
+        AppIntentConfiguration(kind: "PULauncherV2", intent: LauncherWidgetIntent.self, provider: PUProvider<LauncherWidgetIntent>()) { e in
             let st = WStyle(theme: e.config.theme, opacity: e.config.opacity, accent: .blue, corners: e.config.corners)
             LauncherView(cfg: e.config, st: st)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

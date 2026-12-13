@@ -47,11 +47,14 @@ struct PUApp: App {
                 }
                 .onChange(of: keepAwake) { _, on in UIApplication.shared.isIdleTimerDisabled = on }
         }
+        // widget taps and shared links always go to the main window, which decides what to open
+        .handlesExternalEvents(matching: ["*"])
 
         // Music and Video open in their own windows, like the separate screens on Android. The player, library and
         // settings are the same objects in every window, so music keeps playing whichever window is in front.
         WindowGroup("Music", id: "music") {
             SceneHost(title: "Music") { close in MusicRootView(close: close) }
+                .onOpenURL { WidgetRoute.post($0) }
                 .environmentObject(musicLib)
                 .environmentObject(musicPlayer)
                 .environmentObject(musicSettings)
@@ -60,16 +63,19 @@ struct PUApp: App {
         }
         WindowGroup("Video", id: "video") {
             SceneHost(title: "Video") { close in VideoRootView(close: close) }
+                .onOpenURL { WidgetRoute.post($0) }
                 .preferredColorScheme(.dark)
                 .tint(Theme.emerald)
         }
         WindowGroup("Torrent", id: "torrent") {
             SceneHost(title: "Torrent") { close in TorrentRootView(close: close) }
+                .onOpenURL { WidgetRoute.post($0) }
                 .preferredColorScheme(TT.systemScheme)
                 .tint(TT.accent)
         }
         WindowGroup("Files", id: "files") {
             SceneHost(title: "Files") { close in FilesRootView(close: close) }
+                .onOpenURL { WidgetRoute.post($0) }
                 .preferredColorScheme(.dark)
                 .tint(FC.blue)
         }
@@ -209,28 +215,48 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .openFiles)) { _ in
             openAppWindow("files", title: "Files", openWindow)
         }
-        .onOpenURL { url in
-            // probablyuseless://open/<page>, from the home-screen widgets
-            if url.scheme?.lowercased() == WidgetBridge.scheme {
-                switch url.lastPathComponent.lowercased() {
+        .onOpenURL { WidgetRoute.post($0) }
+        .onReceive(NotificationCenter.default.publisher(for: .puRoute)) { n in
+            if let url = n.object as? URL { route(url) }
+        }
+    }
+
+    /// probablyuseless://open/<page> (home-screen widgets), magnet links and .torrent files.
+    private func route(_ url: URL) {
+        if url.scheme?.lowercased() == WidgetBridge.scheme {
+            let page = url.lastPathComponent.lowercased()
+            switch page {
+            case "music": openAppWindow("music", title: "Music", openWindow)
+            case "video": openAppWindow("video", title: "Video", openWindow)
+            case "torrent": openAppWindow("torrent", title: "Torrent", openWindow)
+            case "files": openAppWindow("files", title: "Files", openWindow)
+            default:
+                switch page {
                 case "hub": selection = .hub
-                case "home": selection = .home
                 case "battery": selection = .battery
                 case "network": selection = .network
-                case "music": selection = .music
-                case "video": selection = .video
                 case "documents": selection = .documents
                 case "settings": selection = .settings
-                case "torrent": NotificationCenter.default.post(name: .openTorrent, object: nil)
-                case "files": NotificationCenter.default.post(name: .openFiles, object: nil)
-                default: break
+                default: selection = .home
                 }
-                return
+                WidgetRoute.showMainWindow()
             }
-            guard url.scheme?.lowercased() == "magnet" || url.isFileURL else { return }
-            TorrentEngine.shared.pendingURL = url
-            openAppWindow("torrent", title: "Torrent", openWindow)
-            NotificationCenter.default.post(name: .torrentPending, object: nil)
+            return
+        }
+        guard url.scheme?.lowercased() == "magnet" || url.isFileURL else { return }
+        TorrentEngine.shared.pendingURL = url
+        openAppWindow("torrent", title: "Torrent", openWindow)
+        NotificationCenter.default.post(name: .torrentPending, object: nil)
+    }
+}
+
+/// Every window passes links here, and the main window (the only one that listens) opens the right page.
+enum WidgetRoute {
+    static func post(_ url: URL) { NotificationCenter.default.post(name: .puRoute, object: url) }
+    @MainActor static func showMainWindow() {
+        let titles: Set<String> = ["Music", "Video", "Torrent", "Files"]
+        if let main = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { !titles.contains($0.title ?? "") }) {
+            UIApplication.shared.requestSceneSessionActivation(main.session, userActivity: nil, options: nil, errorHandler: nil)
         }
     }
 }
@@ -238,6 +264,7 @@ struct RootView: View {
 extension Notification.Name {
     static let openTorrent = Notification.Name("pu.openTorrent")
     static let openFiles = Notification.Name("pu.openFiles")
+    static let puRoute = Notification.Name("pu.route")
     static let torrentPending = Notification.Name("pu.torrentPending")
 }
 

@@ -83,14 +83,12 @@ struct InfoWidgetIntent: WidgetConfigurationIntent {
 }
 
 struct MusicWidgetIntent: WidgetConfigurationIntent {
-    static var title: LocalizedStringResource = "Music"
-    static var description = IntentDescription("Opens Music, or shows what is playing with play, previous and next buttons.")
+    static var title: LocalizedStringResource = "Now Playing"
+    static var description = IntentDescription("What is playing, on a vinyl tray, with play, previous and next buttons.")
     @Parameter(title: "Theme", default: WTheme.dark) var theme: WTheme
     @Parameter(title: "Opacity", default: WOpacity.auto) var opacity: WOpacity
     @Parameter(title: "Accent", default: WAccent.blue) var accent: WAccent
-    @Parameter(title: "Style", default: WMusicStyle.nowPlaying) var style: WMusicStyle
     @Parameter(title: "Corners", default: WCorners.round) var corners: WCorners
-    @Parameter(title: "Label", default: "Music") var label: String
 }
 
 struct VideoWidgetIntent: WidgetConfigurationIntent {

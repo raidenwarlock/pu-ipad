@@ -35,7 +35,15 @@ struct VinylView: View {
         Canvas { ctx, size in
             let s = min(size.width, size.height)
             let c = CGPoint(x: size.width / 2, y: size.height / 2)
-            let r = s * 0.46
+            let r = s * 0.42
+            // the tray: a dark plate the record sits on, with its rpm label
+            let plate = CGRect(x: c.x - s * 0.5, y: c.y - s * 0.5, width: s, height: s)
+            let plateP = Path(roundedRect: plate, cornerRadius: s * 0.16, style: .continuous)
+            ctx.fill(plateP, with: .linearGradient(Gradient(colors: [wc(0x23262B), wc(0x121418)]),
+                                                   startPoint: CGPoint(x: plate.minX, y: plate.minY), endPoint: CGPoint(x: plate.maxX, y: plate.maxY)))
+            ctx.stroke(plateP, with: .color(Color.white.opacity(0.10)), lineWidth: 1)
+            let rpm = ctx.resolve(Text("33\u{2153} RPM").font(.system(size: max(8, s * 0.07), weight: .bold)).foregroundColor(Color.white.opacity(0.45)))
+            ctx.draw(rpm, at: CGPoint(x: plate.minX + s * 0.17, y: plate.maxY - s * 0.07), anchor: .center)
             let disc = Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
             ctx.fill(Path(ellipseIn: CGRect(x: c.x - r + s * 0.02, y: c.y - r + s * 0.03, width: r * 2, height: r * 2)),
                      with: .color(Color.black.opacity(0.35)))
@@ -64,7 +72,7 @@ struct VinylView: View {
             }
             ctx.fill(Path(ellipseIn: CGRect(x: c.x - s * 0.02, y: c.y - s * 0.02, width: s * 0.04, height: s * 0.04)), with: .color(wc(0x0C0C0E)))
             // tonearm
-            let pivot = CGPoint(x: size.width - s * 0.07, y: s * 0.10)
+            let pivot = CGPoint(x: c.x + s * 0.5 - s * 0.10, y: c.y - s * 0.5 + s * 0.12)
             let ang = (playing ? 151.0 : 119.0) * Double.pi / 180
             let len = s * 0.60
             let tip = CGPoint(x: pivot.x + CGFloat(cos(ang)) * len, y: pivot.y + CGFloat(sin(ang)) * len)
@@ -86,7 +94,7 @@ struct MusicWidgetView: View {
 
     private var st: WStyle { WStyle(theme: e.config.theme, opacity: e.config.opacity, accent: e.config.accent, corners: e.config.corners) }
     private var s: WidgetSnapshot { e.snap }
-    private var label: String { e.config.label.trimmingCharacters(in: .whitespaces).isEmpty ? "Music" : e.config.label }
+    private var label: String { "Music" }
 
     private func mmss(_ sec: Double) -> String {
         let t = max(0, Int(sec))
@@ -184,7 +192,7 @@ struct MusicWidgetView: View {
 
     @ViewBuilder private var iconTile: some View {
         let small = family == .systemSmall
-        let iconOnly = e.config.style == .iconOnly
+        let iconOnly = false
         if iconOnly {
             VectorIconView(icon: Icons.note, color: st.accent).frame(width: small ? 78 : 90, height: small ? 78 : 90)
         } else if small {
@@ -273,19 +281,19 @@ struct MusicWidgetView: View {
 
     var body: some View {
         Group {
-            if e.config.style == .nowPlaying { player } else { iconTile }
+            player
         }
-        .puWidget(st, art: e.config.style == .nowPlaying && s.hasSong ? e.art : nil, url: WidgetBridge.url("music"))
+        .puWidget(st, art: s.hasSong ? e.art : nil, url: WidgetBridge.url("music"))
     }
 }
 
 struct MusicWidget: Widget {
     var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: "PUMusic", intent: MusicWidgetIntent.self, provider: MusicProvider()) { e in
+        AppIntentConfiguration(kind: "PUNowPlaying", intent: MusicWidgetIntent.self, provider: MusicProvider()) { e in
             MusicWidgetView(e: e)
         }
-        .configurationDisplayName("Music")
-        .description("Opens Music, or shows what is playing with play, previous and next buttons.")
+        .configurationDisplayName("Now Playing")
+        .description("What is playing, on a vinyl tray, with play, previous and next buttons. Tap it to open Music.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
         .contentMarginsDisabled()
     }

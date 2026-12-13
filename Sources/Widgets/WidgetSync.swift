@@ -15,6 +15,8 @@ final class WidgetSync {
     private var lastKey = ""
     private var artSongId: Int64 = -1
     private var timer: Timer?
+    private var videoDirty = true
+    private var lastVideo = ""
 
     func start(battery: BatteryStore, player: MusicPlayer, network: NetworkStore) {
         if started { return }
@@ -26,12 +28,12 @@ final class WidgetSync {
         battery.objectWillChange
             .merge(with: player.objectWillChange)
             .merge(with: network.objectWillChange)
-            .debounce(for: .seconds(2), scheduler: RunLoop.main)
+            .throttle(for: .seconds(3), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in self?.push() }
             .store(in: &bag)
         NotificationCenter.default.publisher(for: .videoHistoryChanged)
             .debounce(for: .seconds(1), scheduler: RunLoop.main)
-            .sink { [weak self] _ in self?.push() }
+            .sink { [weak self] _ in self?.videoDirty = true; self?.push() }
             .store(in: &bag)
         NotificationCenter.default.publisher(for: .widgetMusicCommand)
             .receive(on: DispatchQueue.main)
@@ -89,7 +91,8 @@ final class WidgetSync {
             artSongId = -1
             if let u = WidgetBridge.artURL { try? FileManager.default.removeItem(at: u) }
         }
-        s.lastVideo = VideoHistory.load().first?.title ?? ""
+        if videoDirty { videoDirty = false; lastVideo = VideoHistory.load().first?.title ?? "" }
+        s.lastVideo = lastVideo
         let items = TorrentEngine.shared.items
         s.torrentTotal = items.count
         s.torrentActive = items.filter { $0.running }.count
@@ -107,11 +110,11 @@ final class WidgetSync {
             guard let img = await ArtStore.shared.load(song, px: 320), let url = WidgetBridge.artURL,
                   let d = img.jpegData(compressionQuality: 0.8) else {
                 if let u = WidgetBridge.artURL { try? FileManager.default.removeItem(at: u) }
-                WidgetCenter.shared.reloadTimelines(ofKind: "PUMusic")
+                WidgetCenter.shared.reloadTimelines(ofKind: "PUNowPlaying")
                 return
             }
             try? d.write(to: url, options: .atomic)
-            WidgetCenter.shared.reloadTimelines(ofKind: "PUMusic")
+            WidgetCenter.shared.reloadTimelines(ofKind: "PUNowPlaying")
         }
     }
 }

@@ -4,10 +4,7 @@ import WidgetKit
 @main
 struct PUWidgets: WidgetBundle {
     var body: some Widget {
+        LauncherWidget()
         InfoWidget()
-        MusicWidget()
-        VideoWidget()
-        TorrentWidget()
-        DocsWidget()
     }
 }

@@ -82,7 +82,7 @@ jobs:
           echo "lt step ok flag: '${{ steps.lt.outputs.ok }}'" >> ci-logs/summary.txt
           if [ "${{ steps.lt.outputs.ok }}" = "1" ]; then
             LOG=ci-logs/app-with-engine.log
-            if build FRAMEWORK_SEARCH_PATHS="$PWD/lt-out" OTHER_LDFLAGS="-framework LibTorrent" LD_RUNPATH_SEARCH_PATHS='$(inherited) @executable_path/Frameworks'; then
+            if build FRAMEWORK_SEARCH_PATHS="$PWD/lt-out" PU_APP_LDFLAGS="-framework LibTorrent" LD_RUNPATH_SEARCH_PATHS='$(inherited) @executable_path/Frameworks'; then
               USE_LT=1
             else
               echo "Build WITH the engine failed:" >> ci-logs/summary.txt

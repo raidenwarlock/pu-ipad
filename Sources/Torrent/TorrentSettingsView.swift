@@ -319,6 +319,9 @@ struct TorrentSettingsView: View {
             toggle("Keep running in background",
                    "If enabled, the torrent engine will keep running even if all torrents are paused. This is useful when RSS feeds need to be refreshed automatically even when no torrents are running.",
                    get: { TPrefs.keepRunning }, set: { TPrefs.keepRunning = $0 })
+            toggle("Continue in the background",
+                   "iPadOS stops apps soon after you leave them. If enabled, a silent sound plays while torrents are running so downloads continue when you leave the app or the screen turns off. It uses more battery, and swiping the app away still stops it.",
+                   get: { TPrefs.bgAudio }, set: { TPrefs.bgAudio = $0 })
             toggle("Keep CPU awake", "Enabling this will increase the battery usage. Use this option if the download speed reduces when screen turns off.",
                    get: { TPrefs.keepCpu }, set: { TPrefs.keepCpu = $0 })
             section("Battery settings")

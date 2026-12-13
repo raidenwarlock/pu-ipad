@@ -6,5 +6,6 @@ struct PUWidgets: WidgetBundle {
     var body: some Widget {
         LauncherWidget()
         MusicWidget()
+        TorrentsWidget()
     }
 }

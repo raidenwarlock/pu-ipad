@@ -83,6 +83,7 @@ enum TPrefs {
     static var wifiOnly: Bool { get { b("wifi_only", false) } set { set("wifi_only", newValue) } }
     static var shutdownWhenComplete: Bool { get { b("shutdown_complete", false) } set { set("shutdown_complete", newValue) } }
     static var keepRunning: Bool { get { b("keep_running", true) } set { set("keep_running", newValue) } }
+    static var bgAudio: Bool { get { b("bg_audio", true) } set { set("bg_audio", newValue) } }
     static var keepCpu: Bool { get { b("keep_cpu", false) } set { set("keep_cpu", newValue) } }
     static var chargingOnly: Bool { get { b("charging_only", false) } set { set("charging_only", newValue) } }
     static var batteryLimitOn: Bool { get { b("battery_limit_on", false) } set { set("battery_limit_on", newValue) } }

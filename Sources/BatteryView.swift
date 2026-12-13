@@ -13,29 +13,42 @@ struct BatteryView: View {
     var body: some View {
         ZStack {
             PU.bg.ignoresSafeArea()
-            ScrollView {
-                VStack(spacing: 0) {
-                    gauge.staggerIn(0, trigger: replay)
-                    saverButton.staggerIn(1, trigger: replay)
-                    tiles.staggerIn(2, trigger: replay)
-                    activity.staggerIn(3, trigger: replay)
-                    VStack(spacing: 12) {
-                        row(tile("Health", Self.notReported), tile("State of health", Self.notReported))
-                        row(tile("Charge cycles", Self.notReported), tile("Est. full capacity", Self.notReported))
+            GeometryReader { geo in
+                let wide = geo.size.width >= 900
+                ScrollView {
+                    if wide {
+                        // iPad landscape: the big gauge on the left, the details on the right
+                        HStack(alignment: .top, spacing: 28) {
+                            VStack(spacing: 0) {
+                                gauge(maxW: 460).staggerIn(0, trigger: replay)
+                                saverButton.staggerIn(1, trigger: replay)
+                                tiles.staggerIn(2, trigger: replay)
+                            }
+                            .frame(width: min(geo.size.width * 0.42, 500))
+                            VStack(spacing: 0) {
+                                activity.staggerIn(3, trigger: replay)
+                                healthRows.staggerIn(4, trigger: replay)
+                                cards.staggerIn(5, trigger: replay)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .padding(.horizontal, 28).padding(.top, 16).padding(.bottom, 28)
+                        .frame(maxWidth: 1200)
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        VStack(spacing: 0) {
+                            gauge(maxW: 440).staggerIn(0, trigger: replay)
+                            saverButton.staggerIn(1, trigger: replay)
+                            tiles.staggerIn(2, trigger: replay)
+                            activity.staggerIn(3, trigger: replay)
+                            healthRows.staggerIn(4, trigger: replay)
+                            cards.staggerIn(5, trigger: replay)
+                        }
+                        .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 24)
+                        .frame(maxWidth: 720)
+                        .frame(maxWidth: .infinity)
                     }
-                    .staggerIn(4, trigger: replay)
-                    VStack(spacing: 12) {
-                        patternCard
-                        daysCard
-                        guardCard
-                        limitsNote
-                    }
-                    .padding(.top, 12)
-                    .staggerIn(5, trigger: replay)
                 }
-                .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 24)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
             }
         }
         .navigationTitle("Battery")
@@ -58,9 +71,26 @@ struct BatteryView: View {
         return battery.plugged ? "Full \u{2022} Power adapter" : "Discharging \u{2022} Battery"
     }
 
-    private var gauge: some View {
+    private var healthRows: some View {
+        VStack(spacing: 12) {
+            row(tile("Health", Self.notReported), tile("State of health", Self.notReported))
+            row(tile("Charge cycles", Self.notReported), tile("Est. full capacity", Self.notReported))
+        }
+    }
+
+    private var cards: some View {
+        VStack(spacing: 12) {
+            patternCard
+            daysCard
+            guardCard
+            limitsNote
+        }
+        .padding(.top, 12)
+    }
+
+    private func gauge(maxW: CGFloat) -> some View {
         LiquidGauge(value: Double(max(battery.level, 0)), charging: charging, subtitle: gaugeSub)
-            .frame(maxWidth: 340)
+            .frame(maxWidth: maxW)
             .aspectRatio(288.0 / 350.0, contentMode: .fit)
             .frame(maxWidth: .infinity)
             .padding(.top, 4)

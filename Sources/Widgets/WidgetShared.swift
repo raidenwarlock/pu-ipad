@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import AppIntents
+import WidgetKit
 
 /// Compiled into both the app and the widget extension.
 enum WidgetBridge {
@@ -56,10 +57,49 @@ struct WidgetSnapshot: Codable {
     // torrent
     var torrentTotal = 0
     var torrentActive = 0
+    var torrents: [WTorrent] = []
+}
+
+/// One torrent as the widget shows it. state: 0 downloading, 1 done / seeding, 2 paused, 3 queued.
+struct WTorrent: Codable, Hashable {
+    var hash = ""
+    var name = ""
+    var progress: Float = 0
+    var down: Int64 = 0
+    var state = 2
 }
 
 extension Notification.Name {
     static let widgetMusicCommand = Notification.Name("pu.widget.musicCommand")
+    static let widgetTorrentCommand = Notification.Name("pu.widget.torrentCommand")
+}
+
+/// Pause or resume one torrent from the widget (runs inside the app, like the music buttons).
+struct WidgetTorrentToggleIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Pause or resume torrent"
+    @Parameter(title: "Torrent") var hash: String
+    init() {}
+    init(hash: String) { self.hash = hash }
+    func perform() async throws -> some IntentResult {
+        NotificationCenter.default.post(name: .widgetTorrentCommand, object: nil, userInfo: ["hash": hash])
+        return .result()
+    }
+}
+
+/// Scrolls the torrent widget's list (a widget cannot be swiped, so it has up and down buttons).
+struct WidgetTorrentPageIntent: AppIntent {
+    static var title: LocalizedStringResource = "Scroll torrents"
+    @Parameter(title: "Step") var step: Int
+    init() {}
+    init(step: Int) { self.step = step }
+    func perform() async throws -> some IntentResult {
+        let d = WidgetBridge.defaults
+        let count = WidgetBridge.load().torrents.count
+        let cur = d?.integer(forKey: "torrentOffset") ?? 0
+        d?.set(max(0, min(cur + step, max(0, count - 1))), forKey: "torrentOffset")
+        WidgetCenter.shared.reloadTimelines(ofKind: "PUTorrents")
+        return .result()
+    }
 }
 
 // The music buttons of the widget. AudioPlaybackIntent makes iPadOS run them inside the app, so playback can be controlled

@@ -223,7 +223,8 @@ struct MusicWidgetView: View {
         VStack(spacing: 10) {
             VectorIconView(icon: Icons.note, color: st.accent).frame(width: 56, height: 56)
             Text(label).font(.system(size: 20, weight: .bold)).foregroundStyle(st.main)
-            Text("Nothing playing").font(.system(size: 14)).foregroundStyle(st.sub)
+            Text(WidgetBridge.container == nil ? "App Group unavailable" : (s.time == 0 ? "Open the app once" : "Nothing playing"))
+                .font(.system(size: 14)).foregroundStyle(st.sub)
         }
     }
 

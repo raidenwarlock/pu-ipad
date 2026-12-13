@@ -163,6 +163,7 @@ final class TorrentEngine: ObservableObject {
     /// Pauses everything, stops the engine and tells the open screens to close.
     func shutdown() {
         for t in items where t.running { backend.setPaused(t.hash, true); t.running = false }
+        BackgroundKeeper.shared.stop()
         save()
         running = false
         timer?.invalidate(); timer = nil
@@ -447,7 +448,8 @@ final class TorrentEngine: ObservableObject {
             }
             label(t)
         }
-        if TPrefs.shutdownWhenComplete && allDone && uiVisible == 0 { shutdown(); return }
+        BackgroundKeeper.shared.update(wanted: TPrefs.bgAudio && items.contains { $0.running })
+        if TPrefs.shutdownWhenComplete && allDone && uiVisible == 0 { BackgroundKeeper.shared.stop(); shutdown(); return }
         if !TPrefs.keepRunning && uiVisible == 0 && !items.contains(where: { $0.running }) { shutdown(); return }
 
         // feeds + watch folder

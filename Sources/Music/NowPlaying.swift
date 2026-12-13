@@ -15,6 +15,7 @@ struct NowPlayingScreen: View {
 
     @State private var page: Int? = 0
     @State private var settleTask: Task<Void, Never>?
+    @State private var realignTask: Task<Void, Never>?
     @State private var seeking = false
     @State private var seekVal: Double = 0
     @State private var showLyrics = false
@@ -140,7 +141,9 @@ struct NowPlayingScreen: View {
                 .contentMargins(.horizontal, max((geo.size.width - cover) / 2, 0), for: .scrollContent)
                 .scrollTargetBehavior(.viewAligned)
                 .scrollPosition(id: $page, anchor: .center)
+                .id(land)                                           // a fresh scroll view per orientation
                 .frame(width: geo.size.width, height: geo.size.height)
+                .onChange(of: geo.size) { _, _ in realign() }       // after a turn, put the current cover back in the middle
                 .onChange(of: page) { _, new in settle(new) }
                 .onChange(of: player.index) { _, new in if page != new { withAnimation { page = new } } }
 
@@ -160,6 +163,20 @@ struct NowPlayingScreen: View {
                 .padding(.top, 4)
             }
             .coordinateSpace(name: "pager")
+        }
+    }
+
+    /// A turn changes the cover size and margins, but the scroll offset stays where it was, which centres the wrong cover.
+    private func realign() {
+        realignTask?.cancel()
+        realignTask = Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)       // wait until the turn animation has finished resizing
+            guard !Task.isCancelled else { return }
+            let target = page ?? player.index
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { page = nil }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            withTransaction(t) { page = target }
         }
     }
 

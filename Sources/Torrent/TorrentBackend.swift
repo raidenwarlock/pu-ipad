@@ -100,6 +100,11 @@ final class LibTorrentBackend: TorrentBackend {
         let s = Session.Settings()
         s.maxDownloadSpeed = UInt(max(0, TPrefs.maxDown)) * 1024
         s.maxUploadSpeed = UInt(max(0, TPrefs.maxUp)) * 1024
+        // The wrapper turns these straight into C strings. A missing (nil) one crashes libtorrent as soon as the session starts.
+        s.agentName = "probably useless"
+        s.peerFingerprint = "-PU0001-"
+        s.validateHttpsTrackers = true
+        s.portBindRetries = 10
         s.maxActiveTorrents = 1000
         s.maxDownloadingTorrents = 1000
         s.maxUploadingTorrents = 1000
@@ -111,6 +116,7 @@ final class LibTorrentBackend: TorrentBackend {
         s.encryptionPolicy = (TPrefs.encIncoming || TPrefs.encOutgoing) ? (TPrefs.encLevel == 0 ? .disabled : .enabled) : .disabled
         port = TPrefs.randomPort ? Int.random(in: 49152...65535) : TPrefs.port
         s.port = port
+        s.listenInterfaces = "0.0.0.0:\(port),[::]:\(port)"
         switch TPrefs.proxyType {
         case 1: s.proxyType = .socks4
         case 2: s.proxyType = .socks5
@@ -125,7 +131,7 @@ final class LibTorrentBackend: TorrentBackend {
             s.proxyPassword = TPrefs.proxyPass
             s.proxyPeerConnections = true
         }
-        if !TPrefs.netIface.isEmpty { s.outgoingInterfaces = TPrefs.netIface }
+        s.outgoingInterfaces = TPrefs.netIface
         return s
     }
 
@@ -136,7 +142,6 @@ final class LibTorrentBackend: TorrentBackend {
         let dl = URL(fileURLWithPath: TPrefs.savePathOrDefault())
         for u in [torrents, resume, dl] { try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true) }
         let s = Session(dl, torrentsPath: torrents, fastResumePath: resume, settings: makeSettings(), storages: [:])
-        s.restore()
         session = s
     }
 

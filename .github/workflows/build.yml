@@ -59,6 +59,11 @@ jobs:
           FW=$(find lt-build/Build/Products -name "LibTorrent.framework" -path "*iphoneos*" | head -n 1)
           test -n "$FW"
           cp -R "$FW" lt-out/
+          # LibTorrent links OpenSSL.framework (a Swift package). It has to travel with the app, or the app crashes at launch.
+          OSSL=$(find ../lt-build ../ThirdParty-LT/lt-build lt-build -name "OpenSSL.framework" -not -path "*simulator*" -not -path "*maccatalyst*" 2>/dev/null | grep -E "iphoneos|ios-arm64" | head -n 1 || true)
+          echo "OpenSSL.framework found at: $OSSL"
+          test -n "$OSSL" && cp -R "$OSSL" lt-out/
+          ls lt-out
           ls lt-out/LibTorrent.framework
           echo "ok=1" >> "$GITHUB_OUTPUT"
 
@@ -104,8 +109,23 @@ jobs:
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/ProbablyUseless.app Payload/
           if [ "$USE_LT" = "1" ]; then
-            mkdir -p Payload/ProbablyUseless.app/Frameworks
-            cp -R lt-out/LibTorrent.framework Payload/ProbablyUseless.app/Frameworks/
+            APP=Payload/ProbablyUseless.app
+            mkdir -p $APP/Frameworks
+            for F in lt-out/*.framework; do cp -R "$F" $APP/Frameworks/; done
+            # make sure every library the app and its frameworks need is inside the bundle
+            {
+              echo "--- frameworks in the app:"; ls $APP/Frameworks
+              echo "--- otool -L app:"; otool -L $APP/ProbablyUseless
+              for F in $APP/Frameworks/*.framework; do N=$(basename "$F" .framework); echo "--- otool -L $N:"; otool -L "$F/$N"; done
+            } >> ci-logs/summary.txt 2>&1
+            MISSING=""
+            for BIN in $APP/ProbablyUseless $APP/Frameworks/*.framework/*; do
+              [ -f "$BIN" ] || continue
+              for DEP in $(otool -L "$BIN" 2>/dev/null | awk 'NR>1 {print $1}' | grep -E "^@rpath/"); do
+                [ -e "$APP/Frameworks/${DEP#@rpath/}" ] || MISSING="$MISSING $DEP"
+              done
+            done
+            echo "MISSING at runtime:${MISSING:- none}" >> ci-logs/summary.txt
             zip -qr ProbablyUseless-WITH-ENGINE.ipa Payload
           else
             zip -qr ProbablyUseless-NO-ENGINE.ipa Payload

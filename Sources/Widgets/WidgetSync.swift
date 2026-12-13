@@ -1,0 +1,117 @@
+import SwiftUI
+import Combine
+import WidgetKit
+
+/// Keeps the home-screen widgets up to date: writes what they show into the shared app group and asks WidgetKit to redraw.
+@MainActor
+final class WidgetSync {
+    static let shared = WidgetSync()
+
+    private var bag = Set<AnyCancellable>()
+    private weak var battery: BatteryStore?
+    private weak var player: MusicPlayer?
+    private weak var network: NetworkStore?
+    private var started = false
+    private var lastKey = ""
+    private var artSongId: Int64 = -1
+    private var timer: Timer?
+
+    func start(battery: BatteryStore, player: MusicPlayer, network: NetworkStore) {
+        if started { return }
+        started = true
+        self.battery = battery
+        self.player = player
+        self.network = network
+
+        battery.objectWillChange
+            .merge(with: player.objectWillChange)
+            .merge(with: network.objectWillChange)
+            .debounce(for: .seconds(2), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.push() }
+            .store(in: &bag)
+        NotificationCenter.default.publisher(for: .videoHistoryChanged)
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.push() }
+            .store(in: &bag)
+        NotificationCenter.default.publisher(for: .widgetMusicCommand)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] n in self?.handle(n.userInfo?["cmd"] as? String) }
+            .store(in: &bag)
+        NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+            .sink { [weak self] _ in self?.push(force: true) }
+            .store(in: &bag)
+        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.push() }
+        }
+        push(force: true)
+    }
+
+    private func handle(_ cmd: String?) {
+        guard let p = player else { return }
+        switch cmd {
+        case "toggle": p.toggle()
+        case "next": p.next()
+        case "prev": p.prev()
+        default: break
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.push(force: true) }
+    }
+
+    func push(force: Bool = false) {
+        var s = WidgetSnapshot()
+        s.time = Date().timeIntervalSince1970
+        if let b = battery {
+            s.level = b.level
+            s.charging = b.state == .charging
+            s.full = b.state == .full
+            s.lowPower = b.lowPower
+            s.drainPerHour = b.drainPerHour
+            s.timeLeftSec = b.timeLeft ?? 0
+        }
+        if let n = network {
+            var line = n.online ? n.kind : "Offline"
+            if let r = SpeedResult.parse(UserDefaults.standard.string(forKey: "speedtest.last")), !r.down.isNaN {
+                line += String(format: " \u{2022} last test \u{2193} %.0f \u{2191} %.0f Mbps", r.down, r.up.isNaN ? 0 : r.up)
+            }
+            s.netLine = line
+        }
+        if let p = player, let song = p.current {
+            s.hasSong = true
+            s.songId = song.id
+            s.title = song.title
+            s.artist = song.artist
+            s.playing = p.playing
+            s.position = p.clock.position
+            s.duration = p.duration > 0 ? p.duration : song.duration
+            s.positionAt = Date().timeIntervalSince1970
+            if song.id != artSongId { artSongId = song.id; saveArt(song) }
+        } else if artSongId != -1 {
+            artSongId = -1
+            if let u = WidgetBridge.artURL { try? FileManager.default.removeItem(at: u) }
+        }
+        s.lastVideo = VideoHistory.load().first?.title ?? ""
+        let items = TorrentEngine.shared.items
+        s.torrentTotal = items.count
+        s.torrentActive = items.filter { $0.running }.count
+
+        WidgetBridge.save(s)
+        let key = "\(s.level)|\(s.charging)|\(s.full)|\(s.lowPower)|\(Int(s.drainPerHour * 10))|\(s.songId)|\(s.playing)|\(s.lastVideo)|\(s.torrentTotal)|\(s.torrentActive)|\(s.netLine)"
+        if force || key != lastKey {
+            lastKey = key
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
+    private func saveArt(_ song: Song) {
+        Task {
+            guard let img = await ArtStore.shared.load(song, px: 320), let url = WidgetBridge.artURL,
+                  let d = img.jpegData(compressionQuality: 0.8) else {
+                if let u = WidgetBridge.artURL { try? FileManager.default.removeItem(at: u) }
+                WidgetCenter.shared.reloadTimelines(ofKind: "PUMusic")
+                return
+            }
+            try? d.write(to: url, options: .atomic)
+            WidgetCenter.shared.reloadTimelines(ofKind: "PUMusic")
+        }
+    }
+}

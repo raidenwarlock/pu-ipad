@@ -40,7 +40,10 @@ struct PUApp: App {
                 .environmentObject(musicSettings)
                 .preferredColorScheme(.dark)
                 .tint(Theme.emerald)
-                .onAppear { UIApplication.shared.isIdleTimerDisabled = keepAwake }
+                .onAppear {
+                    UIApplication.shared.isIdleTimerDisabled = keepAwake
+                    WidgetSync.shared.start(battery: battery, player: musicPlayer, network: network)
+                }
                 .onChange(of: keepAwake) { _, on in UIApplication.shared.isIdleTimerDisabled = on }
         }
 
@@ -205,6 +208,23 @@ struct RootView: View {
             openAppWindow("files", title: "Files", openWindow)
         }
         .onOpenURL { url in
+            // probablyuseless://open/<page>, from the home-screen widgets
+            if url.scheme?.lowercased() == WidgetBridge.scheme {
+                switch url.lastPathComponent.lowercased() {
+                case "hub": selection = .hub
+                case "home": selection = .home
+                case "battery": selection = .battery
+                case "network": selection = .network
+                case "music": selection = .music
+                case "video": selection = .video
+                case "pets": selection = .pets
+                case "documents": selection = .documents
+                case "settings": selection = .settings
+                case "torrent": NotificationCenter.default.post(name: .openTorrent, object: nil)
+                default: break
+                }
+                return
+            }
             guard url.scheme?.lowercased() == "magnet" || url.isFileURL else { return }
             TorrentEngine.shared.pendingURL = url
             openAppWindow("torrent", title: "Torrent", openWindow)

@@ -362,6 +362,13 @@ enum Icons {
         VS("M16,13H8M16,17H8M10,9H8")
     ])
 
+    static let bottle = VectorIcon(24, 24, [
+        VSpec(d: "M9.6,2h4.8v2.6h-4.8z", stroke: 1.7, fill: false, cap: .butt, join: .round),
+        VS("M10.2,4.6v2.4c0,1.6 -3,2.2 -3,5.2v7.6a2,2 0 0,0 2,2h5.6a2,2 0 0,0 2,-2v-7.6c0,-3 -3,-3.6 -3,-5.2v-2.4", 1.7),
+        VSpec(d: "M9.4,12.6h5.2v5.6h-5.2z", stroke: 1.5, fill: false, cap: .butt, join: .round),
+        VSpec(d: "M10.6,14.6h2.8M10.6,16.2h2.8", stroke: 1.3, fill: false, cap: .round, join: .miter)
+    ])
+
     static let menu = VectorIcon(24, 24, [
         VSpec(d: "M4,6h16M4,12h16M4,18h16", stroke: 2, fill: false, cap: .round, join: .miter)
     ])

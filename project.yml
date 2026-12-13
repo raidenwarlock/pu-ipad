@@ -17,8 +17,16 @@ targets:
       - Sources
       - Resources
       - Assets.xcassets
+    dependencies:
+      - target: ProbablyUselessWidgets
+        embed: true
+    entitlements:
+      path: ProbablyUseless.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.rwproductions.probablyuseless.ipad]
     settings:
       base:
+        OTHER_LDFLAGS: "$(inherited) $(PU_APP_LDFLAGS)"
         PRODUCT_BUNDLE_IDENTIFIER: com.rwproductions.probablyuseless.ipad
         PRODUCT_NAME: ProbablyUseless
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -45,6 +53,8 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.rwproductions.probablyuseless.magnet
             CFBundleURLSchemes: [magnet]
+          - CFBundleURLName: com.rwproductions.probablyuseless.open
+            CFBundleURLSchemes: [probablyuseless]
         CFBundleDocumentTypes:
           - CFBundleTypeName: BitTorrent file
             CFBundleTypeRole: Viewer
@@ -57,3 +67,28 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension: [torrent]
               public.mime-type: [application/x-bittorrent]
+  ProbablyUselessWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - WidgetExtension
+      - path: Sources/Widgets/WidgetShared.swift
+      - path: Sources/Home/VectorIcons.swift
+    entitlements:
+      path: WidgetExtension/ProbablyUselessWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.rwproductions.probablyuseless.ipad]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rwproductions.probablyuseless.ipad.widgets
+        PRODUCT_NAME: ProbablyUselessWidgets
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: WidgetExtension/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: WidgetExtension/Info.plist
+      properties:
+        CFBundleDisplayName: probably useless
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension

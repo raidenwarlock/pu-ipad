@@ -305,7 +305,7 @@ final class TorrentEngine: ObservableObject {
         t.running = false
     }
 
-    func applyFilePriorities(_ t: TItem, _ prios: [Int]) { t.filePrios = prios; backend.setFilePriorities(t.hash, prios); save() }
+    func applyFilePriorities(_ t: TItem, _ prios: [Int]) { t.filePrios = prios; t.prioAt = Date(); backend.setFilePriorities(t.hash, prios); save() }
     func addTrackers(_ t: TItem, _ urls: [String]) {
         let clean = urls.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !t.extraTrackers.contains($0) }
         guard !clean.isEmpty else { return }
@@ -345,6 +345,10 @@ final class TorrentEngine: ObservableObject {
     func files(_ t: TItem) -> [FileRow] {
         let l = backend.files(t.hash)
         if l.isEmpty, let p = t.filePrios, t.numFiles == p.count { return [] }
+        // show what was applied until the engine reports it (the change lands a moment later)
+        if let p = t.filePrios, p.count == l.count, Date().timeIntervalSince(t.prioAt) < 8 {
+            return l.map { FileRow(index: $0.index, path: $0.path, size: $0.size, done: $0.done, prio: $0.index < p.count ? p[$0.index] : $0.prio) }
+        }
         return l
     }
     func trackers(_ t: TItem) -> [TrackerRow] {

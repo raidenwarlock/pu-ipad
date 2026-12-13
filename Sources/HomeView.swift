@@ -13,13 +13,13 @@ enum HomeTiles {
         HomeTileDef(title: "Battery", subtitle: "Health & charging", accent: 0x34D399, icon: .vector(Icons.bolt), section: .battery),
         HomeTileDef(title: "Network", subtitle: "Speed & data", accent: 0x00D4FF, icon: .vector(Icons.globe), section: .network),
         HomeTileDef(title: "Music", subtitle: "Your library", accent: 0xFF6B9D, icon: .vector(Icons.note), section: .music),
-        HomeTileDef(title: "Pets", subtitle: "Companions", accent: 0xFB923C, icon: .vector(Icons.paw), section: .pets),
         HomeTileDef(title: "Video", subtitle: "Your videos", accent: 0x38BDF8, icon: .vector(Icons.film), section: .video),
-        HomeTileDef(title: "Hub", subtitle: "Pages in one place", accent: 0x94A3B8, icon: .vector(Icons.menu), section: .hub),
+        HomeTileDef(title: "Torrent", subtitle: "Downloads", accent: 0xFBBF24, icon: .vector(Icons.bottle), section: .torrent),
+        HomeTileDef(title: "Files", subtitle: "Browse your storage", accent: 0x0A84FF, icon: .symbol("folder.fill"), section: .files),
         HomeTileDef(title: "Documents", subtitle: "Read & edit files", accent: 0x60A5FA, icon: .vector(Icons.doc), section: .documents),
         HomeTileDef(title: "Settings", subtitle: "Options & about", accent: 0x64748B, icon: .symbol("gearshape.fill"), section: .settings)
     ]
-    static let defaultHidden: Set<String> = ["Hub"]
+    static let defaultHidden: Set<String> = []
     static let key = "home_hidden"
 
     static func loadHidden() -> Set<String> {

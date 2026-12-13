@@ -88,6 +88,7 @@ final class BatteryStore: ObservableObject {
         lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         thermal = ProcessInfo.processInfo.thermalState
         record()
+        BatteryGuard.shared.check(level: level, charging: plugged)
     }
 
     var statusText: String {

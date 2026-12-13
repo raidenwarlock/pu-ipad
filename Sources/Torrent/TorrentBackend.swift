@@ -212,7 +212,20 @@ final class LibTorrentBackend: TorrentBackend {
 
     func trackers(_ hash: String) -> [TrackerRow] {
         guard let s = snap(hash) else { return [] }
-        return s.trackers.map { TrackerRow(url: $0.trackerUrl, tier: Int($0.tire)) }
+        return s.trackers.map { tr in
+            let st: String
+            switch tr.state {
+            case .notContacted: st = "Not contacted yet"
+            case .working: st = "Working"
+            case .updating: st = "Contacting..."
+            case .notWorking: st = "Not working"
+            case .trackerError: st = "Tracker error"
+            case .unreachable: st = "Unreachable"
+            @unknown default: st = ""
+            }
+            let msg = (tr.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return TrackerRow(url: tr.trackerUrl, tier: Int(tr.tire), status: msg.isEmpty ? st : "\(st): \(msg)", seeds: Int(tr.seeds), peers: Int(tr.peers))
+        }
     }
 
     func peers(_ hash: String) -> [PeerRow] { [] }   // the wrapper does not expose a peer list
@@ -226,9 +239,20 @@ final class LibTorrentBackend: TorrentBackend {
     func setFirstLast(_ hash: String, _ on: Bool) { handle(hash)?.setFirstLastPriorityDownload(on) }
     func setFilePriorities(_ hash: String, _ prios: [Int]) {
         guard let h = handle(hash) else { return }
-        for (i, p) in prios.enumerated() {
-            let fp: FileEntry.Priority = p == 0 ? .dontDownload : (p >= 7 ? .topPriority : .defaultPriority)
-            h.setFilePriority(fp, at: i)
+        func map(_ p: Int) -> FileEntry.Priority { p == 0 ? .dontDownload : (p >= 7 ? .topPriority : .defaultPriority) }
+        // The wrapper reads the current priorities, changes some and applies them, one call at a time, so many calls in a
+        // row overwrite each other. Send one batch call per priority group, with a pause between them.
+        var groups: [(FileEntry.Priority, [NSNumber])] = []
+        for fp in [FileEntry.Priority.dontDownload, .defaultPriority, .topPriority] {
+            let idx = prios.enumerated().filter { map($0.element) == fp }.map { NSNumber(value: $0.offset) }
+            if !idx.isEmpty { groups.append((fp, idx)) }
+        }
+        if groups.count == 1 { h.setAllFilesPriority(groups[0].0); return }
+        Task.detached {
+            for g in groups {
+                h.setFilesPriority(g.0, at: g.1)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
         }
     }
     func addTrackers(_ hash: String, _ urls: [String]) { handle(hash)?.importTrackerList(urls) }

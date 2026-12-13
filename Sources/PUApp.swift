@@ -2,7 +2,7 @@ import SwiftUI
 
 enum AppSection: String, CaseIterable, Identifiable, Hashable {
     case hub = "Hub", home = "Home", battery = "Battery", network = "Network", music = "Music"
-    case video = "Video", pets = "Pets", documents = "Documents", settings = "Settings"
+    case video = "Video", torrent = "Torrent", files = "Files", documents = "Documents", settings = "Settings"
 
     var id: String { rawValue }
 
@@ -14,7 +14,8 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .network: return "globe"
         case .music: return "music.note"
         case .video: return "film"
-        case .pets: return "pawprint.fill"
+        case .torrent: return "arrow.down.circle"
+        case .files: return "folder"
         case .documents: return "doc.text"
         case .settings: return "gearshape.fill"
         }
@@ -182,8 +183,7 @@ struct RootView: View {
             case .home: HomeView(selection: $selection)
             case .battery: BatteryView()
             case .network: NetworkView()
-            case .music, .video: HomeView(selection: $selection)
-            case .pets: PetsView()
+            case .music, .video, .torrent, .files: HomeView(selection: $selection)
             case .documents: DocsView()
             case .settings: SettingsView()
             }
@@ -197,6 +197,8 @@ struct RootView: View {
             switch new {
             case .music: openAppWindow("music", title: "Music", openWindow); selection = .home
             case .video: openAppWindow("video", title: "Video", openWindow); selection = .home
+            case .torrent: openAppWindow("torrent", title: "Torrent", openWindow); selection = .home
+            case .files: openAppWindow("files", title: "Files", openWindow); selection = .home
             default: break
             }
         }
@@ -217,10 +219,10 @@ struct RootView: View {
                 case "network": selection = .network
                 case "music": selection = .music
                 case "video": selection = .video
-                case "pets": selection = .pets
                 case "documents": selection = .documents
                 case "settings": selection = .settings
                 case "torrent": NotificationCenter.default.post(name: .openTorrent, object: nil)
+                case "files": NotificationCenter.default.post(name: .openFiles, object: nil)
                 default: break
                 }
                 return

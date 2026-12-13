@@ -29,6 +29,7 @@ final class TItem: Identifiable {
     var numPieces = 0
     var pieceLen = 0
     var filePrios: [Int]?
+    var prioAt = Date.distantPast
     var extraTrackers: [String] = []
 
     // live
@@ -56,7 +57,7 @@ final class TItem: Identifiable {
 
 struct FileRow: Identifiable { let index: Int; let path: String; let size: Int64; let done: Int64; let prio: Int; var id: Int { index } }
 struct PeerRow: Identifiable { let addr: String; let client: String; let down: Int64; let up: Int64; let progress: Float; var id: String { addr } }
-struct TrackerRow: Identifiable { let url: String; let tier: Int; var id: String { url } }
+struct TrackerRow: Identifiable { let url: String; let tier: Int; var status = ""; var seeds = 0; var peers = 0; var id: String { url } }
 struct PieceMap { let total: Int; let have: [Bool] }
 struct SessionInfo {
     var down: Int64 = 0, up: Int64 = 0, torrents = 0, active = 0, queued = 0, finished = 0

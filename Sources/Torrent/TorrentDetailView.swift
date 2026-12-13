@@ -408,7 +408,8 @@ struct TorrentDetailView: View {
         if trackers.isEmpty { Text("No trackers yet.").font(.system(size: 14)).foregroundStyle(TT.sub).padding(.top, 24) }
         ForEach(trackers) { tr in
             Text(tr.url).font(.system(size: 16)).foregroundStyle(TT.text).padding(.top, 12)
-            Text("Tier \(tr.tier)").font(.system(size: 13)).foregroundStyle(TT.sub).padding(.bottom, 12)
+            Text("Tier \(tr.tier)" + (tr.status.isEmpty ? "" : "  ·  \(tr.status)") + (tr.seeds + tr.peers > 0 ? "  ·  \(tr.seeds) seeds, \(tr.peers) peers" : ""))
+                .font(.system(size: 13)).foregroundStyle(TT.sub).padding(.bottom, 12)
             TDivider()
         }
     }

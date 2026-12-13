@@ -136,7 +136,7 @@ final class LibTorrentBackend: TorrentBackend {
         let dl = URL(fileURLWithPath: TPrefs.savePathOrDefault())
         for u in [torrents, resume, dl] { try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true) }
         let s = Session(dl, torrentsPath: torrents, fastResumePath: resume, settings: makeSettings(), storages: [:])
-        s.restoreSession()
+        s.restore()
         session = s
     }
 

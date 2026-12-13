@@ -31,6 +31,8 @@ struct PUApp: App {
     @StateObject private var musicSettings = MusicSettings()
     @AppStorage("keepAwake") private var keepAwake = false
 
+    init() { PrefsBackup.restoreIfNeeded(); PrefsBackup.start() }
+
     var body: some Scene {
         WindowGroup {
             RootView()

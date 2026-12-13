@@ -171,6 +171,19 @@ final class ArtStore: @unchecked Sendable {
         }
     }
 
+    private var photoFolders: [Data] = []
+
+    /// "Use my photos for songs without art": every list and the player show a photo from the chosen folders.
+    func setPhotoFallback(on: Bool, folders: [Data]) {
+        lock.lock()
+        let new = on ? folders : []
+        let changed = new != photoFolders
+        photoFolders = new
+        if changed { none.removeAll() }
+        lock.unlock()
+        if changed { cache.removeAllObjects(); NotificationCenter.default.post(name: .artFallbackChanged, object: nil) }
+    }
+
     private func k(_ s: Song, _ px: Int) -> NSString { "\(s.id)@\(px)" as NSString }
 
     func peek(_ s: Song, px: Int) -> UIImage? { cache.object(forKey: k(s, px)) }
@@ -213,8 +226,15 @@ final class ArtStore: @unchecked Sendable {
                 if let d = try? Data(contentsOf: dir.appendingPathComponent(n)) { data = d; break }
             }
         }
+        lock.lock(); let folders = photoFolders; lock.unlock()
         guard let data, let img = Self.thumbnail(data, px: px) else {
-            if readOK { lock.lock(); none.insert(s.id); lock.unlock() }
+            if readOK {
+                if !folders.isEmpty, let ph = FolderCovers.pick(folders, seed: s.id, px: px) {
+                    cache.setObject(ph, forKey: k(s, px), cost: Int(ph.size.width * ph.size.height * ph.scale * ph.scale * 4))
+                    return ph
+                }
+                lock.lock(); none.insert(s.id); lock.unlock()
+            }
             return nil
         }
         cache.setObject(img, forKey: k(s, px), cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4))
@@ -240,6 +260,7 @@ struct Thumb: View {
     var px: Int = 160
     var corner: CGFloat = 8
     @State private var img: UIImage?
+    @State private var reload = 0
 
     var body: some View {
         let hue = song?.hue ?? 0
@@ -256,7 +277,8 @@ struct Thumb: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-        .task(id: song?.id) {
+        .onReceive(NotificationCenter.default.publisher(for: .artFallbackChanged)) { _ in img = nil; reload += 1 }
+        .task(id: "\(song?.id ?? -1)-\(reload)") {
             guard let s = song else { img = nil; return }
             img = ArtStore.shared.peek(s, px: px)
             if img == nil { img = await ArtStore.shared.load(s, px: px) }
@@ -323,7 +345,10 @@ enum FolderCovers {
     private static let lock = NSLock()
     private static let imgExt: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
 
-    static func random(_ bookmarks: [Data]) -> UIImage? {
+    static func random(_ bookmarks: [Data]) -> UIImage? { pick(bookmarks, seed: nil, px: 256) }
+
+    /// The same photo every time for the same song, so covers do not change each time a list redraws.
+    static func pick(_ bookmarks: [Data], seed: Int64?, px: Int) -> UIImage? {
         guard !bookmarks.isEmpty else { return nil }
         lock.lock()
         let k = bookmarks.map { String($0.hashValue) }.sorted().joined(separator: "|")
@@ -343,9 +368,15 @@ enum FolderCovers {
             }
             images = found; key = k
         }
-        let pick = images.randomElement()
+        var chosen: URL?
+        if let seed, !images.isEmpty {
+            let sorted = images.sorted { $0.path < $1.path }
+            chosen = sorted[Int(UInt64(bitPattern: seed &* 2654435761) % UInt64(sorted.count))]
+        } else { chosen = images.randomElement() }
         lock.unlock()
-        guard let pick, let data = try? Data(contentsOf: pick) else { return nil }
-        return ArtStore.thumbnail(data, px: 256)
+        guard let chosen, let data = try? Data(contentsOf: chosen) else { return nil }
+        return ArtStore.thumbnail(data, px: px)
     }
 }
+
+extension Notification.Name { static let artFallbackChanged = Notification.Name("pu.artFallbackChanged") }

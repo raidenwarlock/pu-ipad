@@ -54,8 +54,8 @@ final class MusicSettings: ObservableObject {
     @Published var infinity: Bool { didSet { d.set(infinity, forKey: key("infinity")) } }
     @Published var infinityNames: Int { didSet { d.set(infinityNames, forKey: key("inf_names")) } }
     @Published var infinityDensity: Int { didSet { d.set(infinityDensity, forKey: key("inf_density")) } }
-    @Published var useInfinityPhotos: Bool { didSet { d.set(useInfinityPhotos, forKey: key("inf_photos")) } }
-    @Published var infinityFolders: [Data] { didSet { d.set(infinityFolders, forKey: key("inf_folders")) } }   // security-scoped bookmarks
+    @Published var useInfinityPhotos: Bool { didSet { d.set(useInfinityPhotos, forKey: key("inf_photos")); applyPhotos() } }
+    @Published var infinityFolders: [Data] { didSet { d.set(infinityFolders, forKey: key("inf_folders")); applyPhotos() } }   // security-scoped bookmarks
     @Published var excluded: Set<String> { didSet { d.set(Array(excluded), forKey: key("excluded")) } }
     @Published var lyricSources: [String] { didSet { d.set(lyricSources, forKey: key("lyric_sources")) } }
     @Published var playlists: [String: [Int64]] { didSet { savePlaylists() } }
@@ -85,7 +85,10 @@ final class MusicSettings: ObservableObject {
         if let data = d.data(forKey: "music_playlists"),
            let raw = try? JSONDecoder().decode([String: [Int64]].self, from: data) { pl = raw }
         playlists = pl
+        applyPhotos()
     }
+
+    private func applyPhotos() { ArtStore.shared.setPhotoFallback(on: useInfinityPhotos, folders: infinityFolders) }
 
     var accentColor: Color { Accents.all[min(max(accent, 0), Accents.all.count - 1)].1 }
 

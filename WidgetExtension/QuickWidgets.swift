@@ -94,12 +94,9 @@ struct TorrentWidget: Widget {
     var body: some WidgetConfiguration {
         AppIntentConfiguration(kind: "PUTorrent", intent: TorrentWidgetIntent.self, provider: PUProvider<TorrentWidgetIntent>()) { e in
             let st = WStyle(theme: e.config.theme, opacity: e.config.opacity, accent: e.config.accent, corners: e.config.corners)
-            var status = ""
-            if e.config.style == .status {
-                if e.snap.torrentTotal == 0 { status = "No torrents" }
-                else if e.snap.torrentActive > 0 { status = "\(e.snap.torrentActive) active" }
-                else { status = "\(e.snap.torrentTotal) torrents" }
-            }
+            let status: String = e.config.style != .status ? "" :
+                (e.snap.torrentTotal == 0 ? "No torrents" :
+                    (e.snap.torrentActive > 0 ? "\(e.snap.torrentActive) active" : "\(e.snap.torrentTotal) torrents"))
             QuickTileView(icon: Icons.bottle, st: st, title: cap(e.config.label, "Torrent"), sub: status, iconOnly: e.config.style == .iconOnly)
                 .puWidget(st, url: WidgetBridge.url("torrent"))
         }

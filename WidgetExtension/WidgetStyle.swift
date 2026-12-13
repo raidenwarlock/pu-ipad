@@ -234,10 +234,12 @@ struct PUProvider<I: WidgetConfigurationIntent>: AppIntentTimelineProvider {
     }
 
     func snapshot(for configuration: I, in context: Context) async -> PUEntry<I> {
-        PUEntry(date: Date(), snap: WidgetBridge.load(), config: configuration)
+        await WidgetBridge.refresh()
+        return PUEntry(date: Date(), snap: WidgetBridge.load(), config: configuration)
     }
 
     func timeline(for configuration: I, in context: Context) async -> Timeline<PUEntry<I>> {
+        await WidgetBridge.refresh()
         let e = PUEntry(date: Date(), snap: WidgetBridge.load(), config: configuration)
         return Timeline(entries: [e], policy: .after(Date().addingTimeInterval(refreshMinutes * 60)))
     }

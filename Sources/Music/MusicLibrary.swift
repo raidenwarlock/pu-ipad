@@ -36,6 +36,9 @@ final class MusicLibrary: ObservableObject {
         for src in urls {
             if src.resolvingSymlinksInPath().path.hasPrefix(rootPath) { _ = src.startAccessingSecurityScopedResource(); continue }
             LinkedMedia.add(src, kind: "music")
+            if let s = LinkedMedia.newest("music"), s.isDir, PickedName.isGeneric(PickedName.of(src)) {
+                PickedName.ask(current: s.name) { [weak self] n in LinkedMedia.rename(s.id, kind: "music", to: n); self?.reload() }
+            }
         }
         reload()
     }

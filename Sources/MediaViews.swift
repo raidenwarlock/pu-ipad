@@ -72,14 +72,29 @@ enum LinkedMedia {
         var a = all(kind)
         for s in a where resolve(s, kind: kind)?.path == url.path { return true }
         guard let bm = try? url.bookmarkData() else { if ok { url.stopAccessingSecurityScopedResource() }; return false }
-        var name = url.lastPathComponent, n = 2
+        let base = isDir ? PickedName.of(url) : url.lastPathComponent
+        var name = base, n = 2
         let used = Set(a.map { $0.name }).union(taken)
-        while used.contains(name) { name = (isDir ? url.lastPathComponent + " (\(n))" : (url.deletingPathExtension().lastPathComponent + " (\(n))." + url.pathExtension)); n += 1 }
+        while used.contains(name) { name = (isDir ? base + " (\(n))" : (url.deletingPathExtension().lastPathComponent + " (\(n))." + url.pathExtension)); n += 1 }
         let src = Src(id: String(UUID().uuidString.prefix(8)).lowercased(), name: name, bookmark: bm, isDir: isDir)
         a.append(src); save(a, kind)
         lock.lock(); opened.insert(src.id); lock.unlock()
         return true
     }
+
+    /// Renames a linked source (used when iPadOS did not give a real folder name).
+    static func rename(_ id: String, kind: String, to new: String, taken: Set<String> = []) {
+        var a = all(kind)
+        guard let i = a.firstIndex(where: { $0.id == id }) else { return }
+        var name = new, n = 2
+        let used = Set(a.filter { $0.id != id }.map { $0.name }).union(taken)
+        while used.contains(name) { name = new + " (\(n))"; n += 1 }
+        a[i].name = name
+        save(a, kind)
+    }
+
+    /// The id and name of the newest source, so a caller can offer a rename.
+    static func newest(_ kind: String) -> Src? { all(kind).last }
 
     static func remove(_ id: String, kind: String) {
         var a = all(kind)
@@ -98,3 +113,56 @@ enum LinkedMedia {
 }
 
 let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
+
+
+/// The real name of a folder picked with the Files picker. iPadOS often hands over the inside of an app's container,
+/// whose last path part is just "Documents"; those names are replaced or, failing that, the person is asked.
+enum PickedName {
+    static let generic: Set<String> = ["Documents", "File Provider Storage", "Data", "Library", "tmp", ""]
+
+    static func isGeneric(_ n: String) -> Bool { generic.contains(n) }
+
+    static func of(_ url: URL) -> String {
+        let rv = try? url.resourceValues(forKeys: [.localizedNameKey, .nameKey])
+        let n = rv?.localizedName ?? rv?.name ?? url.lastPathComponent
+        if n == "File Provider Storage" { return "On My iPad" }
+        guard generic.contains(n) else { return n }
+        // …/Containers/Data/Application/<id>/Documents: the container remembers which app it belongs to
+        let c = url.pathComponents
+        if let i = c.firstIndex(of: "Application"), i + 1 < c.count {
+            let box = URL(fileURLWithPath: "/" + c[1...(i + 1)].joined(separator: "/"))
+            let meta = box.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+            if let d = try? Data(contentsOf: meta),
+               let p = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [String: Any],
+               let id = p["MCMMetadataIdentifier"] as? String { return nice(id) }
+        }
+        return n
+    }
+
+    private static func nice(_ bundleId: String) -> String {
+        let known = ["google.chrome": "Chrome", "mobilesafari": "Safari", "firefox": "Firefox", "vlc": "VLC", "brave": "Brave",
+                     "telegram": "Telegram", "whatsapp": "WhatsApp", "instagram": "Instagram", "youtube": "YouTube"]
+        let l = bundleId.lowercased()
+        for (k, v) in known where l.contains(k) { return v }
+        let last = bundleId.split(separator: ".").last.map(String.init) ?? bundleId
+        return last.prefix(1).uppercased() + last.dropFirst()
+    }
+
+    /// Asks for a name (shown after the picker has closed).
+    static func ask(current: String, _ done: @escaping @MainActor (String) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
+                  var vc = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController ?? scene.windows.first?.rootViewController else { return }
+            while let p = vc.presentedViewController { vc = p }
+            let a = UIAlertController(title: "Name this folder", message: "iPadOS did not say what this folder is called.", preferredStyle: .alert)
+            a.addTextField { $0.text = current; $0.clearButtonMode = .whileEditing; $0.autocapitalizationType = .words }
+            a.addAction(UIAlertAction(title: "Keep \"\(current)\"", style: .cancel))
+            a.addAction(UIAlertAction(title: "Save", style: .default) { _ in
+                let t = (a.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespaces)
+                if !t.isEmpty { Task { @MainActor in done(t) } }
+            })
+            vc.present(a, animated: true)
+        }
+    }
+}

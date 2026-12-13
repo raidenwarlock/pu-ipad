@@ -866,12 +866,8 @@ struct FilesDrawer: View {
                         Text("Files").font(.system(size: 26, weight: .bold)).foregroundStyle(.white).padding(.horizontal, 20).padding(.top, 26).padding(.bottom, 14)
                         section("Locations")
                         ForEach(m.locations) { l in
-                            HStack {
-                                row(l.removable ? "externaldrive" : "ipad", l.name) { go(l.path) }
-                                if l.removable {
-                                    Button { m.removeLocation(l.id) } label: { Image(systemName: "xmark.circle").foregroundStyle(FC.sub).padding(.trailing, 14) }.buttonStyle(.plain)
-                                }
-                            }
+                            FolderTreeRow(path: l.path, name: l.name, depth: 0, icon: l.removable ? "externaldrive" : "ipad",
+                                          onOpen: go, onRemove: l.removable ? { m.removeLocation(l.id) } : nil)
                         }
                         row("plus.circle", "Add a folder…", tint: FC.blue) { nav.showDrawer = false; nav.pickFolder = true }
                         Group {
@@ -906,6 +902,53 @@ struct FilesDrawer: View {
                 Spacer()
             }.padding(.horizontal, 20).padding(.vertical, 12).contentShape(Rectangle())
         }.buttonStyle(.plain)
+    }
+}
+
+/// A folder in the drawer that opens to show the folders inside it, and theirs.
+struct FolderTreeRow: View {
+    let path: String
+    let name: String
+    let depth: Int
+    var icon = "folder"
+    let onOpen: (String) -> Void
+    var onRemove: (() -> Void)? = nil
+    @EnvironmentObject var m: FilesModel
+    @State private var open = false
+    @State private var kids: [FsItem] = []
+
+    private func load() {
+        kids = Fs.list(path).items.filter { $0.isDir && (m.showHidden || !$0.name.hasPrefix(".")) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Button { open.toggle(); if open { load() } } label: {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 12, weight: .bold)).foregroundStyle(FC.sub)
+                        .frame(width: 34, height: 40).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                Button { onOpen(path) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: icon).font(.system(size: 16)).foregroundStyle(.white).frame(width: 22)
+                        Text(name).font(.system(size: 16)).foregroundStyle(.white).lineLimit(1)
+                        Spacer()
+                    }.padding(.vertical, 10).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if let onRemove {
+                    Button(action: onRemove) { Image(systemName: "xmark.circle").foregroundStyle(FC.sub).padding(.horizontal, 12) }.buttonStyle(.plain)
+                }
+            }
+            .padding(.leading, 12 + CGFloat(depth) * 16)
+            if open {
+                if kids.isEmpty {
+                    Text("No folders inside").font(.system(size: 12)).foregroundStyle(FC.sub)
+                        .padding(.leading, 56 + CGFloat(depth) * 16).padding(.bottom, 6)
+                }
+                ForEach(kids) { k in FolderTreeRow(path: k.path, name: k.name, depth: depth + 1, onOpen: onOpen) }
+            }
+        }
     }
 }
 

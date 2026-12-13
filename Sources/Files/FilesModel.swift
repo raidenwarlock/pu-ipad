@@ -75,8 +75,13 @@ final class FilesModel: ObservableObject {
     var roots: [String] { locations.map { $0.path } }
 
     func addLocation(_ url: URL) {
-        if FsAccess.add(url) != nil { locations = FsAccess.all; toast("Added \(url.lastPathComponent)"); refreshAll() }
-        else { toast("Could not add that folder") }
+        if let loc = FsAccess.add(url) {
+            locations = FsAccess.all; toast("Added \(loc.name)"); refreshAll()
+            open(loc.path)      // show what is inside right away
+            if PickedName.isGeneric(loc.name) {
+                PickedName.ask(current: loc.name) { [weak self] n in FsAccess.rename(loc.id, to: n); self?.locations = FsAccess.all }
+            }
+        } else { toast("Could not add that folder") }
     }
     func removeLocation(_ id: String) {
         FsAccess.remove(id); locations = FsAccess.all

@@ -22,6 +22,7 @@ final class WidgetSync {
     func start(battery: BatteryStore, player: MusicPlayer, network: NetworkStore) {
         if started { return }
         started = true
+        WidgetServer.shared.start()
         self.battery = battery
         self.player = player
         self.network = network
@@ -105,6 +106,7 @@ final class WidgetSync {
         } else if artSongId != -1 {
             artSongId = -1
             if let u = WidgetBridge.artURL { try? FileManager.default.removeItem(at: u) }
+            WidgetServer.shared.set(art: nil)
         }
         if videoDirty { videoDirty = false; lastVideo = VideoHistory.load().first?.title ?? "" }
         s.lastVideo = lastVideo
@@ -131,13 +133,12 @@ final class WidgetSync {
 
     private func saveArt(_ song: Song) {
         Task {
-            guard let img = await ArtStore.shared.load(song, px: 320), let url = WidgetBridge.artURL,
-                  let d = img.jpegData(compressionQuality: 0.8) else {
-                if let u = WidgetBridge.artURL { try? FileManager.default.removeItem(at: u) }
-                WidgetCenter.shared.reloadTimelines(ofKind: "PUNowPlaying")
-                return
+            let img = await ArtStore.shared.load(song, px: 320)
+            let d = img?.jpegData(compressionQuality: 0.8)
+            WidgetServer.shared.set(art: d)
+            if let u = WidgetBridge.artURL {
+                if let d { try? d.write(to: u, options: .atomic) } else { try? FileManager.default.removeItem(at: u) }
             }
-            try? d.write(to: url, options: .atomic)
             WidgetCenter.shared.reloadTimelines(ofKind: "PUNowPlaying")
         }
     }

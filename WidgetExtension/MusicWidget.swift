@@ -17,9 +17,11 @@ struct MusicProvider: AppIntentTimelineProvider {
         MusicEntry(date: Date(), snap: WidgetSnapshot(), art: nil, config: MusicWidgetIntent())
     }
     func snapshot(for configuration: MusicWidgetIntent, in context: Context) async -> MusicEntry {
-        MusicEntry(date: Date(), snap: WidgetBridge.load(), art: WidgetBridge.loadArt(), config: configuration)
+        await WidgetBridge.refresh()
+        return MusicEntry(date: Date(), snap: WidgetBridge.load(), art: WidgetBridge.loadArt(), config: configuration)
     }
     func timeline(for configuration: MusicWidgetIntent, in context: Context) async -> Timeline<MusicEntry> {
+        await WidgetBridge.refresh()
         let e = MusicEntry(date: Date(), snap: WidgetBridge.load(), art: WidgetBridge.loadArt(), config: configuration)
         return Timeline(entries: [e], policy: .after(Date().addingTimeInterval(10 * 60)))
     }
@@ -223,7 +225,7 @@ struct MusicWidgetView: View {
         VStack(spacing: 10) {
             VectorIconView(icon: Icons.note, color: st.accent).frame(width: 56, height: 56)
             Text(label).font(.system(size: 20, weight: .bold)).foregroundStyle(st.main)
-            Text(WidgetBridge.container == nil ? "App Group unavailable" : (s.time == 0 ? "Open the app once" : "Nothing playing"))
+            Text(s.time == 0 ? "Open the app once" : "Nothing playing")
                 .font(.system(size: 14)).foregroundStyle(st.sub)
         }
     }

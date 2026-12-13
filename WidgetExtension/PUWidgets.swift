@@ -5,6 +5,8 @@ import WidgetKit
 struct PUWidgets: WidgetBundle {
     var body: some Widget {
         LauncherWidget()
+        DashboardWidget()
+        BatteryWidget()
         MusicWidget()
         TorrentsWidget()
     }

@@ -154,7 +154,12 @@ struct VideoRootView: View {
             .fileImporter(isPresented: $adding, allowedContentTypes: [.movie, .audiovisualContent, .folder], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r {
                     let top = Set((try? FileManager.default.contentsOfDirectory(atPath: VideoStore.root.path)) ?? [])
-                    for u in urls { LinkedMedia.add(u, kind: "video", taken: top) }
+                    for u in urls {
+                        LinkedMedia.add(u, kind: "video", taken: top)
+                        if let s = LinkedMedia.newest("video"), s.isDir, PickedName.isGeneric(PickedName.of(u)) {
+                            PickedName.ask(current: s.name) { n in LinkedMedia.rename(s.id, kind: "video", to: n, taken: top); store.reload() }
+                        }
+                    }
                     store.reload()
                     show("Linked \(plural(urls.count, "item"))")
                 }

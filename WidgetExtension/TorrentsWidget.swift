@@ -87,7 +87,7 @@ struct TorrentsWidgetView: View {
             }
             if shown.isEmpty {
                 Spacer()
-                Text(WidgetBridge.container == nil ? "App Group unavailable" : (e.snap.time == 0 ? "Open the app once" : "No torrents"))
+                Text(e.snap.time == 0 ? "Open the app once" : "No torrents")
                     .font(.system(size: 14)).foregroundStyle(st.sub)
                 Spacer()
             } else {

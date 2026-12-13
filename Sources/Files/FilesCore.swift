@@ -172,12 +172,20 @@ enum FsAccess {
         if url.startAccessingSecurityScopedResource() { opened.insert(url.path) }
         if let ex = all.first(where: { $0.path == url.path }) { return ex }
         guard let bm = try? url.bookmarkData() else { return nil }
-        let loc = FsLocation(id: UUID().uuidString, name: url.lastPathComponent, path: url.path, removable: true)
+        let loc = FsLocation(id: UUID().uuidString, name: PickedName.of(url), path: url.path, removable: true)
         var arr = UserDefaults.standard.array(forKey: key) as? [[String: Any]] ?? []
         arr.append(["id": loc.id, "name": loc.name, "bm": bm])
         UserDefaults.standard.set(arr, forKey: key)
         added.append(loc)
         return loc
+    }
+
+    static func rename(_ id: String, to name: String) {
+        guard let i = added.firstIndex(where: { $0.id == id }) else { return }
+        added[i].name = name
+        var arr = UserDefaults.standard.array(forKey: key) as? [[String: Any]] ?? []
+        if let j = arr.firstIndex(where: { ($0["id"] as? String) == id }) { arr[j]["name"] = name }
+        UserDefaults.standard.set(arr, forKey: key)
     }
 
     static func remove(_ id: String) {

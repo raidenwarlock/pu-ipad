@@ -72,7 +72,8 @@ struct InfoProvider: AppIntentTimelineProvider {
         return InfoEntry(date: Date(), snap: WidgetSnapshot(), live: l, config: InfoWidgetIntent())
     }
     func snapshot(for configuration: InfoWidgetIntent, in context: Context) async -> InfoEntry {
-        InfoEntry(date: Date(), snap: WidgetBridge.load(), live: LiveInfo.read(), config: configuration)
+        await WidgetBridge.refresh()
+        return InfoEntry(date: Date(), snap: WidgetBridge.load(), live: LiveInfo.read(), config: configuration)
     }
     func timeline(for configuration: InfoWidgetIntent, in context: Context) async -> Timeline<InfoEntry> {
         let e = InfoEntry(date: Date(), snap: WidgetBridge.load(), live: LiveInfo.read(), config: configuration)

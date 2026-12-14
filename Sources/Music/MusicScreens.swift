@@ -19,7 +19,9 @@ final class MusicUI: ObservableObject {
     @Published var newPlaylistFor: NewPlaylist?
     @Published var addToOnline: OnlineSong?
     @Published var newOnlinePlaylistFor: NewOnlinePlaylist?
-    /// Keeps the More tab's search while you visit other screens.
+    /// ∞ tab: search finds and streams online songs instead of offline ones.
+    @Published var infOnline = false
+    /// Keeps the Online tab's search while you visit other screens.
     var onlineCache: (q: String, results: [OnlineSong], searched: Bool, filter: String) = ("", [], false, "all")
     struct NewOnlinePlaylist: Identifiable { let id = UUID(); let song: OnlineSong? }
     @Published var deleteAsk: Song?
@@ -188,6 +190,7 @@ struct MainScreen: View {
     @EnvironmentObject var player: MusicPlayer
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var ui: MusicUI
+    @EnvironmentObject var online: OnlinePlayer
 
     @State private var pageId: Int? = nil
     @State private var showTopTabs = false
@@ -198,7 +201,7 @@ struct MainScreen: View {
     @State private var infFocus: InfinityFocus?
 
     private var pages: [Int] { st.infinity ? [0, 4, 1, 5, 2, 3] : [0, 1, 5, 2, 3] }
-    private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞", "MORE"]
+    private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞", "ONLINE"]
     private var current: Int { pageId ?? startId }
     private var onInf: Bool { current == 4 && st.infinity }
     private var startId: Int { (st.startScreen == 4 && !st.infinity) ? 1 : st.startScreen }
@@ -374,10 +377,18 @@ struct MainScreen: View {
                 VStack {
                     Spacer()
                     HStack(spacing: 0) {
-                        if player.current != nil {
+                        if online.active && online.current != nil {
+                            ctl("backward.fill") { online.prev() }
+                            ctl(online.playing ? "pause.fill" : "play.fill") { online.toggle() }
+                            ctl("forward.fill") { online.next() }
+                        } else if player.current != nil {
                             ctl("backward.fill") { player.prev() }
                             ctl(player.playing ? "pause.fill" : "play.fill") { player.toggle() }
                             ctl("forward.fill") { player.next() }
+                        }
+                        ctl("globe", on: ui.infOnline) {
+                            ui.infOnline.toggle()
+                            ui.toast(ui.infOnline ? "Online mode on: search finds songs on the internet" : "Online mode off")
                         }
                         ctl("magnifyingglass") { infSearch = true }
                     }
@@ -387,7 +398,7 @@ struct MainScreen: View {
                 .transition(.opacity)
             }
             if infSearch {
-                InfinitySearch(songs: sorted, onClose: { infSearch = false }) { song in
+                InfinitySearch(songs: sorted, onlineMode: ui.infOnline, onClose: { infSearch = false }) { song in
                     infSearch = false
                     infFocus = InfinityFocus(songId: song.id, nonce: (infFocus?.nonce ?? 0) + 1)
                 }
@@ -410,9 +421,9 @@ struct MainScreen: View {
         .animation(.easeInOut(duration: 0.25), value: showControls)
     }
 
-    private func ctl(_ icon: String, _ action: @escaping () -> Void) -> some View {
+    private func ctl(_ icon: String, on: Bool = false, _ action: @escaping () -> Void) -> some View {
         Button { action(); controlsPulse += 1 } label: {
-            Image(systemName: icon).font(.system(size: 20)).foregroundStyle(.white.opacity(0.8)).frame(width: 52, height: 52)
+            Image(systemName: icon).font(.system(size: 20)).foregroundStyle(on ? st.accentColor : .white.opacity(0.8)).frame(width: 52, height: 52)
         }
     }
 
@@ -471,48 +482,108 @@ struct InfinityHost: View {
 
 struct InfinitySearch: View {
     let songs: [Song]
+    var onlineMode = false
     let onClose: () -> Void
     let onPick: (Song) -> Void
     @EnvironmentObject var player: MusicPlayer
     @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var online: OnlinePlayer
     @State private var q = ""
+    @State private var results: [OnlineSong] = []
+    @State private var loading = false
+    @State private var searched = false
+    @State private var task: Task<Void, Never>?
     @FocusState private var focused: Bool
 
     var body: some View {
-        let t = q.trimmingCharacters(in: .whitespaces)
-        let hits = t.isEmpty ? [] : songs.filter { $0.title.localizedCaseInsensitiveContains(t) || $0.artist.localizedCaseInsensitiveContains(t) || $0.album.localizedCaseInsensitiveContains(t) }
         VStack(spacing: 0) {
             HStack {
-                Button { focused = false; onClose() } label: { Image(systemName: "chevron.left").font(.title3).frame(width: 44, height: 44) }
-                TextField("Search songs, artists, albums", text: $q)
+                Button { focused = false; task?.cancel(); onClose() } label: { Image(systemName: "chevron.left").font(.title3).frame(width: 44, height: 44) }
+                TextField(onlineMode ? "Search songs on the internet" : "Search songs, artists, albums", text: $q)
                     .focused($focused).textFieldStyle(.plain).padding(10)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
                     .padding(.trailing, 12)
+                if onlineMode { Image(systemName: "globe").foregroundStyle(st.accentColor).padding(.trailing, 14) }
             }
             .foregroundStyle(.white)
-            if q.isEmpty { emptyText("Type to find a song in the Infinity space.") }
-            else if hits.isEmpty { emptyText("No matches.") }
-            else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(hits) { s in
-                            Button { focused = false; onPick(s) } label: {
-                                HStack(spacing: 12) {
-                                    Thumb(song: s, size: 56, px: 128)
-                                    RowText(title: s.title, sub: s.artist, hot: player.current?.id == s.id)
-                                    Spacer()
-                                }.padding(.horizontal, 12).padding(.vertical, 6)
-                            }
+            if onlineMode { onlineBody } else { offlineBody }
+        }
+        .background(Color.black.opacity(0.92))
+        .onAppear { focused = true }
+        .onChange(of: q) { _, v in if onlineMode { schedule(v) } }
+        .onDisappear { task?.cancel() }
+    }
+
+    // MARK: offline (the library)
+
+    @ViewBuilder private var offlineBody: some View {
+        let t = q.trimmingCharacters(in: .whitespaces)
+        let hits = t.isEmpty ? [] : songs.filter { $0.title.localizedCaseInsensitiveContains(t) || $0.artist.localizedCaseInsensitiveContains(t) || $0.album.localizedCaseInsensitiveContains(t) }
+        if q.isEmpty { emptyText("Type to find a song in the Infinity space.") }
+        else if hits.isEmpty { emptyText("No matches.") }
+        else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(hits) { s in
+                        Button { focused = false; onPick(s) } label: {
+                            HStack(spacing: 12) {
+                                Thumb(song: s, size: 56, px: 128)
+                                RowText(title: s.title, sub: s.artist, hot: player.current?.id == s.id)
+                                Spacer()
+                            }.padding(.horizontal, 12).padding(.vertical, 6)
                         }
                     }
                 }
             }
         }
-        .background(Color.black.opacity(0.92))
-        .onAppear { focused = true }
     }
+
+    // MARK: online (found as you type, streamed on tap)
+
+    @ViewBuilder private var onlineBody: some View {
+        let t = q.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { emptyText("Type to find a song on the internet and stream it.") }
+        else if results.isEmpty && (loading || !searched) { ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity) }
+        else if results.isEmpty { emptyText("No results. Try another search.") }
+        else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(results.enumerated()), id: \.element.id) { i, s in
+                        Button { focused = false; online.play(results, start: i); onClose() } label: {
+                            HStack(spacing: 12) {
+                                OnlineThumb(url: s.artwork, size: 56, corner: 8)
+                                RowText(title: s.title, sub: s.artist.isEmpty ? s.source : "\(s.artist) · \(s.source)",
+                                        hot: online.active && online.current?.id == s.id)
+                                Spacer()
+                            }.padding(.horizontal, 12).padding(.vertical, 6)
+                        }
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+    }
+
+    private func schedule(_ v: String) {
+        let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        task?.cancel()
+        if t.isEmpty { results = []; searched = false; loading = false; return }
+        loading = true
+        let sources = OnlineSource.all(st.onlineSources)
+        task = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            if Task.isCancelled { return }
+            let r = await OnlineSearch.merged(sources, t)
+            if Task.isCancelled { return }
+            results = r
+            searched = true
+            loading = false
+        }
+    }
+
     private func emptyText(_ t: String) -> some View {
-        Text(t).foregroundStyle(.white.opacity(0.6)).frame(maxWidth: .infinity, maxHeight: .infinity)
+        Text(t).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

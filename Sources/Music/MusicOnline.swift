@@ -60,6 +60,23 @@ actor AudiusHosts {
 }
 
 enum OnlineSearch {
+    /// Searches the given sources at once and mixes the answers so one source doesn't bury the others.
+    static func merged(_ chosen: [OnlineSource], _ t: String) async -> [OnlineSong] {
+        var lists = Array(repeating: [OnlineSong](), count: chosen.count)
+        await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
+            for (i, s) in chosen.enumerated() { g.addTask { (i, await OnlineSearch.search(s, t)) } }
+            for await (i, r) in g { lists[i] = r }
+        }
+        var out: [OnlineSong] = []
+        var seen = Set<String>()
+        var n = 0
+        while out.count < 80, lists.contains(where: { n < $0.count }) {
+            for l in lists where n < l.count { if seen.insert(l[n].id).inserted { out.append(l[n]) } }
+            n += 1
+        }
+        return out
+    }
+
     static func search(_ s: OnlineSource, _ q: String) async -> [OnlineSong] {
         switch s.kind {
         case .audius:
@@ -421,7 +438,7 @@ struct OnlineRow: View {
     }
 }
 
-/// The "More" tab: search the internet for songs and play them, with a recently played strip.
+/// The "Online" tab: search the internet for songs and play them, with a recently played strip.
 struct MorePage: View {
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var online: OnlinePlayer
@@ -432,7 +449,10 @@ struct MorePage: View {
     @State private var searched = false
     @State private var filter = "all"
     @State private var task: Task<Void, Never>?
+    @State private var lastQuery = ""
     @FocusState private var focused: Bool
+
+    private var searching: Bool { !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         let sources = OnlineSource.all(st.onlineSources)
@@ -443,7 +463,7 @@ struct MorePage: View {
                     .focused($focused).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.search).onSubmit { run() }
                 if !q.isEmpty {
-                    Button { q = ""; results = []; searched = false; task?.cancel(); loading = false } label: {
+                    Button { q = ""; results = []; searched = false; task?.cancel(); loading = false; lastQuery = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.5))
                     }
                 }
@@ -461,12 +481,14 @@ struct MorePage: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if !st.onlineRecent.isEmpty { recent }
-                    if loading {
+                    if !searching && !st.onlineRecent.isEmpty { recent }
+                    if loading && results.isEmpty {
                         HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(24)
                     } else if !results.isEmpty {
-                        Text("RESULTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
-                            .padding(.horizontal, 16).padding(.bottom, 4)
+                        HStack(spacing: 8) {
+                            Text("RESULTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+                            if loading { ProgressView().controlSize(.mini).tint(.white) }
+                        }.padding(.horizontal, 16).padding(.bottom, 4)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
                             ForEach(Array(results.enumerated()), id: \.element.id) { i, s in OnlineRow(song: s, list: results, index: i) }
                         }
@@ -476,12 +498,14 @@ struct MorePage: View {
                             .font(.footnote).multilineTextAlignment(.center).foregroundStyle(Color(hex: 0xB4B9C4))
                             .frame(maxWidth: .infinity).padding(28)
                     }
+                    if searching && !st.onlineRecent.isEmpty { recent.padding(.top, 14) }
                 }
                 .padding(.bottom, 90)
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .onAppear { (q, results, searched, filter) = ui.onlineCache }
+        .onChange(of: q) { _, v in schedule(v) }
+        .onAppear { (q, results, searched, filter) = ui.onlineCache; lastQuery = searched ? q.trimmingCharacters(in: .whitespacesAndNewlines) : "" }
         .onDisappear { task?.cancel(); loading = false; ui.onlineCache = (q, results, searched && !results.isEmpty, filter) }
     }
 
@@ -523,28 +547,31 @@ struct MorePage: View {
         .padding(.horizontal, 12).padding(.bottom, 14)
     }
 
-    private func run() {
+    /// Live search: waits a moment after the last key so the results follow the typing.
+    private func schedule(_ v: String) {
+        let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t == lastQuery { return }
+        if t.isEmpty { task?.cancel(); results = []; searched = false; loading = false; lastQuery = ""; return }
+        task?.cancel()
+        loading = true
+        task = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            if Task.isCancelled { return }
+            run(keepKeyboard: true)
+        }
+    }
+
+    private func run(keepKeyboard: Bool = false) {
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
         task?.cancel()
-        guard !t.isEmpty else { results = []; searched = false; loading = false; return }
-        focused = false
+        guard !t.isEmpty else { results = []; searched = false; loading = false; lastQuery = ""; return }
+        if !keepKeyboard { focused = false }
+        lastQuery = t
         loading = true; searched = true
         let chosen = OnlineSource.all(st.onlineSources).filter { filter == "all" || $0.id == filter }
         task = Task { @MainActor in
-            var lists = Array(repeating: [OnlineSong](), count: chosen.count)
-            await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
-                for (i, s) in chosen.enumerated() { g.addTask { (i, await OnlineSearch.search(s, t)) } }
-                for await (i, r) in g { lists[i] = r }
-            }
+            let merged = await OnlineSearch.merged(chosen, t)
             if Task.isCancelled { return }
-            // mix the sources so one of them doesn't bury the others
-            var merged: [OnlineSong] = []
-            var seen = Set<String>()
-            var n = 0
-            while merged.count < 80, lists.contains(where: { n < $0.count }) {
-                for l in lists where n < l.count { if seen.insert(l[n].id).inserted { merged.append(l[n]) } }
-                n += 1
-            }
             results = merged
             loading = false
         }
@@ -565,7 +592,7 @@ struct OnlineDetailScreen: View {
                 Button("Shuffle") { online.play(list.shuffled(), start: 0) }.buttonStyle(.bordered).disabled(list.isEmpty)
                 Spacer()
             }.padding(.horizontal, 16).padding(.vertical, 4)
-            if list.isEmpty { EmptyNote("No online songs here yet.\nUse ⋯ → Add to playlist on any song in the More tab.") }
+            if list.isEmpty { EmptyNote("No online songs here yet.\nUse ⋯ → Add to playlist on any song in the Online tab.") }
             else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {

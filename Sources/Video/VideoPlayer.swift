@@ -173,6 +173,7 @@ final class PlayerModel: ObservableObject {
     // playlist
     private var items: [PlayItem] = []
     private var index = 0
+    var currentIndex: Int { index }
     private var generation = 0
     private var itemKey = ""
     private var started = false

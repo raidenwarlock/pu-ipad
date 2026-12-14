@@ -139,7 +139,16 @@ enum LinkedMedia {
     }
 }
 
-let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp"]
+let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp", "mkv", "webm"]
+
+/// File types the video pickers accept: everything the system calls a movie, plus MKV / WebM (which iOS doesn't list as movies).
+let videoPickerTypes: [UTType] = {
+    var t: [UTType] = [.movie, .audiovisualContent]
+    for e in ["mkv", "webm"] {
+        if let u = UTType(filenameExtension: e, conformingTo: .movie) { t.append(u) }
+    }
+    return t
+}()
 
 
 /// The real name of a folder picked with the Files picker. iPadOS often hands over the inside of an app's container,

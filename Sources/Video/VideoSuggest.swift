@@ -108,6 +108,10 @@ enum VideoSuggest {
     // MARK: duration (cache first, then read the file, only for the few candidates that need it)
 
     private static func readDuration(_ i: Int, _ url: URL) async -> (Int, Int64) {
+        if MKVProbe.handles(url) {
+            let ms = await Task.detached { MKVProbe.durationMs(url: url) }.value
+            return (i, ms)
+        }
         let d = (try? await AVURLAsset(url: url).load(.duration)) ?? .zero
         return (i, d.isNumeric && d.seconds.isFinite ? Int64(d.seconds * 1000) : 0)
     }

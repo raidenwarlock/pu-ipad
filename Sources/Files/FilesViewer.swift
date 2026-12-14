@@ -313,6 +313,19 @@ struct FilesVideoScreen: View {
     @Environment(\.dismiss) private var dismiss
     @State private var player = AVPlayer()
     var body: some View {
+        if MKVProbe.isMatroska(url) {
+            // MKV / WebM: the app's own player (the system player can't open them)
+            VideoPlayerScreen(
+                request: PlayRequest(items: [PlayItem(url: url, title: (url.lastPathComponent as NSString).deletingPathExtension,
+                                                      key: "file:" + String(Fnv.hash(url.path), radix: 16),
+                                                      bookmark: try? url.bookmarkData(), scoped: false)], start: 0),
+                close: { dismiss() })
+        } else {
+            systemPlayer
+        }
+    }
+
+    private var systemPlayer: some View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
             VideoPlayer(player: player).ignoresSafeArea()

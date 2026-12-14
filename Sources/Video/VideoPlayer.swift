@@ -100,6 +100,29 @@ final class PlayerPipDelegate: NSObject, AVPictureInPictureControllerDelegate {
     }
 }
 
+final class PlayerSamplePipDelegate: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
+    weak var engine: MKVEngine?
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        if playing { engine?.play() } else { engine?.pause() }
+    }
+    func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        let d: Int64 = engine?.durationNs ?? 0
+        return CMTimeRange(start: .zero, duration: CMTime(value: d, timescale: 1_000_000_000))
+    }
+    func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        return !(engine?.wantsPlay ?? false)
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) { }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        if let e = engine {
+            let d: Int64 = Int64(skipInterval.seconds * 1000)
+            e.seek(ms: e.currentMs + d)
+        }
+        completionHandler()
+    }
+}
+
 enum PlayerSubLoader {
     static func load(bookmark: Data, fallbackName: String?) -> ExtSub? {
         var stale = false
@@ -168,6 +191,9 @@ final class PlayerModel: ObservableObject {
     @Published var textOff = true
 
     let player = AVPlayer()
+    let sampleLayer = AVSampleBufferDisplayLayer()      // picture of the MKV engine
+    @Published var useSampleLayer = false
+    var engine: MKVEngine? = nil
     let sub = SubState()
     /// Caption box in the gesture view's coordinates (so a finger on it drags / resizes the caption).
     var captionRect: CGRect? = nil
@@ -212,7 +238,11 @@ final class PlayerModel: ObservableObject {
 
     // picture in picture
     private var pipController: AVPictureInPictureController? = nil
+    private var samplePip: AVPictureInPictureController? = nil
     private let pipDelegate = PlayerPipDelegate()
+    private let samplePipDelegate = PlayerSamplePipDelegate()
+    private var activePip: AVPictureInPictureController? { return useSampleLayer ? samplePip : pipController }
+    private var hasMedia: Bool { return player.currentItem != nil || engine != nil }
 
     // MARK: start / stop
 
@@ -238,7 +268,7 @@ final class PlayerModel: ObservableObject {
         player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] st in
-                guard let self = self else { return }
+                guard let self = self, self.engine == nil else { return }
                 self.isPlaying = (st == .playing)
                 self.buffering = (st == .waitingToPlayAtSpecifiedRate)
             }
@@ -276,11 +306,12 @@ final class PlayerModel: ObservableObject {
         if let it = levelItem { saveLevels(it) }
         player.pause()
         player.replaceCurrentItem(with: nil)
+        closeEngine()
         itemBag.removeAll()
         bag.removeAll()
         endAccess()
         suggestTask?.cancel()
-        if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
+        if activePip?.isPictureInPictureActive == true { activePip?.stopPictureInPicture() }
         UIScreen.main.brightness = initialBrightness
         UIApplication.shared.isIdleTimerDisabled = prevIdle
         requestOrientation(.all)
@@ -290,21 +321,31 @@ final class PlayerModel: ObservableObject {
         savePosition()
         if let it = levelItem { saveLevels(it) }
         // with picture-in-picture available the system shrinks the video; otherwise stop it (like leaving the page on Android)
-        if pipController?.isPictureInPictureActive == true { return }
+        if activePip?.isPictureInPictureActive == true { return }
         if AVPictureInPictureController.isPictureInPictureSupported() { return }
-        player.pause()
+        pausePlayback()
+    }
+
+    private func closeEngine() {
+        if let e = engine {
+            e.close()
+            engine = nil
+        }
+        samplePipDelegate.engine = nil
     }
 
     // MARK: loading an item
 
     private func load(_ i: Int) {
         guard items.indices.contains(i) else { return }
-        if player.currentItem != nil { savePosition() }
+        if hasMedia { savePosition() }
         if let old = levelItem { saveLevels(old) }
         generation += 1
         let gen: Int = generation
         endAccess()
         itemBag.removeAll()
+        closeEngine()
+        useSampleLayer = false
         index = i
         let item: PlayItem = items[i]
         title = item.title
@@ -336,6 +377,11 @@ final class PlayerModel: ObservableObject {
         let url: URL = resolveURL(item)
         VideoHistory.record(uri: item.key, title: item.title, bookmark: item.bookmark)
         switchLevels(to: item)
+
+        if MKVProbe.isMatroska(url) {
+            loadMatroska(item: item, url: url, gen: gen)
+            return
+        }
 
         let pItem = AVPlayerItem(url: url)
         let out = AVPlayerItemLegibleOutput(mediaSubtypesForNativeRepresentation: [])
@@ -382,6 +428,72 @@ final class PlayerModel: ObservableObject {
         restoreExternalSub(for: item, gen: gen)
         loadIntro(for: item, pItem: pItem, gen: gen)
         refreshSuggestions(for: item, gen: gen)
+    }
+
+    // MARK: MKV (our own engine)
+
+    private func loadMatroska(item: PlayItem, url: URL, gen: Int) {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        legibleOut = nil
+        let eng: MKVEngine
+        do {
+            eng = try MKVEngine.open(url: url, layer: sampleLayer)
+        } catch {
+            alertTitle = "Can't play this video"
+            if let e = error as? MKVError { alertText = e.message } else { alertText = error.localizedDescription }
+            return
+        }
+        engine = eng
+        samplePipDelegate.engine = eng
+        useSampleLayer = true
+        dur = eng.durationMs
+        if eng.displayRatio > 0 { ratio = eng.displayRatio }
+        eng.onState = { [weak self, weak eng] playing, buffering in
+            Task { @MainActor in
+                guard let self = self, let eng = eng, self.engine === eng else { return }
+                self.isPlaying = playing
+                self.buffering = buffering
+                self.samplePip?.invalidatePlaybackState()
+            }
+        }
+        eng.onEnded = { [weak self, weak eng] in
+            Task { @MainActor in
+                guard let self = self, let eng = eng, self.engine === eng else { return }
+                self.itemEnded()
+            }
+        }
+        eng.onFailure = { [weak self, weak eng] text in
+            Task { @MainActor in
+                guard let self = self, let eng = eng, self.engine === eng else { return }
+                self.alertTitle = "Can't play this video"
+                self.alertText = text
+            }
+        }
+        eng.onSubtitle = { [weak self, weak eng] text in
+            Task { @MainActor in
+                guard let self = self, let eng = eng, self.engine === eng else { return }
+                if self.sub.ext != nil && self.sub.extOn { return }
+                self.embeddedText = text
+            }
+        }
+        eng.onNotice = { [weak self, weak eng] text in
+            Task { @MainActor in
+                guard let self = self, let eng = eng, self.engine === eng else { return }
+                self.setOverlay(nil, text)
+            }
+        }
+        applyMute()
+        eng.setRate(Float(playerSpeeds[speedIdx]))
+        tracksReady = true
+        refreshChoices()
+        let saved: Int64 = PerVideo.get(item.key).positionMs ?? 0
+        pos = saved
+        eng.start(atMs: saved, play: true)
+        restoreExternalSub(for: item, gen: gen)
+        loadIntro(for: item, pItem: nil, gen: gen)
+        refreshSuggestions(for: item, gen: gen)
+        applySubPref()
     }
 
     // MARK: watch next
@@ -438,14 +550,19 @@ final class PlayerModel: ObservableObject {
 
     private func itemEnded() {
         if looping {
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                Task { @MainActor in self?.player.play() }
+            if let e = engine {
+                e.seek(ms: 0)
+                e.play()
+            } else {
+                player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    Task { @MainActor in self?.player.play() }
+                }
             }
         } else if hasNext {
             savePosition()
             load(index + 1)
         } else {
-            player.pause()
+            pausePlayback()
             ended = true
             hud = true
             hudBump += 1
@@ -461,11 +578,13 @@ final class PlayerModel: ObservableObject {
     func cm(_ ms: Int64) -> CMTime { CMTime(value: ms, timescale: 1000) }
 
     func currentMs() -> Int64 {
+        if let e = engine { return e.currentMs }
         let s: Double = player.currentTime().seconds
         return s.isFinite ? Int64(max(s, 0) * 1000) : 0
     }
 
     func itemDurationMs() -> Int64 {
+        if let e = engine { return e.durationMs }
         guard let d = player.currentItem?.duration, d.isNumeric else { return 0 }
         let s: Double = d.seconds
         return s.isFinite && s > 0 ? Int64(s * 1000) : 0
@@ -485,28 +604,37 @@ final class PlayerModel: ObservableObject {
         if d > 0 { dur = d }
     }
 
-    var wantsPlay: Bool { player.timeControlStatus != .paused }
+    var wantsPlay: Bool {
+        if let e = engine { return e.wantsPlay }
+        return player.timeControlStatus != .paused
+    }
 
-    func pausePlayback() { player.pause() }
-    func resumePlayback() { player.play() }
+    func pausePlayback() {
+        if let e = engine { e.pause() } else { player.pause() }
+    }
+    func resumePlayback() {
+        if let e = engine { e.play() } else { player.play() }
+    }
 
     func togglePlay() {
         if wantsPlay {
-            player.pause()
+            pausePlayback()
         } else {
             if ended { seekExact(0) }
             ended = false
-            player.play()
+            resumePlayback()
         }
     }
 
     func seekExact(_ ms: Int64) {
+        if let e = engine { e.seek(ms: ms); pos = ms; return }
         player.seek(to: cm(ms), toleranceBefore: .zero, toleranceAfter: .zero)
         pos = ms
     }
 
     /// Seeks while a finger is still dragging: a little slack keeps the frames following smoothly.
     func seekScrub(_ ms: Int64) {
+        if let e = engine { e.seek(ms: ms); return }
         let tol: CMTime = CMTime(seconds: 0.25, preferredTimescale: 600)
         player.seek(to: cm(ms), toleranceBefore: tol, toleranceAfter: tol)
     }
@@ -520,7 +648,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func savePosition() {
-        guard player.currentItem != nil, index < items.count else { return }
+        guard hasMedia, index < items.count else { return }
         let it: PlayItem = items[index]
         let d: Int64 = itemDurationMs()
         let p: Int64 = currentMs()
@@ -554,8 +682,12 @@ final class PlayerModel: ObservableObject {
     func cycleSpeed() {
         speedIdx = (speedIdx + 1) % playerSpeeds.count
         let r: Float = Float(playerSpeeds[speedIdx])
-        player.defaultRate = r
-        if player.timeControlStatus != .paused { player.rate = r }
+        if let e = engine {
+            e.setRate(r)
+        } else {
+            player.defaultRate = r
+            if player.timeControlStatus != .paused { player.rate = r }
+        }
         hudBump += 1
     }
 
@@ -563,7 +695,10 @@ final class PlayerModel: ObservableObject {
 
     func toggleMute() { muted.toggle(); applyMute(); hudBump += 1 }
 
-    func applyMute() { player.isMuted = muted || audioOff }
+    func applyMute() {
+        player.isMuted = muted || audioOff
+        engine?.setMuted(muted || audioOff)
+    }
 
     func cycleAspect() {
         aspectIdx = (aspectIdx + 1) % playerAspects.count
@@ -655,8 +790,17 @@ final class PlayerModel: ObservableObject {
         pipController = c
     }
 
+    func attachSampleLayer() {
+        guard samplePip == nil, AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let src = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: sampleLayer, playbackDelegate: samplePipDelegate)
+        let c = AVPictureInPictureController(contentSource: src)
+        c.delegate = pipDelegate
+        c.canStartPictureInPictureAutomaticallyFromInline = true
+        samplePip = c
+    }
+
     func enterPip() {
-        guard AVPictureInPictureController.isPictureInPictureSupported(), let c = pipController else {
+        guard AVPictureInPictureController.isPictureInPictureSupported(), let c = activePip else {
             setOverlay(nil, "Picture-in-picture isn't available on this device")
             return
         }
@@ -665,7 +809,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func stopPip() {
-        if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
+        if activePip?.isPictureInPictureActive == true { activePip?.stopPictureInPicture() }
     }
 
     // MARK: audio / subtitle tracks
@@ -701,6 +845,12 @@ final class PlayerModel: ObservableObject {
     }
 
     private func refreshChoices() {
+        if let e = engine {
+            audioChoices = e.audioChoices()
+            textChoices = e.subChoices()
+            textOff = e.activeSubNumber == nil
+            return
+        }
         guard let item = player.currentItem else { return }
         let sel: AVMediaSelection = item.currentMediaSelection
         if let g = audioGroup {
@@ -734,6 +884,14 @@ final class PlayerModel: ObservableObject {
     }
 
     func selectAudio(_ i: Int) {
+        if let e = engine {
+            e.selectAudio(index: i)
+            audioOff = false
+            applyMute()
+            refreshChoices()
+            hudBump += 1
+            return
+        }
         guard let item = player.currentItem, let g = audioGroup, audioOptions.indices.contains(i) else { return }
         item.select(audioOptions[i], in: g)
         audioOff = false
@@ -743,6 +901,16 @@ final class PlayerModel: ObservableObject {
     }
 
     func disableText(_ off: Bool) {
+        if let e = engine {
+            if off {
+                e.selectSubtitle(index: nil)
+                if !(sub.ext != nil && sub.extOn) { embeddedText = "" }
+            } else if let i = e.preferredSubIndex() {
+                e.selectSubtitle(index: i)
+            }
+            refreshChoices()
+            return
+        }
         guard let item = player.currentItem, let g = textGroup else { return }
         if off {
             if g.allowsEmptySelection { item.select(nil, in: g) }
@@ -758,6 +926,12 @@ final class PlayerModel: ObservableObject {
     }
 
     func selectText(_ i: Int) {
+        if let e = engine {
+            e.selectSubtitle(index: i)
+            refreshChoices()
+            hudBump += 1
+            return
+        }
         guard let item = player.currentItem, let g = textGroup, textOptions.indices.contains(i) else { return }
         item.select(textOptions[i], in: g)
         refreshChoices()
@@ -778,7 +952,7 @@ final class PlayerModel: ObservableObject {
 
     // MARK: skip intro
 
-    private func loadIntro(for item: PlayItem, pItem: AVPlayerItem, gen: Int) {
+    private func loadIntro(for item: PlayItem, pItem: AVPlayerItem?, gen: Int) {
         let d: PerVideoData = PerVideo.get(item.key)
         if let s = d.introStartMs, let e = d.introEndMs, e > s {
             introStart = s; introEnd = e
@@ -789,23 +963,38 @@ final class PlayerModel: ObservableObject {
             return
         }
         Task { @MainActor in
-            let asset: AVAsset = pItem.asset
-            guard let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: ["en"]) else { return }
-            for g in groups {
-                var name = ""
-                for md in g.items where md.identifier == .commonIdentifierTitle {
-                    if let t = try? await md.load(.stringValue) { name = t }
-                }
+            func looksLikeIntro(_ name: String) -> Bool {
                 let low: String = name.lowercased()
-                let isIntro: Bool = low.contains("intro") || low.contains("opening") || low == "op" || low.hasPrefix("op ") || low.contains("title sequence")
-                if isIntro {
-                    let s: Int64 = Int64(max(g.timeRange.start.seconds, 0) * 1000)
-                    let e: Int64 = Int64(max(g.timeRange.end.seconds, 0) * 1000)
+                return low.contains("intro") || low.contains("opening") || low == "op" || low.hasPrefix("op ") || low.contains("title sequence")
+            }
+            if let eng = self.engine, pItem == nil {
+                for c in eng.chapters where looksLikeIntro(c.title) {
+                    let s: Int64 = c.startNs / 1_000_000
+                    let e: Int64 = c.endNs / 1_000_000
                     if gen == self.generation && e > s {
                         self.introStart = s
                         self.introEnd = e
                     }
                     return
+                }
+            }
+            if let pItem = pItem {
+                let asset: AVAsset = pItem.asset
+                guard let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: ["en"]) else { return }
+                for g in groups {
+                    var name = ""
+                    for md in g.items where md.identifier == .commonIdentifierTitle {
+                        if let t = try? await md.load(.stringValue) { name = t }
+                    }
+                    if looksLikeIntro(name) {
+                        let s: Int64 = Int64(max(g.timeRange.start.seconds, 0) * 1000)
+                        let e: Int64 = Int64(max(g.timeRange.end.seconds, 0) * 1000)
+                        if gen == self.generation && e > s {
+                            self.introStart = s
+                            self.introEnd = e
+                        }
+                        return
+                    }
                 }
             }
             // nothing in the file: ask the internet once per video
@@ -870,6 +1059,19 @@ final class PlayerModel: ObservableObject {
 
     /// Carries the last on/off choice over to this video's own subtitle tracks.
     private func applySubPref() {
+        if let e = engine {
+            guard subReady, tracksReady, sub.ext == nil, let want = PlayerModel.subPref() else { return }
+            if !want {
+                if e.activeSubNumber != nil { disableText(true) }
+            } else if autoKey != itemKey {
+                autoKey = itemKey
+                if e.activeSubNumber == nil, let i = e.preferredSubIndex() {
+                    e.selectSubtitle(index: i)
+                    refreshChoices()
+                }
+            }
+            return
+        }
         guard subReady, tracksReady, sub.ext == nil, let want = PlayerModel.subPref(),
               let item = player.currentItem, let g = textGroup, !textOptions.isEmpty else { return }
         let chosen: AVMediaSelectionOption? = item.currentMediaSelection.selectedMediaOption(in: g)
@@ -975,8 +1177,29 @@ final class PlayerLayerView: UIView {
     var playerLayer: AVPlayerLayer { return layer as! AVPlayerLayer }
 }
 
+final class PlayerSampleHostView: UIView {
+    var sampleLayer: AVSampleBufferDisplayLayer? {
+        didSet {
+            oldValue?.removeFromSuperlayer()
+            if let l = sampleLayer {
+                layer.addSublayer(l)
+                l.frame = bounds
+            }
+        }
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sampleLayer?.frame = bounds
+        CATransaction.commit()
+    }
+}
+
 final class PlayerContainerView: UIView {
     let picture = PlayerLayerView()
+    let sampleHost = PlayerSampleHostView()
+    private var useSample = false
     private var kind = 0
     private var ratio: CGFloat = 0
     private var zoom: CGFloat = 1
@@ -988,10 +1211,13 @@ final class PlayerContainerView: UIView {
         backgroundColor = .black
         clipsToBounds = true
         addSubview(picture)
+        addSubview(sampleHost)
+        sampleHost.isHidden = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(kind: Int, ratio: CGFloat, zoom: CGFloat, panX: CGFloat, panY: CGFloat) {
+    func update(kind: Int, ratio: CGFloat, zoom: CGFloat, panX: CGFloat, panY: CGFloat, useSample: Bool) {
+        self.useSample = useSample
         self.kind = kind
         self.ratio = ratio
         self.zoom = zoom
@@ -1008,13 +1234,14 @@ final class PlayerContainerView: UIView {
     private func applyLayout() {
         let b: CGRect = bounds
         var f: CGRect = b
+        var gravity: AVLayerVideoGravity = .resizeAspect
         switch kind {
         case 1:
-            picture.playerLayer.videoGravity = .resize
+            gravity = .resize
         case 2:
-            picture.playerLayer.videoGravity = .resizeAspectFill
+            gravity = .resizeAspectFill
         case 3:
-            picture.playerLayer.videoGravity = .resize
+            gravity = .resize
             if ratio > 0 && b.width > 0 && b.height > 0 {
                 var w: CGFloat = b.width
                 var h: CGFloat = w / ratio
@@ -1022,12 +1249,19 @@ final class PlayerContainerView: UIView {
                 f = CGRect(x: (b.width - w) / 2, y: (b.height - h) / 2, width: w, height: h)
             }
         default:
-            picture.playerLayer.videoGravity = .resizeAspect
+            gravity = .resizeAspect
         }
-        picture.transform = .identity
-        picture.frame = f
-        if zoom != 1 || panX != 0 || panY != 0 {
-            picture.transform = CGAffineTransform(translationX: panX, y: panY).scaledBy(x: zoom, y: zoom)
+        picture.playerLayer.videoGravity = gravity
+        sampleHost.sampleLayer?.videoGravity = gravity
+        picture.isHidden = useSample
+        sampleHost.isHidden = !useSample
+        let targets: [UIView] = [picture, sampleHost]
+        for v in targets {
+            v.transform = .identity
+            v.frame = f
+            if zoom != 1 || panX != 0 || panY != 0 {
+                v.transform = CGAffineTransform(translationX: panX, y: panY).scaledBy(x: zoom, y: zoom)
+            }
         }
     }
 }
@@ -1040,7 +1274,11 @@ struct PlayerPictureView: UIViewRepresentable {
         v.picture.playerLayer.player = model.player
         let layer: AVPlayerLayer = v.picture.playerLayer
         let m: PlayerModel = model
-        Task { @MainActor in m.attachLayer(layer) }
+        v.sampleHost.sampleLayer = model.sampleLayer
+        Task { @MainActor in
+            m.attachLayer(layer)
+            m.attachSampleLayer()
+        }
         return v
     }
 
@@ -1049,7 +1287,8 @@ struct PlayerPictureView: UIViewRepresentable {
         let a: PlayerAspect = playerAspects[idx]
         let pip: Bool = model.inPip
         let r: CGFloat = a.kind == 3 ? a.ratio : 0
-        v.update(kind: pip ? 0 : a.kind, ratio: r, zoom: pip ? 1 : model.zoom, panX: pip ? 0 : model.panX, panY: pip ? 0 : model.panY)
+        v.update(kind: pip ? 0 : a.kind, ratio: r, zoom: pip ? 1 : model.zoom, panX: pip ? 0 : model.panX, panY: pip ? 0 : model.panY,
+                 useSample: model.useSampleLayer)
     }
 }
 

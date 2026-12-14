@@ -710,6 +710,10 @@ enum FsThumbs {
             let u = URL(fileURLWithPath: path)
             if kind == 1 { return decode(u, px) }
             if kind == 2 {
+                if MKVProbe.handles(u) {
+                    if let img = MKVProbe.thumbnail(url: u, maxWidth: CGFloat(px)) { return img }
+                    return nil
+                }
                 let g = AVAssetImageGenerator(asset: AVURLAsset(url: u))
                 g.appliesPreferredTrackTransform = true
                 g.maximumSize = CGSize(width: px, height: px)

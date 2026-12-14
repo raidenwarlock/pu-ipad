@@ -151,7 +151,7 @@ struct VideoRootView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             // a second .fileImporter on the same view would silently replace the first, so this one sits one level down
-            .fileImporter(isPresented: $adding, allowedContentTypes: [.movie, .audiovisualContent, .folder], allowsMultipleSelection: true) { r in
+            .fileImporter(isPresented: $adding, allowedContentTypes: videoPickerTypes + [.folder], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r {
                     let top = Set((try? FileManager.default.contentsOfDirectory(atPath: VideoStore.root.path)) ?? [])
                     LinkedMedia.lastRejected = nil
@@ -178,7 +178,7 @@ struct VideoRootView: View {
         .fullScreenCover(item: $request, onDismiss: { store.reload(); refreshHistory() }) { r in
             VideoPlayerScreen(request: r, close: { request = nil })
         }
-        .fileImporter(isPresented: $opening, allowedContentTypes: [.movie, .audiovisualContent], allowsMultipleSelection: false) { r in
+        .fileImporter(isPresented: $opening, allowedContentTypes: videoPickerTypes, allowsMultipleSelection: false) { r in
             if case .success(let urls) = r, let u = urls.first {
                 request = PlayRequest(items: [PlayItem.external(u)], start: 0)
             }
@@ -273,7 +273,7 @@ struct VideoRootView: View {
         if !store.loaded {
             MessageView("Loading…")
         } else if videos.isEmpty {
-            MessageView("No videos yet. Tap “Add” to bring some in, or copy videos into Files › On My iPad › probably useless › Videos. MP4, MOV, M4V and 3GP play.")
+            MessageView("No videos yet. Tap “Add” to bring some in, or copy videos into Files › On My iPad › probably useless › Videos. MP4, MOV, M4V, 3GP, MKV and WebM play.")
         } else if inPlaylists && playlist == nil {
             PaperScroll(offset: $paperScroll) {
                 VStack(spacing: 0) {

@@ -131,7 +131,9 @@ final class LibTorrentBackend: TorrentBackend {
             s.proxyPassword = TPrefs.proxyPass
             s.proxyPeerConnections = true
         }
-        s.outgoingInterfaces = TPrefs.netIface
+        // "Combine connections" (Network tab) spreads peer connections over Wi-Fi, mobile data and Ethernet
+        let combined: String = NetCombine.torrentInterfaces()
+        s.outgoingInterfaces = combined.isEmpty ? TPrefs.netIface : combined
         return s
     }
 

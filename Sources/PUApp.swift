@@ -31,7 +31,10 @@ struct PUApp: App {
     @StateObject private var musicSettings = MusicSettings()
     @AppStorage("keepAwake") private var keepAwake = false
 
-    init() { PrefsBackup.restoreIfNeeded(); PrefsBackup.start() }
+    init() {
+        PrefsBackup.restoreIfNeeded(); PrefsBackup.start()
+        Task { @MainActor in NetCombine.shared.start() }
+    }
 
     var body: some Scene {
         WindowGroup {

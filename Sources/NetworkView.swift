@@ -745,6 +745,7 @@ struct NetworkView: View {
                                 VStack(spacing: 12) {
                                     gaugeCard.staggerIn(0)
                                     historyCard.staggerIn(2)
+                                    CombineCard().staggerIn(2)
                                     infoCard("Connection", nil, model.connection).staggerIn(3)
                                     if model.showWifi { infoCard("Wi-Fi", nil, model.wifiRows).staggerIn(4) }
                                     if model.showMobile { infoCard("Mobile network", nil, model.mobileRows).staggerIn(5) }
@@ -762,6 +763,7 @@ struct NetworkView: View {
                                 gaugeCard.staggerIn(0)
                                 SpeedCard(m: speed).staggerIn(1)
                                 historyCard.staggerIn(2)
+                                CombineCard().staggerIn(2)
                                 infoCard("Connection", nil, model.connection).staggerIn(3)
                                 if model.showWifi { infoCard("Wi-Fi", nil, model.wifiRows).staggerIn(4) }
                                 if model.showMobile { infoCard("Mobile network", nil, model.mobileRows).staggerIn(5) }

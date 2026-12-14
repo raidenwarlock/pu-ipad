@@ -88,6 +88,7 @@ final class VideoStore: ObservableObject {
     nonisolated static let exts: Set<String> = ["mp4", "mov", "m4v", "3gp"]
 
     func reload() {
+        LinkedMedia.cleanup("video")
         Task {
             let list = await Task.detached(priority: .userInitiated) { VideoStore.scan() }.value
             self.videos = list

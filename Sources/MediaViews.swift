@@ -70,7 +70,11 @@ enum LinkedMedia {
         let ok = url.startAccessingSecurityScopedResource()
         let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
         var a = all(kind)
-        for s in a where resolve(s, kind: kind)?.path == url.path { return true }
+        if FileIdentity.coversAppRoot(url) { if ok { url.stopAccessingSecurityScopedResource() }; lastRejected = "That is this app's own folder, so its videos and songs are already listed."; return false }
+        for s in a {
+            guard let u = resolve(s, kind: kind) else { continue }
+            if FileIdentity.same(u, url) || (s.isDir && FileIdentity.inside(url, of: u)) { return true }    // already linked, or inside a linked folder
+        }
         guard let bm = try? url.bookmarkData() else { if ok { url.stopAccessingSecurityScopedResource() }; return false }
         let base = isDir ? PickedName.of(url) : url.lastPathComponent
         var name = base, n = 2
@@ -95,6 +99,29 @@ enum LinkedMedia {
 
     /// The id and name of the newest source, so a caller can offer a rename.
     static func newest(_ kind: String) -> Src? { all(kind).last }
+
+    /// Why the last add was refused, for a message.
+    nonisolated(unsafe) static var lastRejected: String?
+
+    /// Removes sources that list the same files twice: the same folder linked two times, or a folder inside another linked folder.
+    static func cleanup(_ kind: String) {
+        let a = all(kind)
+        guard a.count > 0 else { return }
+        let urls = a.map { resolve($0, kind: kind) }
+        var keep: [Src] = []
+        for (i, s) in a.enumerated() {
+            guard let u = urls[i] else { keep.append(s); continue }
+            if FileIdentity.coversAppRoot(u) && s.isDir { continue }
+            var dup = false
+            for (j, p) in urls.enumerated() where j != i {
+                guard let p else { continue }
+                if j < i, FileIdentity.same(p, u) { dup = true; break }
+                if a[j].isDir, FileIdentity.inside(u, of: p) { dup = true; break }
+            }
+            if !dup { keep.append(s) }
+        }
+        if keep.count != a.count { save(keep, kind) }
+    }
 
     static func remove(_ id: String, kind: String) {
         var a = all(kind)
@@ -165,4 +192,27 @@ enum PickedName {
             vc.present(a, animated: true)
         }
     }
+}
+
+
+/// Is this the same folder as that one, even when iPadOS gave two different paths to it?
+enum FileIdentity {
+    private static func norm(_ u: URL) -> String { u.resolvingSymlinksInPath().standardizedFileURL.path }
+
+    static func same(_ a: URL, _ b: URL) -> Bool {
+        if norm(a) == norm(b) { return true }
+        let keys: Set<URLResourceKey> = [.fileResourceIdentifierKey, .volumeIdentifierKey]
+        guard let ra = try? a.resourceValues(forKeys: keys), let rb = try? b.resourceValues(forKeys: keys),
+              let ia = ra.fileResourceIdentifier, let ib = rb.fileResourceIdentifier,
+              let va = ra.volumeIdentifier, let vb = rb.volumeIdentifier else { return false }
+        return ia.isEqual(ib) && va.isEqual(vb)
+    }
+
+    /// `child` is somewhere inside `parent`
+    static func inside(_ child: URL, of parent: URL) -> Bool { norm(child).hasPrefix(norm(parent) + "/") }
+
+    static var docs: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+
+    /// The app's own folder (or one that contains it): its Music and Videos are already listed, so linking it would list them twice.
+    static func coversAppRoot(_ u: URL) -> Bool { same(u, docs) || inside(docs, of: u) }
 }

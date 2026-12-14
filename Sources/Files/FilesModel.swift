@@ -76,8 +76,14 @@ final class FilesModel: ObservableObject {
 
     func addLocation(_ url: URL) {
         if let loc = FsAccess.add(url) {
-            locations = FsAccess.all; toast("Added \(loc.name)"); refreshAll()
+            let had = locations.contains { $0.id == loc.id }
+            locations = FsAccess.all; refreshAll()
             open(loc.path)      // show what is inside right away
+            if had {
+                toast(loc.removable ? "\(loc.name) was already added" : "That is this app's own folder. iPadOS only shares the folder you pick, not the ones beside it: add Chrome, Brave... one by one.")
+                return
+            }
+            toast("Added \(loc.name)")
             if PickedName.isGeneric(loc.name) {
                 PickedName.ask(current: loc.name) { [weak self] n in FsAccess.rename(loc.id, to: n); self?.locations = FsAccess.all }
             }

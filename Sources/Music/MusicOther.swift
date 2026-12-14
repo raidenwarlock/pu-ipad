@@ -193,6 +193,18 @@ struct SettingsScreen: View {
                         }.labelsHidden()
                     }
                     tap("Lyrics sources") { sheet = .lyrics }
+                    section("Covers")
+                    row("Use my photos for songs without art") { Toggle("", isOn: $st.useInfinityPhotos).labelsHidden() }
+                    if st.useInfinityPhotos {
+                        ForEach(Array(st.infinityFolders.enumerated()), id: \.offset) { i, d in
+                            HStack {
+                                Text(folderName(d)).foregroundStyle(.white).lineLimit(1)
+                                Spacer()
+                                Button { st.infinityFolders.remove(at: i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
+                            }.padding(.horizontal, 24).padding(.vertical, 8)
+                        }
+                        tap("Add photo folder") { pickFolder = true }
+                    }
                     section("∞ gallery")
                     row("Show the ∞ tab") { Toggle("", isOn: $st.infinity).labelsHidden() }
                     if st.infinity {
@@ -203,17 +215,6 @@ struct SettingsScreen: View {
                         }
                         row("Tiles at once: \(st.infinityDensity)") {
                             Slider(value: Binding(get: { Double(st.infinityDensity) }, set: { st.infinityDensity = Int($0) }), in: 8...36, step: 1).frame(width: 200)
-                        }
-                        row("Use my photos for songs without art") { Toggle("", isOn: $st.useInfinityPhotos).labelsHidden() }
-                        if st.useInfinityPhotos {
-                            ForEach(Array(st.infinityFolders.enumerated()), id: \.offset) { i, d in
-                                HStack {
-                                    Text(folderName(d)).foregroundStyle(.white).lineLimit(1)
-                                    Spacer()
-                                    Button { st.infinityFolders.remove(at: i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
-                                }.padding(.horizontal, 24).padding(.vertical, 8)
-                            }
-                            tap("Add photo folder") { pickFolder = true }
                         }
                     }
                     section("About")
@@ -240,7 +241,8 @@ struct SettingsScreen: View {
 
     private func folderName(_ d: Data) -> String {
         var stale = false
-        return (try? URL(resolvingBookmarkData: d, bookmarkDataIsStale: &stale))?.lastPathComponent ?? "Folder"
+        guard let u = try? URL(resolvingBookmarkData: d, bookmarkDataIsStale: &stale) else { return "Folder" }
+        return PickedName.of(u)
     }
     private func section(_ t: String) -> some View {
         Text(t.uppercased()).font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)

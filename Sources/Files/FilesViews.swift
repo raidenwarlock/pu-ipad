@@ -279,6 +279,7 @@ struct FilesTopBar: View {
                 Spacer()
                 barBtn("magnifyingglass") { m.beginSearch() }
             } else {
+                if m.tab == 2 && !m.cwd.isEmpty { barBtn("chevron.left") { _ = m.up() } }
                 barBtn("line.3.horizontal") { withAnimation(.easeOut(duration: 0.22)) { nav.showDrawer = true } }
                 Spacer(minLength: 0)
                 HStack(spacing: 4) {
@@ -707,6 +708,17 @@ struct BrowseTab: View {
     @EnvironmentObject var m: FilesModel
     @EnvironmentObject var nav: FilesNav
     var body: some View {
+        content
+            // swipe to the right, anywhere on the page, goes back one folder
+            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { v in
+                if !m.cwd.isEmpty, v.translation.width > 90, abs(v.translation.height) < 70, abs(v.translation.width) > abs(v.translation.height) * 2 {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    _ = m.up()
+                }
+            })
+    }
+
+    private var content: some View {
         VStack(spacing: 0) {
             crumbBar
             FilesPullScroll {

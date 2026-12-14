@@ -154,6 +154,7 @@ struct VideoRootView: View {
             .fileImporter(isPresented: $adding, allowedContentTypes: [.movie, .audiovisualContent, .folder], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r {
                     let top = Set((try? FileManager.default.contentsOfDirectory(atPath: VideoStore.root.path)) ?? [])
+                    LinkedMedia.lastRejected = nil
                     for u in urls {
                         LinkedMedia.add(u, kind: "video", taken: top)
                         if let s = LinkedMedia.newest("video"), s.isDir, PickedName.isGeneric(PickedName.of(u)) {
@@ -161,7 +162,7 @@ struct VideoRootView: View {
                         }
                     }
                     store.reload()
-                    show("Linked \(plural(urls.count, "item"))")
+                    show(LinkedMedia.lastRejected ?? "Linked \(plural(urls.count, "item"))")
                 }
             }
         }
@@ -303,6 +304,12 @@ struct VideoRootView: View {
         }
     }
 
+    /// A folder that was linked (not copied) can be removed from the list without touching its files.
+    private func removal(for path: String) -> (() -> Void)? {
+        guard !path.contains("/"), let src = LinkedMedia.all("video").first(where: { $0.name == path }), src.isDir else { return nil }
+        return { LinkedMedia.remove(src.id, kind: "video"); store.reload(); show("Removed \(path) from the list. Its files were not touched.") }
+    }
+
     private func foldersPage(cols: Int) -> some View {
         PaperScroll(offset: $paperScroll) {
             if grid {
@@ -313,7 +320,7 @@ struct VideoRootView: View {
                     ForEach(folders, id: \.path) { f in
                         FolderCard(icon: "folder", name: Self.folderName(f.path), sub: plural(f.list.count, "video"),
                                    isLast: f.path == lastFolder, grid: true, outer: 0,
-                                   onTap: { folder = f.path }, onLong: { target = .folder(f.path) })
+                                   onTap: { folder = f.path }, onLong: { target = .folder(f.path) }, onRemove: removal(for: f.path))
                     }
                 }
                 .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24)
@@ -324,7 +331,7 @@ struct VideoRootView: View {
                     ForEach(folders, id: \.path) { f in
                         FolderCard(icon: "folder", name: Self.folderName(f.path), sub: plural(f.list.count, "video"),
                                    isLast: f.path == lastFolder, grid: false, outer: 16,
-                                   onTap: { folder = f.path }, onLong: { target = .folder(f.path) })
+                                   onTap: { folder = f.path }, onLong: { target = .folder(f.path) }, onRemove: removal(for: f.path))
                     }
                 }
                 .padding(.top, 4).padding(.bottom, 24)
@@ -501,6 +508,7 @@ struct FolderCard: View {
     let outer: CGFloat
     let onTap: () -> Void
     let onLong: (() -> Void)?
+    var onRemove: (() -> Void)? = nil     // linked folders: stop linking (the files are not touched)
 
     var body: some View {
         let ink: Color = isLast ? VP.teal : VP.tone(for: name)
@@ -546,6 +554,15 @@ struct FolderCard: View {
             .frame(maxWidth: .infinity)
             .contentShape(RoundedRectangle(cornerRadius: 26))
             .sketchBorder(seed, 26, color: ink, strength: st)
+            .overlay(alignment: .topTrailing) {
+                if let onRemove {
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(ink)
+                            .frame(width: 30, height: 30).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).padding(.top, grid ? 6 : 0).padding(.trailing, grid ? 8 : 40)
+                }
+            }
             .padding(.horizontal, outer)
             .padding(.vertical, grid ? 0 : 5)
             .onTapGesture(perform: onTap)
@@ -885,6 +902,11 @@ struct VideoActionHost: View {
             heading(title, lines: 2)
             if case .vid(let v, let pl?)? = t {
                 opt("Remove from playlist") { VideoPlaylists.removeVideo(pl, v.rel); onChanged(); dismiss() }
+            }
+            if case .folder(let f)? = t, !f.contains("/"), let src = LinkedMedia.all("video").first(where: { $0.name == f }) {
+                opt("Remove from list (keeps the files)", red) {
+                    LinkedMedia.remove(src.id, kind: "video"); toast("Removed \(f). Its files were not touched."); onChanged(); dismiss()
+                }
             }
             opt("Rename") { stage = .rename }
             if !isPlaylist {

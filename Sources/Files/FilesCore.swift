@@ -170,7 +170,7 @@ enum FsAccess {
     static func add(_ url: URL) -> FsLocation? {
         startAll()
         if url.startAccessingSecurityScopedResource() { opened.insert(url.path) }
-        if let ex = all.first(where: { $0.path == url.path }) { return ex }
+        if let ex = all.first(where: { $0.path == url.path || FileIdentity.same(URL(fileURLWithPath: $0.path), url) }) { return ex }
         guard let bm = try? url.bookmarkData() else { return nil }
         let loc = FsLocation(id: UUID().uuidString, name: PickedName.of(url), path: url.path, removable: true)
         var arr = UserDefaults.standard.array(forKey: key) as? [[String: Any]] ?? []

@@ -46,6 +46,7 @@ final class MusicLibrary: ObservableObject {
     func removeLinked(_ id: String) { LinkedMedia.remove(id, kind: "music"); reload() }
 
     func reload() {
+        LinkedMedia.cleanup("music")
         let rootURL = Self.root
         let srcs = LinkedMedia.all("music")
         let known = cache

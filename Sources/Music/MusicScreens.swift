@@ -600,7 +600,7 @@ struct InfinitySearch: View {
             if Task.isCancelled { return }
             let r = await OnlineSearch.merged(sources, t)
             if Task.isCancelled { return }
-            results = r
+            results = r.songs
             searched = true
             loading = false
         }

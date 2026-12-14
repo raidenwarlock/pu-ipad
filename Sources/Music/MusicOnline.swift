@@ -14,6 +14,8 @@ struct OnlineSong: Identifiable, Hashable, Codable {
     var stream: String          // direct audio URL
     var source: String          // display name of where it came from
     var duration: Double
+    var preview: Bool? = nil    // true for a 30 second clip, not the whole song
+    var isPreview: Bool { preview == true }
 
     static func == (a: OnlineSong, b: OnlineSong) -> Bool { a.id == b.id }
     func hash(into h: inout Hasher) { h.combine(id) }
@@ -24,7 +26,7 @@ struct OnlineSong: Identifiable, Hashable, Codable {
 /// Where online songs are searched. Audius (full songs) and iTunes (30 s previews) are built in;
 /// more can be added in Music → Settings → Online sources.
 struct OnlineSource: Identifiable, Hashable {
-    enum Kind { case audius, itunes, template, host }
+    enum Kind { case audius, itunes, archive, ccmixter, jamendo, template, host }
     let id: String
     let name: String
     let kind: Kind
@@ -32,6 +34,9 @@ struct OnlineSource: Identifiable, Hashable {
 
     static let audius = OnlineSource(id: "audius", name: "Audius", kind: .audius, url: "")
     static let itunes = OnlineSource(id: "itunes", name: "iTunes previews", kind: .itunes, url: "")
+    static let archive = OnlineSource(id: "archive", name: "Internet Archive", kind: .archive, url: "")
+    static let ccmixter = OnlineSource(id: "ccmixter", name: "ccMixter", kind: .ccmixter, url: "")
+    static let jamendo = OnlineSource(id: "jamendo", name: "Jamendo", kind: .jamendo, url: "")
 
     static func make(_ u: String) -> OnlineSource {
         let isTemplate = u.contains("{q}") || u.contains("{query}")
@@ -40,7 +45,169 @@ struct OnlineSource: Identifiable, Hashable {
         return OnlineSource(id: "c:" + u, name: host, kind: isTemplate ? .template : .host, url: u)
     }
 
-    static func all(_ urls: [String]) -> [OnlineSource] { [audius, itunes] + urls.map { make($0) } }
+    static func all(_ urls: [String]) -> [OnlineSource] {
+        var out: [OnlineSource] = []
+        if OnlinePrefs.enabled("audius") { out.append(audius) }
+        if OnlinePrefs.enabled("archive") { out.append(archive) }
+        if OnlinePrefs.enabled("ccmixter") { out.append(ccmixter) }
+        if OnlinePrefs.enabled("jamendo"), !OnlinePrefs.jamendoId.isEmpty { out.append(jamendo) }
+        if OnlinePrefs.enabled("itunes") { out.append(itunes) }
+        return out + urls.map { make($0) }
+    }
+}
+
+/// Which built-in places are searched, kept in UserDefaults so the search page and the settings sheet agree.
+enum OnlinePrefs {
+    static let presets: [(id: String, name: String, note: String)] = [
+        ("audius", "Audius", "Full songs from independent artists."),
+        ("archive", "Internet Archive", "Full tracks: free and public-domain music, old recordings, live shows."),
+        ("ccmixter", "ccMixter", "Full tracks: free Creative Commons remixes and songs."),
+        ("jamendo", "Jamendo", "Full tracks from independent artists. Needs a free client ID from developer.jamendo.com."),
+        ("itunes", "iTunes previews", "30 second clips only. Handy for finding a song's name; the full song is looked up in the sources above when you play it."),
+    ]
+    static func key(_ id: String) -> String { "music_preset_" + id }
+    static func enabled(_ id: String) -> Bool {
+        if let v = UserDefaults.standard.object(forKey: key(id)) as? Bool { return v }
+        return id != "jamendo"
+    }
+    static func set(_ id: String, _ on: Bool) { UserDefaults.standard.set(on, forKey: key(id)) }
+    static var jamendoId: String {
+        get { UserDefaults.standard.string(forKey: "music_jamendo_id") ?? "" }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "music_jamendo_id") }
+    }
+    static var secure: Bool {
+        get { UserDefaults.standard.object(forKey: "music_secure") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "music_secure") }
+    }
+    static var adBlock: Bool {
+        get { UserDefaults.standard.object(forKey: "music_adblock") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "music_adblock") }
+    }
+}
+
+/// Protection for everything the online tab loads: HTTPS only, no links into your own network, no cookies, no cache,
+/// size limits on answers, and a look at each link before it is played.
+enum SecureStream {
+    static var on: Bool { OnlinePrefs.secure }
+
+    /// Addresses that point at this iPad or at the local network (a bad source could use them to probe it).
+    static func privateHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        if h == "localhost" || h.hasSuffix(".local") || h.hasSuffix(".localhost") || h.hasSuffix(".internal") || h.hasSuffix(".lan") || h.hasSuffix(".home") { return true }
+        if h.contains(":") { return true }                          // IPv6 address written out
+        let bits = h.split(separator: ".")
+        if bits.count == 4, bits.allSatisfy({ Int($0) != nil }) {   // IPv4 address written out
+            let n = bits.compactMap { Int($0) }
+            let a = n[0], b = n[1]
+            if a == 0 || a == 10 || a == 127 || a >= 224 { return true }
+            if a == 169 && b == 254 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 100 && (64...127).contains(b) { return true }
+        }
+        return false
+    }
+
+    static func allowed(_ u: URL) -> Bool {
+        guard on else { return true }
+        guard u.scheme?.lowercased() == "https", let host = u.host, !host.isEmpty, u.user == nil, u.password == nil else { return false }
+        return !privateHost(host)
+    }
+
+    static func allowed(_ s: String?) -> Bool {
+        guard let s, let u = URL(string: s) else { return false }
+        return allowed(u)
+    }
+
+    private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            if let u = request.url, SecureStream.allowed(u) { completionHandler(request) } else { completionHandler(nil) }
+        }
+    }
+
+    /// No cookies, no cache, TLS 1.2 or newer, and a redirect to an unsafe address is refused.
+    static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieAcceptPolicy = .never
+        c.httpShouldSetCookies = false
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.tlsMinimumSupportedProtocolVersion = .TLSv12
+        c.httpAdditionalHeaders = ["User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) PU-Music"]
+        return URLSession(configuration: c, delegate: RedirectGuard(), delegateQueue: nil)
+    }()
+
+    enum Verdict { case ok, blocked(String) }
+
+    private static let notAudio = ["text/html", "application/json", "text/javascript", "application/javascript", "application/xml", "image/",
+                                   "application/zip", "application/x-msdownload", "application/vnd.android.package-archive", "application/x-sh"]
+
+    /// Reads only the headers of the link: where it really ends up, and whether it is audio.
+    static func check(_ url: URL) async -> Verdict {
+        var r = URLRequest(url: url, timeoutInterval: 8)
+        r.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        r.setValue("audio/*, */*;q=0.5", forHTTPHeaderField: "Accept")
+        guard let (bytes, resp) = try? await session.bytes(for: r), let h = resp as? HTTPURLResponse else { return .ok }   // can't tell: let the player try
+        bytes.task.cancel()
+        if let fin = h.url, !allowed(fin) { return .blocked("Blocked a song whose link was sent somewhere unsafe.") }
+        let type = (h.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if notAudio.contains(where: { type.hasPrefix($0) }) { return .blocked("Blocked a link that isn't audio.") }
+        return .ok
+    }
+}
+
+/// A safety net: drops results that are adverts, sponsored clips or served from ad networks.
+enum AdFilter {
+    private static let badHosts = ["doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.", "adsrvr.org", "adnxs.com",
+                                   "moatads.com", "scorecardresearch.com", "spotxchange.com", "adswizz.com", "advertising.com", "pubmatic.com",
+                                   "rubiconproject.com", "criteo.", "taboola.", "outbrain.", "smaato.", "inmobi.", "applovin.", "unityads.",
+                                   "admob.", "adcolony.", "adform.net", "tritondigital.com/ads", "ads.", "adserver."]
+    private static let flagKeys = ["ad", "is_ad", "isAd", "advertisement", "is_advertisement", "sponsored", "is_sponsored", "promoted", "is_promoted"]
+
+    static func rawFlag(_ d: [String: Any]) -> Bool {
+        for k in flagKeys {
+            if let b = d[k] as? Bool, b { return true }
+            if let n = d[k] as? NSNumber, n.intValue == 1, !(d[k] is Bool) { return true }
+        }
+        for k in ["type", "kind", "category"] {
+            if let t = (d[k] as? String)?.lowercased(), ["ad", "ads", "advert", "advertisement", "sponsored", "promo"].contains(t) { return true }
+        }
+        return false
+    }
+
+    static func isAd(_ s: OnlineSong) -> Bool {
+        guard OnlinePrefs.adBlock else { return false }
+        let title = s.title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = s.artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        for p in ["ad:", "ad -", "[ad]", "(ad)", "advertisement", "advert ", "sponsored", "promoted", "commercial break", "ad break"] where title.hasPrefix(p) { return true }
+        if ["ad", "ads", "advert", "advertisement"].contains(title) { return true }
+        if ["advertisement", "advertising", "sponsored", "ads", "advert"].contains(artist) { return true }
+        if let u = URL(string: s.stream) {
+            let host = (u.host ?? "").lowercased()
+            if badHosts.contains(where: { host.contains($0) }) { return true }
+            let path = u.path.lowercased()
+            if path.contains("/ads/") || path.contains("/adserver/") || path.contains("/advert") { return true }
+            let q = (u.query ?? "").lowercased()
+            if q.contains("adid=") || q.contains("ad_id=") || q.contains("adunit=") { return true }
+        }
+        if s.duration > 0, s.duration < 45, !s.isPreview {
+            for w in ["promo", "trailer", "commercial", "sponsor"] where title.contains(w) { return true }
+        }
+        return false
+    }
+}
+
+/// An artist or an online playlist found by a search.
+struct OnlineCollection: Identifiable, Hashable {
+    enum Kind { case playlist, artist }
+    let id: String
+    let kind: Kind
+    let title: String
+    let subtitle: String
+    let artwork: String?
+    let base: String
+    let rawId: String
 }
 
 actor AudiusHosts {
@@ -50,7 +217,7 @@ actor AudiusHosts {
         if let cached { return cached }
         if let u = URL(string: "https://api.audius.co"),
            let root = await OnlineSearch.fetch(u) as? [String: Any],
-           let list = root["data"] as? [String], let h = list.randomElement() {
+           let list = (root["data"] as? [String])?.filter({ SecureStream.allowed($0) }), let h = list.randomElement() {
             cached = h
             return h
         }
@@ -61,7 +228,7 @@ actor AudiusHosts {
 
 enum OnlineSearch {
     /// Searches the given sources at once and mixes the answers so one source doesn't bury the others.
-    static func merged(_ chosen: [OnlineSource], _ t: String) async -> [OnlineSong] {
+    static func merged(_ chosen: [OnlineSource], _ t: String) async -> (songs: [OnlineSong], hidden: Int) {
         var lists = Array(repeating: [OnlineSong](), count: chosen.count)
         await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
             for (i, s) in chosen.enumerated() { g.addTask { (i, await OnlineSearch.search(s, t)) } }
@@ -70,11 +237,96 @@ enum OnlineSearch {
         var out: [OnlineSong] = []
         var seen = Set<String>()
         var n = 0
+        var hidden = 0
         while out.count < 80, lists.contains(where: { n < $0.count }) {
-            for l in lists where n < l.count { if seen.insert(l[n].id).inserted { out.append(l[n]) } }
+            for l in lists where n < l.count {
+                if AdFilter.isAd(l[n]) { hidden += 1; continue }
+                if !SecureStream.allowed(l[n].stream) { continue }
+                if !seen.insert(l[n].id).inserted { continue }
+                // the same song from another source: keep the better copy, at the place of the first one
+                if let j = out.firstIndex(where: { sameSong($0, l[n]) }) {
+                    if quality(l[n]) > quality(out[j]) { out[j] = l[n] }
+                } else {
+                    out.append(l[n])
+                }
+            }
             n += 1
         }
-        return out
+        // clips that survived (no full copy anywhere) go to the end
+        return (out.filter { !$0.isPreview } + out.filter { $0.isPreview }, hidden)
+    }
+
+    private static let variantWords = ["live", "remix", "acoustic", "instrumental", "cover", "karaoke", "slowed", "reverb", "sped", "demo", "mashup", "edit", "version"]
+    private static func variant(_ t: String) -> Set<String> {
+        let l = t.lowercased()
+        return Set(variantWords.filter { l.contains($0) })
+    }
+
+    /// The same recording: same title and a matching artist, and not a different version (live, remix, …).
+    static func sameSong(_ a: OnlineSong, _ b: OnlineSong) -> Bool {
+        let na = norm(a.title)
+        if na.isEmpty || na != norm(b.title) { return false }
+        if variant(a.title) != variant(b.title) { return false }
+        let ta = tokens(a.artist), tb = tokens(b.artist)
+        if ta.isEmpty || tb.isEmpty { return true }
+        return similarity(ta, tb) >= 0.5 || ta.isSubset(of: tb) || tb.isSubset(of: ta)
+    }
+
+    /// Which copy to keep: a full song beats a 30 second clip, then the longer one, then the one with a cover.
+    static func quality(_ s: OnlineSong) -> Double {
+        var q = s.isPreview ? 0.0 : 1000.0
+        q += min(s.duration, 900)
+        if s.artwork != nil { q += 5 }
+        switch s.source {
+        case "Audius", "Jamendo": q += 3
+        case "Internet Archive": q += 1
+        default: break
+        }
+        return q
+    }
+
+    static func norm(_ s: String) -> String {
+        var t = s.lowercased()
+        for pair in [("(", ")"), ("[", "]")] {
+            while let a = t.range(of: pair.0), let b = t.range(of: pair.1, range: a.upperBound..<t.endIndex) { t.removeSubrange(a.lowerBound..<b.upperBound) }
+        }
+        return String(t.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    static func tokens(_ s: String) -> Set<String> {
+        var t = s.lowercased()
+        for pair in [("(", ")"), ("[", "]")] {
+            while let a = t.range(of: pair.0), let b = t.range(of: pair.1, range: a.upperBound..<t.endIndex) { t.removeSubrange(a.lowerBound..<b.upperBound) }
+        }
+        let parts = t.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count > 1 && !["feat", "ft", "the", "and"].contains($0) }
+        return Set(parts)
+    }
+
+    static func similarity(_ a: Set<String>, _ b: Set<String>) -> Double {
+        if a.isEmpty || b.isEmpty { return 0 }
+        return Double(a.intersection(b).count) / Double(a.union(b).count)
+    }
+
+    /// Looks for a full-length copy of a 30 second preview in the other sources.
+    static func fullVersion(of song: OnlineSong, custom: [String]) async -> OnlineSong? {
+        let sources = OnlineSource.all(custom).filter { $0.kind != .itunes }
+        if sources.isEmpty { return nil }
+        let q = "\(song.title) \(song.artist)".trimmingCharacters(in: .whitespaces)
+        let wantTitle = tokens(song.title), wantArtist = tokens(song.artist)
+        var found: [OnlineSong] = []
+        await withTaskGroup(of: [OnlineSong].self) { g in
+            for s in sources { g.addTask { await OnlineSearch.search(s, q) } }
+            for await r in g { found += r }
+        }
+        var best: (Double, OnlineSong)? = nil
+        for r in found where !r.isPreview && !AdFilter.isAd(r) {
+            if r.duration > 0 && r.duration < 60 { continue }
+            let ts = similarity(tokens(r.title), wantTitle)
+            if ts < 0.6 { continue }
+            let score = ts + 0.3 * similarity(tokens(r.artist), wantArtist)
+            if best == nil || score > best!.0 { best = (score, r) }
+        }
+        return best?.1
     }
 
     static func search(_ s: OnlineSource, _ q: String) async -> [OnlineSong] {
@@ -88,6 +340,12 @@ enum OnlineSearch {
             return r
         case .itunes:
             return await itunes(q, name: s.name)
+        case .archive:
+            return await archive(q, name: s.name)
+        case .ccmixter:
+            return await ccmixter(q, name: s.name)
+        case .jamendo:
+            return await jamendo(q, name: s.name)
         case .host:
             var base = s.url.trimmingCharacters(in: .whitespaces)
             while base.hasSuffix("/") { base.removeLast() }
@@ -98,10 +356,20 @@ enum OnlineSearch {
     }
 
     static func fetch(_ url: URL) async -> Any? {
+        guard SecureStream.allowed(url) else { return nil }
         var r = URLRequest(url: url, timeoutInterval: 15)
         r.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, resp) = try? await URLSession.shared.data(for: r) else { return nil }
-        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { return nil }
+        let cap = 3_000_000                                        // an answer bigger than this is not a song list
+        guard let (bytes, resp) = try? await SecureStream.session.bytes(for: r) else { return nil }
+        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { bytes.task.cancel(); return nil }
+        if resp.expectedContentLength > Int64(cap) { bytes.task.cancel(); return nil }
+        var data = Data()
+        do {
+            for try await b in bytes {
+                data.append(b)
+                if data.count > cap { bytes.task.cancel(); return nil }
+            }
+        } catch { return nil }
         return try? JSONSerialization.jsonObject(with: data)
     }
 
@@ -111,14 +379,157 @@ enum OnlineSearch {
         c.queryItems = [URLQueryItem(name: "query", value: q), URLQueryItem(name: "app_name", value: "PU_IPAD"),
                         URLQueryItem(name: "limit", value: "30")]
         guard let u = c.url, let root = await fetch(u) as? [String: Any], let arr = root["data"] as? [[String: Any]] else { return [] }
+        return arr.compactMap { audiusTrack($0, base: base, name: name) }
+    }
+
+    static func audiusTrack(_ t: [String: Any], base: String, name: String) -> OnlineSong? {
+        guard let id = t["id"] as? String, let title = t["title"] as? String else { return nil }
+        if (t["is_streamable"] as? Bool) == false { return nil }
+        if AdFilter.rawFlag(t) { return nil }
+        let artist = (t["user"] as? [String: Any])?["name"] as? String ?? ""
+        let art = (t["artwork"] as? [String: Any]).flatMap { ($0["480x480"] ?? $0["150x150"] ?? $0["1000x1000"]) as? String }
+        let dur = (t["duration"] as? NSNumber)?.doubleValue ?? 0
+        return OnlineSong(id: "audius:" + id, title: title, artist: artist, artwork: art,
+                          stream: "\(base)/v1/tracks/\(id)/stream?app_name=PU_IPAD", source: name, duration: dur)
+    }
+
+    // MARK: artists and playlists (Audius)
+
+    private static func audiusImage(_ v: Any?) -> String? {
+        (v as? [String: Any]).flatMap { ($0["480x480"] ?? $0["150x150"] ?? $0["1000x1000"]) as? String }
+    }
+
+    static func collections(_ q: String) async -> [OnlineCollection] {
+        guard OnlinePrefs.enabled("audius") else { return [] }
+        let base = await AudiusHosts.shared.host()
+        func get(_ path: String, _ limit: Int) async -> Any? {
+            var c = URLComponents(string: base + path)
+            c?.queryItems = [URLQueryItem(name: "query", value: q), URLQueryItem(name: "limit", value: String(limit)),
+                             URLQueryItem(name: "app_name", value: "PU_IPAD")]
+            guard let u = c?.url else { return nil }
+            return await fetch(u)
+        }
+        async let users: Any? = get("/v1/users/search", 6)
+        async let lists: Any? = get("/v1/playlists/search", 10)
+        var out: [OnlineCollection] = []
+        if let root = await users as? [String: Any], let arr = root["data"] as? [[String: Any]] {
+            for u in arr {
+                guard let id = u["id"] as? String, let name = u["name"] as? String else { continue }
+                let n = (u["track_count"] as? NSNumber)?.intValue ?? 0
+                if n == 0 { continue }
+                out.append(OnlineCollection(id: "artist:" + id, kind: .artist, title: name, subtitle: "\(n) songs",
+                                            artwork: audiusImage(u["profile_picture"]), base: base, rawId: id))
+            }
+        }
+        if let root = await lists as? [String: Any], let arr = root["data"] as? [[String: Any]] {
+            for p in arr {
+                guard let id = p["id"] as? String, let name = p["playlist_name"] as? String else { continue }
+                let n = (p["track_count"] as? NSNumber)?.intValue ?? 0
+                if n == 0 { continue }
+                let by = (p["user"] as? [String: Any])?["name"] as? String ?? ""
+                out.append(OnlineCollection(id: "playlist:" + id, kind: .playlist, title: name,
+                                            subtitle: by.isEmpty ? "\(n) songs" : "\(by) · \(n) songs",
+                                            artwork: audiusImage(p["artwork"]), base: base, rawId: id))
+            }
+        }
+        return out
+    }
+
+    static func tracks(of c: OnlineCollection) async -> [OnlineSong] {
+        let path = c.kind == .playlist ? "/v1/playlists/\(c.rawId)/tracks" : "/v1/users/\(c.rawId)/tracks"
+        var comps = URLComponents(string: c.base + path)
+        var items = [URLQueryItem(name: "app_name", value: "PU_IPAD")]
+        if c.kind == .artist { items += [URLQueryItem(name: "limit", value: "50"), URLQueryItem(name: "sort", value: "plays")] }
+        comps?.queryItems = items
+        guard let u = comps?.url, let root = await fetch(u) as? [String: Any], let arr = root["data"] as? [[String: Any]] else { return [] }
+        return arr.compactMap { audiusTrack($0, base: c.base, name: "Audius") }.filter { !AdFilter.isAd($0) && SecureStream.allowed($0.stream) }
+    }
+
+    // MARK: Internet Archive (full tracks, free and public-domain)
+
+    static func archive(_ q: String, name: String) async -> [OnlineSong] {
+        guard var c = URLComponents(string: "https://archive.org/advancedsearch.php") else { return [] }
+        let esc = q.replacingOccurrences(of: "\"", with: " ")
+        c.queryItems = [URLQueryItem(name: "q", value: "(title:(\(esc)) OR creator:(\(esc))) AND mediatype:audio"),
+                        URLQueryItem(name: "fl[]", value: "identifier"), URLQueryItem(name: "fl[]", value: "title"),
+                        URLQueryItem(name: "fl[]", value: "creator"), URLQueryItem(name: "rows", value: "10"),
+                        URLQueryItem(name: "sort[]", value: "downloads desc"), URLQueryItem(name: "output", value: "json")]
+        guard let u = c.url, let root = await fetch(u) as? [String: Any],
+              let docs = (root["response"] as? [String: Any])?["docs"] as? [[String: Any]] else { return [] }
+        var lists = Array(repeating: [OnlineSong](), count: docs.count)
+        await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
+            for (i, d) in docs.enumerated() {
+                guard let id = d["identifier"] as? String else { continue }
+                let title = (d["title"] as? String) ?? id
+                let creator: String = (d["creator"] as? String) ?? ((d["creator"] as? [String])?.first ?? "")
+                g.addTask { (i, await OnlineSearch.archiveTracks(id: id, itemTitle: title, artist: creator, name: name)) }
+            }
+            for await (i, r) in g { lists[i] = r }
+        }
+        return lists.flatMap { $0 }
+    }
+
+    private static func seconds(_ v: Any?) -> Double {
+        if let n = v as? NSNumber { return n.doubleValue }
+        if let s = v as? String {
+            if let d = Double(s) { return d }
+            let p = s.split(separator: ":").compactMap { Double($0) }
+            if p.count == 2 { return p[0] * 60 + p[1] }
+            if p.count == 3 { return p[0] * 3600 + p[1] * 60 + p[2] }
+        }
+        return 0
+    }
+
+    private static func archiveTracks(id: String, itemTitle: String, artist: String, name: String) async -> [OnlineSong] {
+        guard let u = URL(string: "https://archive.org/metadata/\(id)"), let root = await fetch(u) as? [String: Any],
+              let files = root["files"] as? [[String: Any]] else { return [] }
+        var out: [OnlineSong] = []
+        for f in files {
+            guard let fname = f["name"] as? String, (f["format"] as? String)?.lowercased().contains("mp3") == true,
+                  !fname.lowercased().contains("sample"),
+                  let enc = fname.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { continue }
+            let dur = seconds(f["length"])
+            if dur > 0 && dur < 45 { continue }
+            let t = (f["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (fname as NSString).deletingPathExtension
+            out.append(OnlineSong(id: "archive:\(id)/\(fname)", title: t, artist: (f["creator"] as? String) ?? (artist.isEmpty ? itemTitle : artist),
+                                  artwork: "https://archive.org/services/img/\(id)",
+                                  stream: "https://archive.org/download/\(id)/\(enc)", source: name, duration: dur))
+            if out.count >= 4 { break }
+        }
+        return out
+    }
+
+    // MARK: ccMixter (full tracks, Creative Commons)
+
+    static func ccmixter(_ q: String, name: String) async -> [OnlineSong] {
+        guard var c = URLComponents(string: "https://ccmixter.org/api/query") else { return [] }
+        c.queryItems = [URLQueryItem(name: "f", value: "json"), URLQueryItem(name: "search", value: q), URLQueryItem(name: "limit", value: "25")]
+        guard let u = c.url, let root = await fetch(u) as? [[String: Any]] else { return [] }
+        return root.compactMap { t in
+            guard let title = t["upload_name"] as? String else { return nil }
+            let files = (t["files"] as? [[String: Any]]) ?? []
+            guard let url = files.compactMap({ $0["download_url"] as? String }).first(where: { $0.lowercased().hasSuffix(".mp3") }) else { return nil }
+            let id = (t["upload_id"] as? NSNumber)?.stringValue ?? (t["upload_id"] as? String) ?? "\(stableId(url))"
+            return OnlineSong(id: "ccmixter:" + id, title: title, artist: (t["user_name"] as? String) ?? "",
+                              artwork: nil, stream: url, source: name, duration: 0)
+        }
+    }
+
+    // MARK: Jamendo (full tracks, needs a free client id)
+
+    static func jamendo(_ q: String, name: String) async -> [OnlineSong] {
+        let key = OnlinePrefs.jamendoId
+        guard !key.isEmpty, var c = URLComponents(string: "https://api.jamendo.com/v3.0/tracks/") else { return [] }
+        c.queryItems = [URLQueryItem(name: "client_id", value: key), URLQueryItem(name: "format", value: "json"),
+                        URLQueryItem(name: "limit", value: "25"), URLQueryItem(name: "search", value: q),
+                        URLQueryItem(name: "audioformat", value: "mp32"), URLQueryItem(name: "imagesize", value: "300")]
+        guard let u = c.url, let root = await fetch(u) as? [String: Any], let arr = root["results"] as? [[String: Any]] else { return [] }
         return arr.compactMap { t in
-            guard let id = t["id"] as? String, let title = t["title"] as? String else { return nil }
-            if (t["is_streamable"] as? Bool) == false { return nil }
-            let artist = (t["user"] as? [String: Any])?["name"] as? String ?? ""
-            let art = (t["artwork"] as? [String: Any]).flatMap { ($0["480x480"] ?? $0["150x150"] ?? $0["1000x1000"]) as? String }
-            let dur = (t["duration"] as? NSNumber)?.doubleValue ?? 0
-            return OnlineSong(id: "audius:" + id, title: title, artist: artist, artwork: art,
-                              stream: "\(base)/v1/tracks/\(id)/stream?app_name=PU_IPAD", source: name, duration: dur)
+            guard let id = (t["id"] as? String) ?? (t["id"] as? NSNumber)?.stringValue, let title = t["name"] as? String,
+                  let audio = t["audio"] as? String, !audio.isEmpty else { return nil }
+            let dur = (t["duration"] as? NSNumber)?.doubleValue ?? seconds(t["duration"])
+            return OnlineSong(id: "jamendo:" + id, title: title, artist: (t["artist_name"] as? String) ?? "",
+                              artwork: t["image"] as? String, stream: audio, source: name, duration: dur)
         }
     }
 
@@ -134,7 +545,7 @@ enum OnlineSearch {
             let art = (t["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100", with: "300x300")
             let ms = (t["trackTimeMillis"] as? NSNumber)?.doubleValue ?? 0
             return OnlineSong(id: "itunes:" + id, title: title, artist: t["artistName"] as? String ?? "", artwork: art,
-                              stream: prev, source: name, duration: min(ms / 1000, 30))
+                              stream: prev, source: name, duration: min(ms / 1000, 30), preview: true)
         }
     }
 
@@ -185,6 +596,9 @@ enum OnlineSearch {
     static func parse(_ root: Any, base: String, name: String) -> [OnlineSong] {
         candidates(root).compactMap { t in
             guard let title = string(lookup(t, titleKeys)) else { return nil }
+            if AdFilter.rawFlag(t) { return nil }
+            let fullKeys = ["stream_url", "streamUrl", "stream", "audio_url", "audioUrl", "audio", "src", "file", "link", "url"]
+            let isPreview = string(lookup(t, fullKeys)) == nil && string(lookup(t, ["previewUrl", "preview_url", "preview"])) != nil
             var stream = string(lookup(t, streamKeys))
             if stream == nil, let id = (t["id"] as? String) ?? (t["id"] as? NSNumber)?.stringValue, !base.isEmpty {
                 stream = "\(base)/v1/tracks/\(id)/stream?app_name=PU_IPAD"      // Audius-style answer
@@ -196,8 +610,9 @@ enum OnlineSearch {
             if dur > 10_000 { dur /= 1000 }
             var art = string(lookup(t, artKeys))
             if let a = art, !a.hasPrefix("http") { art = URL(string: a, relativeTo: URL(string: base))?.absoluteString }
+            let isShort = dur > 0 && dur <= 31
             return OnlineSong(id: "\(name):\(stableId(s))", title: title, artist: string(lookup(t, artistKeys)) ?? "",
-                              artwork: art, stream: s, source: name, duration: dur)
+                              artwork: art, stream: s, source: name, duration: dur, preview: (isPreview || isShort) ? true : nil)
         }
     }
 }
@@ -232,6 +647,7 @@ final class OnlinePlayer: ObservableObject {
     private var rateObs: NSKeyValueObservation?
     private var artwork: MPMediaItemArtwork?
     private var failures = 0
+    private var preflight = UUID()
 
     var current: OnlineSong? { queue.indices.contains(index) ? queue[index] : nil }
 
@@ -328,21 +744,63 @@ final class OnlinePlayer: ObservableObject {
     func cycleRepeat() { repeatMode = (repeatMode + 1) % 3 }
     func skip(by seconds: Int) { seek(to: clock.position + Double(seconds)) }
 
+    /// A 30 second preview is swapped for a full-length copy from the other sources when one exists.
     private func load(_ i: Int) {
+        guard queue.indices.contains(i) else { return }
+        let song = queue[i]
+        guard song.isPreview else { startLoad(i); return }
+        index = i
+        clock.position = 0
+        duration = song.duration
+        active = true
+        loading = true
+        local?.pause()
+        let custom = settings?.onlineSources ?? []
+        Task { @MainActor in
+            let full = await OnlineSearch.fullVersion(of: song, custom: custom)
+            guard self.queue.indices.contains(i), self.queue[i].id == song.id, self.index == i else { return }
+            if let f = full { self.queue[i] = f }
+            else { self.errorNote = "Only a 30 second preview of “\(song.title)” could be found." }
+            self.startLoad(i)
+        }
+    }
+
+    private func startLoad(_ i: Int) {
         guard queue.indices.contains(i) else { return }
         index = i
         let song = queue[i]
         clock.position = 0
         duration = song.duration
         guard let url = URL(string: song.stream) else { fail(song); return }
+        guard SecureStream.allowed(url) else {
+            errorNote = "Blocked “\(song.title)”: its link isn't a safe HTTPS address."
+            fail(song)
+            return
+        }
         local?.pause()
         active = true
         loading = true
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playback, mode: .default)
         try? s.setActive(true)
+        // look at the link first (where it really goes, and that it is audio), then start playing
+        let token = UUID()
+        preflight = token
+        Task { @MainActor in
+            if SecureStream.on, case .blocked(let why) = await SecureStream.check(url) {
+                guard self.preflight == token else { return }
+                self.errorNote = why
+                self.fail(song)
+                return
+            }
+            guard self.preflight == token, self.queue.indices.contains(i), self.queue[i].id == song.id else { return }
+            self.attach(song, url)
+        }
+    }
 
-        let item = AVPlayerItem(url: url)
+    private func attach(_ song: OnlineSong, _ url: URL) {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) PU-Music"])
+        let item = AVPlayerItem(asset: asset)
         itemObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             let st = it.status
             Task { @MainActor in
@@ -409,9 +867,9 @@ final class OnlinePlayer: ObservableObject {
     // MARK: lock screen
 
     private func loadArtwork(_ s: OnlineSong) {
-        guard let a = s.artwork, let u = URL(string: a) else { return }
+        guard let a = s.artwork, let u = URL(string: a), SecureStream.allowed(u) else { return }
         Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: u), let img = UIImage(data: data) else { return }
+            guard let (data, _) = try? await SecureStream.session.data(from: u), data.count < 8_000_000, let img = UIImage(data: data) else { return }
             if current?.id == s.id {
                 artwork = Self.makeArtwork(img)
                 updateNowPlaying()
@@ -450,7 +908,7 @@ struct OnlineThumb: View {
             LinearGradient(colors: [Color(hue: 0.62, saturation: 0.45, brightness: 0.40), Color(hue: 0.75, saturation: 0.55, brightness: 0.22)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
             Image(systemName: "music.note").font(.system(size: size / 2.4)).foregroundStyle(.white.opacity(0.55))
-            if let s = url, let u = URL(string: s) {
+            if let s = url, let u = URL(string: s), SecureStream.allowed(u) {
                 AsyncImage(url: u) { phase in
                     if let img = phase.image { img.resizable().aspectRatio(contentMode: .fill).frame(width: size, height: size).clipped() }
                     else { Color.clear }
@@ -477,7 +935,7 @@ struct OnlineRow: View {
             OnlineThumb(url: song.artwork)
             VStack(alignment: .leading, spacing: 1) {
                 Text(song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : .white).lineLimit(1)
-                Text(song.artist.isEmpty ? song.source : "\(song.artist) · \(song.source)")
+                Text((song.artist.isEmpty ? song.source : "\(song.artist) · \(song.source)") + (song.isPreview ? " · 30 s preview" : ""))
                     .font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
             }
             Spacer()
@@ -509,12 +967,23 @@ struct MorePage: View {
     @State private var filter = "all"
     @State private var task: Task<Void, Never>?
     @State private var lastQuery = ""
+    @State private var collections: [OnlineCollection] = []
+    @State private var hiddenAds = 0
+    @State private var openColl: OnlineCollection?
     @FocusState private var focused: Bool
+    // read here so the chips follow the switches in Settings → Online sources
+    @AppStorage("music_preset_audius") private var pAudius = true
+    @AppStorage("music_preset_archive") private var pArchive = true
+    @AppStorage("music_preset_ccmixter") private var pCC = true
+    @AppStorage("music_preset_jamendo") private var pJam = false
+    @AppStorage("music_preset_itunes") private var pItunes = true
+    @AppStorage("music_jamendo_id") private var jamId = ""
 
     private var searching: Bool { !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         let sources = OnlineSource.all(st.onlineSources)
+        let _ = (pAudius, pArchive, pCC, pJam, pItunes, jamId)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.5))
@@ -522,7 +991,7 @@ struct MorePage: View {
                     .focused($focused).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.search).onSubmit { run() }
                 if !q.isEmpty {
-                    Button { q = ""; results = []; searched = false; task?.cancel(); loading = false; lastQuery = "" } label: {
+                    Button { q = ""; results = []; collections = []; searched = false; task?.cancel(); loading = false; lastQuery = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.5))
                     }
                 }
@@ -543,13 +1012,18 @@ struct MorePage: View {
                     if !searching && !st.onlineRecent.isEmpty { recent }
                     if loading && results.isEmpty {
                         HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(24)
-                    } else if !results.isEmpty {
+                    } else if !results.isEmpty || !collections.isEmpty {
+                        if !collections.isEmpty { collectionsStrip }
                         HStack(spacing: 8) {
                             Text("RESULTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
                             if loading { ProgressView().controlSize(.mini).tint(.white) }
                         }.padding(.horizontal, 16).padding(.bottom, 4)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
                             ForEach(Array(results.enumerated()), id: \.element.id) { i, s in OnlineRow(song: s, list: results, index: i) }
+                        }
+                        if hiddenAds > 0 {
+                            Text("\(hiddenAds) ad\(hiddenAds == 1 ? "" : "s") hidden").font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4))
+                                .frame(maxWidth: .infinity).padding(.top, 10)
                         }
                     } else {
                         Text(searched ? "No results. Try another search or source."
@@ -564,6 +1038,7 @@ struct MorePage: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .onChange(of: q) { _, v in schedule(v) }
+        .sheet(item: $openColl) { c in OnlineCollectionSheet(coll: c).environmentObject(st).environmentObject(online).environmentObject(ui) }
         .onAppear { (q, results, searched, filter) = ui.onlineCache; lastQuery = searched ? q.trimmingCharacters(in: .whitespacesAndNewlines) : "" }
         .onDisappear { task?.cancel(); loading = false; ui.onlineCache = (q, results, searched && !results.isEmpty, filter) }
     }
@@ -576,6 +1051,28 @@ struct MorePage: View {
                 .padding(.horizontal, 14).padding(.vertical, 7)
                 .background(Capsule().fill(sel ? st.accentColor : Color.white.opacity(0.10)))
         }
+    }
+
+    /// Artists and playlists that match the search (a movie or an artist name finds its playlists here).
+    private var collectionsStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("ARTISTS & PLAYLISTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor).padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(collections) { c in
+                        VStack(alignment: .leading, spacing: 4) {
+                            OnlineThumb(url: c.artwork, size: 112, corner: c.kind == .artist ? 56 : 12)
+                            Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                            Text(c.kind == .artist ? "Artist · \(c.subtitle)" : c.subtitle).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                        }
+                        .frame(width: 112)
+                        .contentShape(Rectangle())
+                        .onTapGesture { openColl = c }
+                    }
+                }.padding(.horizontal, 16)
+            }
+        }
+        .padding(.bottom, 14)
     }
 
     private var recent: some View {
@@ -610,7 +1107,7 @@ struct MorePage: View {
     private func schedule(_ v: String) {
         let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
         if t == lastQuery { return }
-        if t.isEmpty { task?.cancel(); results = []; searched = false; loading = false; lastQuery = ""; return }
+        if t.isEmpty { task?.cancel(); results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
         task?.cancel()
         loading = true
         task = Task { @MainActor in
@@ -623,17 +1120,71 @@ struct MorePage: View {
     private func run(keepKeyboard: Bool = false) {
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
         task?.cancel()
-        guard !t.isEmpty else { results = []; searched = false; loading = false; lastQuery = ""; return }
+        guard !t.isEmpty else { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
         if !keepKeyboard { focused = false }
         lastQuery = t
         loading = true; searched = true
         let chosen = OnlineSource.all(st.onlineSources).filter { filter == "all" || $0.id == filter }
+        let wantCollections = filter == "all" || filter == "audius"
         task = Task { @MainActor in
+            async let extra: [OnlineCollection] = wantCollections ? OnlineSearch.collections(t) : []
             let merged = await OnlineSearch.merged(chosen, t)
+            let cols = await extra
             if Task.isCancelled { return }
-            results = merged
+            results = merged.songs
+            hiddenAds = merged.hidden
+            collections = cols
             loading = false
         }
+    }
+}
+
+/// The songs of one artist or online playlist.
+struct OnlineCollectionSheet: View {
+    let coll: OnlineCollection
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var online: OnlinePlayer
+    @EnvironmentObject var ui: MusicUI
+    @Environment(\.dismiss) private var dismiss
+    @State private var songs: [OnlineSong] = []
+    @State private var loading = true
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 0) {
+                    HStack(spacing: 14) {
+                        OnlineThumb(url: coll.artwork, size: 96, corner: coll.kind == .artist ? 48 : 14)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(coll.title).font(.system(size: 20, weight: .bold)).foregroundStyle(.white).lineLimit(2)
+                            Text(coll.subtitle).font(.system(size: 13)).foregroundStyle(Color(hex: 0xB4B9C4))
+                        }
+                        Spacer()
+                    }.padding(16)
+                    HStack(spacing: 10) {
+                        Button("Play") { online.play(songs, start: 0); dismiss() }.buttonStyle(.borderedProminent).disabled(songs.isEmpty)
+                        Button("Shuffle") { online.play(songs.shuffled(), start: 0); dismiss() }.buttonStyle(.bordered).disabled(songs.isEmpty)
+                        Button("Save as playlist") {
+                            for s in songs { st.addToOnlinePlaylist(coll.title, s) }
+                            ui.toast("Saved as “\(coll.title)”")
+                        }.buttonStyle(.bordered).disabled(songs.isEmpty)
+                        Spacer()
+                    }.padding(.horizontal, 16).padding(.bottom, 8)
+                    if loading { ProgressView().tint(.white).padding(30) }
+                    else if songs.isEmpty { Text("Nothing to play here.").font(.footnote).foregroundStyle(Color(hex: 0xB4B9C4)).padding(30) }
+                    else {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
+                            ForEach(Array(songs.enumerated()), id: \.element.id) { i, s in OnlineRow(song: s, list: songs, index: i) }
+                        }
+                    }
+                }
+            }
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle(coll.kind == .artist ? "Artist" : "Playlist").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+            .task { songs = await OnlineSearch.tracks(of: coll); loading = false }
+        }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -694,18 +1245,36 @@ struct OnlineSourcesSheet: View {
     @State private var url = ""
     @State private var testNote: String?
     @State private var testing = false
+    @State private var rev = 0
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var valid: Bool { trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") }
+    private var valid: Bool { trimmed.lowercased().hasPrefix("https://") }
 
     var body: some View {
         NavigationStack {
             List {
-                Text("Audius (full songs) and iTunes (30 s previews) are always available. Add more places to search below.\n\nA link with {q} in it, like https://example.com/search?q={q}, is asked for JSON and the tracks in the answer are played. A link without {q} is treated as an Audius-compatible server.")
+                Text("Switch the built-in places on or off, or add your own below.\n\nA link with {q} in it, like https://example.com/search?q={q}, is asked for JSON and the tracks in the answer are played. A link without {q} is treated as an Audius-compatible server.")
                     .font(.footnote).foregroundStyle(.secondary)
                 Section("Built in") {
-                    Label("Audius", systemImage: "waveform")
-                    Label("iTunes previews", systemImage: "music.note")
+                    ForEach(OnlinePrefs.presets, id: \.id) { p in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle(p.name, isOn: Binding(get: { OnlinePrefs.enabled(p.id) }, set: { OnlinePrefs.set(p.id, $0); rev += 1 }))
+                            Text(p.note).font(.caption).foregroundStyle(.secondary)
+                            if p.id == "jamendo" {
+                                TextField("Jamendo client ID", text: Binding(get: { OnlinePrefs.jamendoId }, set: { OnlinePrefs.jamendoId = $0; rev += 1 }))
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled().font(.footnote)
+                            }
+                        }
+                    }
+                }
+                Section("Protection") {
+                    Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 }))
+                    Text("HTTPS links only, nothing that points into your own network, no cookies or cache, a size limit on search answers, and each song's link is checked (where it really goes, and that it is audio) before it plays.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Filters") {
+                    Toggle("Block ads in results", isOn: Binding(get: { OnlinePrefs.adBlock }, set: { OnlinePrefs.adBlock = $0; rev += 1 }))
+                    Text("Hides advert and sponsored clips and anything served from an ad network.").font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Your sources") {
                     if st.onlineSources.isEmpty { Text("None yet.").foregroundStyle(.secondary) }

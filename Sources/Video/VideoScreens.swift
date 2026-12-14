@@ -467,7 +467,7 @@ struct VideoRootView: View {
     private func play(_ list: [Video], _ v: Video) {
         let items = list.map { PlayItem(video: $0) }
         let i = list.firstIndex(of: v) ?? 0
-        request = PlayRequest(items: items, start: i)
+        request = PlayRequest(items: items, start: i, library: store.videos)
     }
 
     private func removeHistory(_ h: HistoryItem) {
@@ -482,7 +482,7 @@ struct VideoRootView: View {
     private func playHistory(_ h: HistoryItem) {
         if let r = h.libRel, let v = byId[r] {
             let same = videos.filter { $0.folder == v.folder }
-            request = PlayRequest(items: same.map { PlayItem(video: $0) }, start: same.firstIndex(of: v) ?? 0)
+            request = PlayRequest(items: same.map { PlayItem(video: $0) }, start: same.firstIndex(of: v) ?? 0, library: store.videos)
             return
         }
         if let bm = h.bookmark {

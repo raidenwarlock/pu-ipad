@@ -205,6 +205,8 @@ struct PlayRequest: Identifiable {
     let id = UUID()
     var items: [PlayItem]
     var start: Int
+    /// The whole library, so the player can suggest what to watch next (empty = no suggestions).
+    var library: [Video] = []
 }
 
 // MARK: - Local History (kept so it survives closing the app)

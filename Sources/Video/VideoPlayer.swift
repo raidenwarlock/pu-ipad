@@ -147,6 +147,8 @@ final class PlayerModel: ObservableObject {
     @Published var introStart: Int64? = nil
     @Published var introEnd: Int64? = nil
     @Published var introActive = false
+    @Published var suggestResult = VideoSuggestResult()
+    @Published var showNext = false
     private var legibleOut: AVPlayerItemLegibleOutput? = nil
     private var legibleSeen = false
     @Published var embeddedText = ""
@@ -172,6 +174,8 @@ final class PlayerModel: ObservableObject {
 
     // playlist
     private var items: [PlayItem] = []
+    private var library: [Video] = []
+    private var suggestTask: Task<Void, Never>? = nil
     private var index = 0
     var currentIndex: Int { index }
     private var generation = 0
@@ -216,6 +220,7 @@ final class PlayerModel: ObservableObject {
         if started { return }
         started = true
         items = request.items
+        library = request.library
         index = min(max(request.start, 0), max(items.count - 1, 0))
         initialBrightness = UIScreen.main.brightness
         brightness = Double(initialBrightness)
@@ -274,6 +279,7 @@ final class PlayerModel: ObservableObject {
         itemBag.removeAll()
         bag.removeAll()
         endAccess()
+        suggestTask?.cancel()
         if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
         UIScreen.main.brightness = initialBrightness
         UIApplication.shared.isIdleTimerDisabled = prevIdle
@@ -375,6 +381,36 @@ final class PlayerModel: ObservableObject {
         loadTracks(for: pItem, gen: gen)
         restoreExternalSub(for: item, gen: gen)
         loadIntro(for: item, pItem: pItem, gen: gen)
+        refreshSuggestions(for: item, gen: gen)
+    }
+
+    // MARK: watch next
+
+    private func refreshSuggestions(for item: PlayItem, gen: Int) {
+        suggestTask?.cancel()
+        suggestResult = VideoSuggestResult()
+        showNext = false
+        guard item.key.hasPrefix("lib:") else { return }
+        let rel = String(item.key.dropFirst(4))
+        guard let cur = library.first(where: { $0.rel == rel }) else { return }
+        let lib = library
+        suggestTask = Task { [weak self] in
+            let r = await VideoSuggest.compute(current: cur, library: lib)
+            guard let self, !Task.isCancelled, self.generation == gen else { return }
+            self.suggestResult = r
+        }
+    }
+
+    func playSuggestion(_ s: VideoSuggestion) {
+        showNext = false
+        let r = suggestResult
+        if r.isSeries, let i = r.playlist.firstIndex(where: { $0.rel == s.video.rel }) {
+            items = r.playlist.map { PlayItem(video: $0) }      // prev / next now follow the episodes
+            load(i)
+        } else {
+            items = [PlayItem(video: s.video)]
+            load(0)
+        }
     }
 
     private func startPlayback() {
@@ -413,6 +449,7 @@ final class PlayerModel: ObservableObject {
             ended = true
             hud = true
             hudBump += 1
+            if !suggestResult.items.isEmpty { showNext = true }
         }
     }
 
@@ -1568,6 +1605,19 @@ struct PlayerHUD: View {
                 PlayerRoundBtn(action: { model.rotateTapped() }) {
                     Image(systemName: "rotate.left").font(.system(size: 20)).foregroundStyle(.white)
                 }
+                if !model.suggestResult.items.isEmpty {
+                    Button { model.showNext = true; model.hudBump += 1 } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "safari").font(.system(size: 15))
+                            Text("Watch Next").font(.system(size: 14, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).frame(height: 44)
+                        .background(Capsule().fill(Color(hex: 0x555555).opacity(0.4)))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.leading, 6)
@@ -1686,6 +1736,11 @@ struct VideoPlayerScreen: View {
                         .onTapGesture { model.showTracks = false; model.hudBump += 1 }
                     TrackPanel(model: model, sub: model.sub, container: geo.size)
                 }
+                if model.showNext && !model.inPip && !model.suggestResult.items.isEmpty {
+                    Color.black.opacity(0.35).contentShape(Rectangle())
+                        .onTapGesture { model.showNext = false; model.hudBump += 1 }
+                    PlayerWatchNext(model: model, container: geo.size)
+                }
                 if model.showCap && !model.inPip {
                     CaptionDialog(style: model.capStyle,
                                   onChange: { s in model.capStyle = s; CaptionPrefs.save(s) },
@@ -1710,9 +1765,9 @@ struct VideoPlayerScreen: View {
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
-        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)") {
+        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)|\(model.showNext)") {
             // auto-hide the HUD while playing
-            if model.hud && model.isPlaying && !model.showTracks && !model.showCap {
+            if model.hud && model.isPlaying && !model.showTracks && !model.showCap && !model.showNext {
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 if !Task.isCancelled { model.hud = false }
             }
@@ -1777,7 +1832,7 @@ struct VideoPlayerScreen: View {
                 ProgressView().progressViewStyle(.circular).tint(VP.accent).scaleEffect(1.4)
                     .allowsHitTesting(false)
             }
-            if model.introActive && !model.showTracks {
+            if model.introActive && !model.showTracks && !model.showNext {
                 VStack {
                     Spacer()
                     HStack {

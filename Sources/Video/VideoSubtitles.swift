@@ -280,16 +280,29 @@ struct TrackPanel: View {
 
     var body: some View {
         let landscape: Bool = container.width > container.height
-        let w: CGFloat = container.width * (landscape ? 0.56 : 0.96)
-        let h: CGFloat = container.height * (landscape ? 0.66 : 0.5)
-        HStack(spacing: 0) {
-            audioColumn
-            Rectangle().fill(Color.white.opacity(0.27)).frame(width: 1)
-            subtitleColumn
+        let w: CGFloat = min(container.width * (landscape ? 0.7 : 0.94), 880)
+        let h: CGFloat = min(container.height * (landscape ? 0.84 : 0.66), 680)
+        let stacked: Bool = w < 560
+        Group {
+            if stacked {
+                VStack(spacing: 0) {
+                    audioColumn
+                    Rectangle().fill(Color.white.opacity(0.27)).frame(height: 1)
+                    subtitleColumn
+                }
+            } else {
+                HStack(spacing: 0) {
+                    audioColumn
+                    Rectangle().fill(Color.white.opacity(0.27)).frame(width: 1)
+                    subtitleColumn
+                }
+            }
         }
         .frame(width: w, height: h)
-        .background(Color.black)
-        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 10))
+        .background(Color(hex: 0x111114))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 24, y: 8)
         .contentShape(Rectangle())
         .onTapGesture { }          // taps inside the panel stay inside
     }
@@ -312,6 +325,28 @@ struct TrackPanel: View {
             .padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var introSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Skip intro").font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
+            if let s = model.introStart, let e = model.introEnd {
+                Text("Button shows from \(fmtClock(s)) to \(fmtClock(e))").font(.system(size: 14)).foregroundStyle(panelDim)
+            } else if let s = model.introStart {
+                Text("Starts at \(fmtClock(s)). Play to where it ends, then tap “Intro ends here”.").font(.system(size: 14)).foregroundStyle(panelDim)
+            } else {
+                Text("Play to where the intro begins and tap “Intro starts here”. It’s remembered for every episode of the show.")
+                    .font(.system(size: 14)).foregroundStyle(panelDim)
+            }
+            HStack(spacing: 8) {
+                IntroPill(label: "Intro starts here", enabled: true) { model.markIntroStart() }
+                IntroPill(label: "Intro ends here", enabled: model.introStart != nil) { model.markIntroEnd() }
+                if model.introStart != nil {
+                    IntroPill(label: "Clear", enabled: true) { model.clearIntro() }
+                }
+            }
+        }
+        .padding(.top, 14)
     }
 
     private var subtitleColumn: some View {
@@ -347,10 +382,22 @@ struct TrackPanel: View {
                     }
                     VStack(alignment: .leading, spacing: 0) {
                         Button { model.showSubPicker = true } label: {
-                            Text("Open subtitle file…").font(.system(size: 16)).foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+                            Text("Open subtitle file…").font(.system(size: 17)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .padding(.top, 8)
+                        Button { model.showSubSearch = true } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .semibold))
+                                Text("Search subtitles online…").font(.system(size: 17))
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                         if syncOn {
                             StepRow(label: "Synchronization", value: fmtOffset(sub.offsetMs), bigLabel: "1s", smallLabel: "0.1",
                                     minusBig: { sub.offsetMs -= 1000 }, minus: { sub.offsetMs -= 100 },
@@ -368,10 +415,13 @@ struct TrackPanel: View {
                             }
                         }
                         Button { model.showCap = true } label: {
-                            Text("Customize captions…").font(.system(size: 16)).foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+                            Text("Customize captions…").font(.system(size: 17)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .padding(.top, 4)
+                        introSection
                     }
                     .padding(.horizontal, 20)
                 }
@@ -401,6 +451,27 @@ private struct TrackHeader: View {
     }
 }
 
+private func fmtClock(_ ms: Int64) -> String {
+    let t: Int = Int(ms / 1000)
+    return String(format: "%d:%02d", t / 60, t % 60)
+}
+
+private struct IntroPill: View {
+    let label: String
+    let enabled: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(label).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .background(Capsule().fill(Color.white.opacity(enabled ? 0.2 : 0.08)))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.5)
+    }
+}
+
 private struct TrackItem: View {
     let selected: Bool
     let label: String
@@ -412,11 +483,11 @@ private struct TrackItem: View {
                     if selected { Text("✓").font(.system(size: 20, weight: .bold)).foregroundStyle(.white) }
                 }
                 .frame(width: 52)
-                Text(label).font(.system(size: 16)).foregroundStyle(selected ? Color.white : panelDim)
+                Text(label).font(.system(size: 17)).foregroundStyle(selected ? Color.white : panelDim)
                     .lineLimit(2).padding(.trailing, 12)
                 Spacer(minLength: 0)
             }
-            .padding(.vertical, 14)
+            .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -143,12 +143,23 @@ struct SceneHost<Content: View>: View {
 
 /// Brings the window to the front if it is already open, otherwise opens a new one.
 @MainActor func openAppWindow(_ id: String, title: String, _ open: OpenWindowAction) {
-    let existing = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.title == title }
-    if let existing {
+    func scene() -> UIWindowScene? {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.title == title }
+    }
+    if let existing = scene() {
         UIApplication.shared.requestSceneSessionActivation(existing.session, userActivity: nil, options: nil, errorHandler: nil)
     } else {
         AppWindows.pending[title, default: 0] += 1
         open(id: id)
+    }
+    // A widget tap wakes whichever window iPadOS picks (often the main one or the last one you used) a moment later,
+    // which would cover the page that was asked for. Bring it to the front again once that settles.
+    for delay in [0.4, 1.0, 1.8] {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            if let sc = scene(), sc.activationState != .foregroundActive {
+                UIApplication.shared.requestSceneSessionActivation(sc.session, userActivity: nil, options: nil, errorHandler: nil)
+            }
+        }
     }
 }
 

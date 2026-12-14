@@ -143,6 +143,12 @@ final class PlayerModel: ObservableObject {
     @Published var showTracks = false
     @Published var showCap = false
     @Published var showSubPicker = false
+    @Published var showSubSearch = false
+    @Published var introStart: Int64? = nil
+    @Published var introEnd: Int64? = nil
+    @Published var introActive = false
+    private var legibleOut: AVPlayerItemLegibleOutput? = nil
+    private var legibleSeen = false
     @Published var embeddedText = ""
     @Published var hasPrev = false
     @Published var hasNext = false
@@ -236,7 +242,13 @@ final class PlayerModel: ObservableObject {
             .store(in: &bag)
 
         legibleDelegate.onText = { [weak self] text in
-            Task { @MainActor in self?.embeddedText = text }
+            Task { @MainActor in
+                if !text.isEmpty {
+                    self?.legibleSeen = true
+                    self?.legibleOut?.suppressesPlayerRendering = true
+                }
+                self?.embeddedText = text
+            }
         }
         pipDelegate.onChange = { [weak self] on in
             Task { @MainActor in self?.inPip = on }
@@ -298,6 +310,10 @@ final class PlayerModel: ObservableObject {
         scrub = nil
         ratio = 0
         embeddedText = ""
+        introStart = nil
+        introEnd = nil
+        introActive = false
+        legibleSeen = false
         audioChoices = []
         textChoices = []
         audioGroup = nil
@@ -319,6 +335,7 @@ final class PlayerModel: ObservableObject {
         out.suppressesPlayerRendering = true
         out.setDelegate(legibleDelegate, queue: DispatchQueue.main)
         pItem.add(out)
+        legibleOut = out
 
         pItem.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
@@ -356,6 +373,7 @@ final class PlayerModel: ObservableObject {
         }
         loadTracks(for: pItem, gen: gen)
         restoreExternalSub(for: item, gen: gen)
+        loadIntro(for: item, pItem: pItem, gen: gen)
     }
 
     private func startPlayback() {
@@ -706,6 +724,99 @@ final class PlayerModel: ObservableObject {
         item.select(textOptions[i], in: g)
         refreshChoices()
         hudBump += 1
+        watchLegible()
+    }
+
+    /// If the picture-drawn captions never arrive, let the system draw them instead.
+    private func watchLegible() {
+        let g: Int = generation
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if g != self.generation || self.legibleSeen || self.textOff { return }
+            if self.sub.ext != nil && self.sub.extOn { return }
+            self.legibleOut?.suppressesPlayerRendering = false
+        }
+    }
+
+    // MARK: skip intro
+
+    private func loadIntro(for item: PlayItem, pItem: AVPlayerItem, gen: Int) {
+        let d: PerVideoData = PerVideo.get(item.key)
+        if let s = d.introStartMs, let e = d.introEndMs, e > s {
+            introStart = s; introEnd = e
+            return
+        }
+        if let ep = VideoNaming.episode(item.title), let w = IntroStore.get(ep.show) {
+            introStart = w.0; introEnd = w.1
+            return
+        }
+        Task { @MainActor in
+            let asset: AVAsset = pItem.asset
+            guard let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: ["en"]) else { return }
+            for g in groups {
+                var name = ""
+                for md in g.items where md.identifier == .commonIdentifierTitle {
+                    if let t = try? await md.load(.stringValue) { name = t }
+                }
+                let low: String = name.lowercased()
+                let isIntro: Bool = low.contains("intro") || low.contains("opening") || low == "op" || low.hasPrefix("op ") || low.contains("title sequence")
+                if isIntro {
+                    let s: Int64 = Int64(max(g.timeRange.start.seconds, 0) * 1000)
+                    let e: Int64 = Int64(max(g.timeRange.end.seconds, 0) * 1000)
+                    if gen == self.generation && e > s {
+                        self.introStart = s
+                        self.introEnd = e
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    func skipIntro() {
+        guard let e = introEnd else { return }
+        introActive = false
+        seekExact(e)
+        hudBump += 1
+    }
+
+    func markIntroStart() {
+        let p: Int64 = currentMs()
+        introStart = p
+        if let e = introEnd, e <= p { introEnd = nil }
+        saveIntro()
+        hudBump += 1
+    }
+
+    func markIntroEnd() {
+        guard let s = introStart else { return }
+        let p: Int64 = currentMs()
+        if p <= s { return }
+        introEnd = p
+        saveIntro()
+        hudBump += 1
+    }
+
+    func clearIntro() {
+        introStart = nil
+        introEnd = nil
+        introActive = false
+        saveIntro()
+    }
+
+    private func saveIntro() {
+        guard index < items.count else { return }
+        let it: PlayItem = items[index]
+        let s: Int64? = introStart
+        let e: Int64? = introEnd
+        let ok: Bool = s != nil && e != nil
+        PerVideo.update(it.key) { d in
+            d.introStartMs = ok ? s : nil
+            d.introEndMs = ok ? e : nil
+        }
+        if let ep = VideoNaming.episode(it.title) {
+            if ok, let s = s, let e = e { IntroStore.set(ep.show, s, e) } else if s == nil { IntroStore.remove(ep.show) }
+        }
     }
 
     /// Carries the last on/off choice over to this video's own subtitle tracks.
@@ -720,6 +831,7 @@ final class PlayerModel: ObservableObject {
             if chosen == nil, let first = textOptions.first {
                 item.select(first, in: g)
                 refreshChoices()
+                watchLegible()
             }
         }
     }
@@ -1558,12 +1670,9 @@ struct VideoPlayerScreen: View {
                     controls(geo)
                 }
                 if model.showTracks && !model.inPip {
-                    Color.clear.contentShape(Rectangle())
+                    Color.black.opacity(0.35).contentShape(Rectangle())
                         .onTapGesture { model.showTracks = false; model.hudBump += 1 }
-                    VStack {
-                        Spacer(minLength: 0)
-                        TrackPanel(model: model, sub: model.sub, container: geo.size)
-                    }
+                    TrackPanel(model: model, sub: model.sub, container: geo.size)
                 }
                 if model.showCap && !model.inPip {
                     CaptionDialog(style: model.capStyle,
@@ -1595,6 +1704,18 @@ struct VideoPlayerScreen: View {
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 if !Task.isCancelled { model.hud = false }
             }
+        }
+        .task(id: "\(model.introStart ?? -1)|\(model.introEnd ?? -1)|\(model.index)") {
+            guard let s = model.introStart, let e = model.introEnd else { model.introActive = false; return }
+            while !Task.isCancelled {
+                let p: Int64 = model.currentMs()
+                let on: Bool = p >= s && p < e - 1500
+                if on != model.introActive { model.introActive = on }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        .sheet(isPresented: $model.showSubSearch) {
+            SubSearchSheet(model: model)
         }
         .task(id: model.overlay?.serial) {
             if let o = model.overlay, !o.hold {
@@ -1643,6 +1764,28 @@ struct VideoPlayerScreen: View {
             if model.buffering {
                 ProgressView().progressViewStyle(.circular).tint(VP.accent).scaleEffect(1.4)
                     .allowsHitTesting(false)
+            }
+            if model.introActive && !model.showTracks {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button { model.skipIntro() } label: {
+                            HStack(spacing: 8) {
+                                Text("Skip intro").font(.system(size: 17, weight: .semibold))
+                                Image(systemName: "forward.end.fill").font(.system(size: 14))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 12)
+                            .background(Capsule().fill(Color.black.opacity(0.72)))
+                            .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 1.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.trailing, max(geo.safeAreaInsets.trailing, 20) + 14)
+                    .padding(.bottom, model.hud ? 140 : 56)
+                }
+                .animation(.easeInOut(duration: 0.2), value: model.hud)
             }
             PlayerHUD(model: model, safe: geo.safeAreaInsets, onBack: { leave() })
                 .opacity(model.hud ? 1 : 0)

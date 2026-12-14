@@ -108,6 +108,9 @@ struct MusicRootView: View {
         .preferredColorScheme(.dark)
         .onAppear { rebuild(); lib.reload() }
         .onChange(of: lib.songs) { _, _ in rebuild() }
+        .onChange(of: player.errorNote) { _, n in
+            if let n = n { ui.toast(n, color: .orange); player.errorNote = nil }
+        }
         .onChange(of: lib.hidden) { _, _ in rebuild() }
         .onChange(of: lib.nameRevision) { _, _ in rebuild() }
         .onChange(of: st.minSecs) { _, _ in rebuild() }

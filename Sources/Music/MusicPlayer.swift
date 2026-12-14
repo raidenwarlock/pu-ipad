@@ -20,6 +20,8 @@ final class MusicPlayer: ObservableObject {
     @Published var shuffle = UserDefaults.standard.bool(forKey: "music_shuffle")
     @Published var repeatMode = UserDefaults.standard.integer(forKey: "music_repeat")   // 0 off, 1 all, 2 one
     @Published var sleepAt: Date?
+    /// Set when a song the user picked can't be opened; the music screen shows it as a message.
+    @Published var errorNote: String?
 
     // effects
     static let eqFreqs: [Float] = [60, 230, 910, 3600, 14000]
@@ -165,12 +167,32 @@ final class MusicPlayer: ObservableObject {
         }
     }
 
-    func load(_ i: Int, at t: Double = 0, autoplay: Bool = true) {
+    /// Opens an audio file, asking for access to it once more if the first try fails.
+    private func openFile(_ url: URL) throws -> AVAudioFile {
+        do { return try AVAudioFile(forReading: url) } catch {
+            _ = url.startAccessingSecurityScopedResource()
+            return try AVAudioFile(forReading: url)
+        }
+    }
+
+    private func whyNotOpened(_ song: Song) -> String {
+        let fm = FileManager.default
+        if let v = try? song.url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+           v.isUbiquitousItem == true, v.ubiquitousItemDownloadingStatus != .current {
+            try? fm.startDownloadingUbiquitousItem(at: song.url)
+            return "“\(song.title)” is in iCloud. Downloading it now, try again in a moment."
+        }
+        if !fm.fileExists(atPath: song.url.path) { return "“\(song.title)” isn't there any more. Reload the folder." }
+        if !fm.isReadableFile(atPath: song.url.path) { return "No access to “\(song.title)”. Add its folder again." }
+        return "This iPad can't play the format of “\(song.title)”."
+    }
+
+    func load(_ i: Int, at t: Double = 0, autoplay: Bool = true, manual: Bool = false) {
         guard queue.indices.contains(i) else { return }
         index = i
         let song = queue[i]
         do {
-            let f = try AVAudioFile(forReading: song.url)
+            let f = try openFile(song.url)
             guard f.length > 0 else { throw CocoaError(.fileReadCorruptFile) }
             file = f
             duration = Double(f.length) / f.processingFormat.sampleRate
@@ -179,6 +201,14 @@ final class MusicPlayer: ObservableObject {
             guard startEngine() else { throw CocoaError(.fileReadUnknown) }
             failures = 0
         } catch {
+            if manual {
+                // the user picked this song: say why it can't play instead of silently jumping to the next one
+                failures = 0
+                node.stop()
+                playing = false
+                errorNote = whyNotOpened(song)
+                return
+            }
             failures += 1
             if failures < min(queue.count, 5) { next(); return }
             failures = 0; playing = false; return
@@ -268,7 +298,7 @@ final class MusicPlayer: ObservableObject {
         load(index > 0 ? index - 1 : queue.count - 1)
     }
 
-    func playAt(_ i: Int) { load(i) }
+    func playAt(_ i: Int) { load(i, manual: true) }
 
     private func trackEnded() {
         if repeatMode == 2 { load(index); return }
@@ -331,10 +361,10 @@ final class MusicPlayer: ObservableObject {
         base = songs
         if shuffle {
             queue = [songs[start]] + songs.enumerated().filter { $0.offset != start }.map(\.element).shuffled()
-            load(0)
+            load(0, manual: true)
         } else {
             queue = songs
-            load(start)
+            load(start, manual: true)
         }
     }
 

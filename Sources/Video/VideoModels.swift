@@ -345,6 +345,77 @@ struct PerVideoData: Codable {
     var subName: String?
     var subOffsetMs: Int64?
     var subSpeed: Double?
+    var introStartMs: Int64?
+    var introEndMs: Int64?
+}
+
+/// Reads show / episode / search names out of file names.
+enum VideoNaming {
+    private static func match(_ pattern: String, in s: String) -> [String]? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = s as NSString
+        guard let m = re.firstMatch(in: s, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+        var out: [String] = []
+        for i in 0..<m.numberOfRanges {
+            let r = m.range(at: i)
+            out.append(r.location == NSNotFound ? "" : ns.substring(with: r))
+        }
+        return out
+    }
+
+    private static func tidy(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: ".", with: " ").replacingOccurrences(of: "_", with: " ")
+        t = t.replacingOccurrences(of: "[", with: " ").replacingOccurrences(of: "]", with: " ")
+        t = t.replacingOccurrences(of: "(", with: " ").replacingOccurrences(of: ")", with: " ")
+        while t.contains("  ") { t = t.replacingOccurrences(of: "  ", with: " ") }
+        return t.trimmingCharacters(in: CharacterSet(charactersIn: " -"))
+    }
+
+    private static func stripExt(_ title: String) -> String {
+        let u = title as NSString
+        let e = u.pathExtension.lowercased()
+        let known = ["mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp"]
+        return known.contains(e) ? u.deletingPathExtension : title
+    }
+
+    /// "Show Name S01E02 1080p.mkv" → ("show name", 1, 2). nil when the name has no episode marker.
+    static func episode(_ title: String) -> (show: String, season: Int, episode: Int)? {
+        let base = stripExt(title)
+        guard let g = match("^(.*?)[\\s._\\-\\[\\(]*(?:s(\\d{1,2})[\\s._\\-]*e(\\d{1,3})|(?<!\\d)(\\d{1,2})x(\\d{2,3})(?!\\d))", in: base), g.count >= 6 else { return nil }
+        let show = tidy(g[1]).lowercased()
+        if show.isEmpty { return nil }
+        let s = Int(g[2]) ?? Int(g[4]) ?? 1
+        let e = Int(g[3]) ?? Int(g[5]) ?? 0
+        return (show, s, e)
+    }
+
+    /// A good web search for this file name.
+    static func searchName(_ title: String) -> String {
+        if let ep = episode(title) { return ep.show.capitalized }
+        var base = tidy(stripExt(title))
+        if let g = match("^(.*?)\\s(?:19|20)\\d{2}(?:\\s|$)", in: base), g.count > 1, !g[1].isEmpty { base = g[1] }
+        else if let g = match("^(.*?)\\s(?:480p|576p|720p|1080p|2160p|4k|bluray|brrip|webrip|web-dl|hdrip|dvdrip|x264|x265|hevc)", in: base), g.count > 1, !g[1].isEmpty { base = g[1] }
+        return base
+    }
+}
+
+/// Intro window remembered per show, so the next episode gets the button too.
+enum IntroStore {
+    private static let key = "video_intro_show"
+    static func get(_ show: String) -> (Int64, Int64)? {
+        guard let d = UserDefaults.standard.dictionary(forKey: key), let a = d[show] as? [Int], a.count == 2, a[1] > a[0] else { return nil }
+        return (Int64(a[0]), Int64(a[1]))
+    }
+    static func set(_ show: String, _ s: Int64, _ e: Int64) {
+        var d: [String: Any] = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        d[show] = [Int(s), Int(e)]
+        UserDefaults.standard.set(d, forKey: key)
+    }
+    static func remove(_ show: String) {
+        var d: [String: Any] = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        d.removeValue(forKey: show)
+        UserDefaults.standard.set(d, forKey: key)
+    }
 }
 
 enum PerVideo {

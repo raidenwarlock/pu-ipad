@@ -70,6 +70,7 @@ final class FilesNav: ObservableObject {
     @Published var more: [String]?
     @Published var showSort = false
     @Published var showDrawer = false
+    @Published var selecting = false
     @Published var showVault = false
     @Published var pickFolder = false
     @Published var askDelete: [String]?
@@ -79,7 +80,7 @@ final class FilesNav: ObservableObject {
     @Published var nameText = ""
 
     func tap(_ f: FsItem, in list: [FsItem], _ m: FilesModel) {
-        if !m.selection.isEmpty { m.toggle(f.path); return }
+        if selecting || !m.selection.isEmpty { m.toggle(f.path); return }
         if f.isDir { m.open(f.path); return }
         switch FsRules.kind(f.name) {
         case 1, 2:
@@ -111,8 +112,18 @@ struct FilesRootView: View {
 
     var body: some View {
         core
-            .fullScreenCover(item: $nav.preview) { f in FilesPreviewCard(item: f).environmentObject(m).environmentObject(nav) }
-            .fullScreenCover(isPresented: $nav.showPhotos) { FilesPhotoPager().environmentObject(m).environmentObject(nav) }
+            // the picture / video pop-up floats over the page itself, so the page shows through the glass
+            .overlay {
+                ZStack {
+                    if let f = nav.preview {
+                        FilesPreviewCard(item: f).environmentObject(m).environmentObject(nav).transition(.opacity).zIndex(1)
+                    } else if nav.showPhotos {
+                        FilesPhotoPager().environmentObject(m).environmentObject(nav).transition(.opacity).zIndex(2)
+                    }
+                }
+                .animation(.easeOut(duration: 0.2), value: nav.preview?.path)
+                .animation(.easeOut(duration: 0.2), value: nav.showPhotos)
+            }
             .fullScreenCover(item: quickBinding) { q in FilesQuickLook(url: q.url) }
             .fullScreenCover(item: videoBinding) { v in FilesVideoScreen(url: v.url) }
             .fullScreenCover(isPresented: $nav.showVault) { VaultHost().environmentObject(m).environmentObject(nav) }
@@ -718,27 +729,138 @@ struct BrowseTab: View {
             })
     }
 
+    @AppStorage("files_browse_grid") private var grid = true
+    @State private var fwd: [String] = []
+    @State private var viaForward = false
+
+    private var folderName: String {
+        if m.cwd.isEmpty { return "Locations" }
+        return m.crumbs.last?.name ?? (m.cwd as NSString).lastPathComponent
+    }
+
+    private func goBack() {
+        let from = m.cwd
+        if from.isEmpty { return }
+        if m.up() { fwd.append(from) }
+    }
+
+    private func goForward() {
+        guard let p = fwd.popLast() else { return }
+        viaForward = true
+        m.open(p)
+    }
+
     private var content: some View {
         VStack(spacing: 0) {
-            crumbBar
+            iosHeader
             FilesPullScroll {
-                LazyVStack(spacing: 0) {
-                    if m.cwd.isEmpty { placesList }
-                    else if m.loading { ProgressView().tint(.white).padding(.top, 40) }
-                    else if let e = m.error {
+                VStack(spacing: 0) {
+                    if m.cwd.isEmpty {
+                        placesGrid
+                    } else if m.loading {
+                        ProgressView().tint(.white).padding(.top, 40)
+                    } else if let e = m.error {
                         VStack(spacing: 12) {
                             Image(systemName: "lock.fill").font(.system(size: 28)).foregroundStyle(FC.amber)
                             Text(e).font(.system(size: 14)).foregroundStyle(FC.sub).multilineTextAlignment(.center)
                         }.padding(30)
                     } else if m.items.isEmpty {
                         Text("This folder is empty").font(.system(size: 14)).foregroundStyle(FC.sub).padding(40)
+                    } else if grid {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 118, maximum: 170), spacing: 10)], spacing: 14) {
+                            ForEach(m.items) { f in FsTile(item: f, list: m.items) }
+                        }
+                        .padding(.horizontal, 16).padding(.top, 14)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(m.items.enumerated()), id: \.element.id) { i, f in FsRow(item: f, list: m.items, index: i) }
+                        }
                     }
-                    ForEach(Array(m.items.enumerated()), id: \.element.id) { i, f in FsRow(item: f, list: m.items, index: i) }
                     Spacer(minLength: 90)
                 }
                 .frame(maxWidth: .infinity)
             }
         }
+        .onChange(of: m.cwd) { _, _ in
+            if viaForward { viaForward = false } else { fwd.removeAll() }
+        }
+    }
+
+    // the same header as the system Files app: back / forward, the folder's name, Select, new folder, grid or list, search
+    private var iosHeader: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                hdrBtn("chevron.left", on: !m.cwd.isEmpty) { goBack() }
+                hdrBtn("chevron.right", on: !fwd.isEmpty) { goForward() }
+            }
+            .background(Color.white.opacity(0.12), in: Capsule())
+            Text(folderName).font(.system(size: 20, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+            Spacer(minLength: 8)
+            Button {
+                if nav.selecting || !m.selection.isEmpty { nav.selecting = false; m.selection.removeAll() } else { nav.selecting = true }
+            } label: {
+                Text(nav.selecting || !m.selection.isEmpty ? "Done" : "Select")
+                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 16).frame(height: 40)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain).disabled(m.cwd.isEmpty).opacity(m.cwd.isEmpty ? 0.4 : 1)
+            HStack(spacing: 0) {
+                hdrBtn("folder.badge.plus", on: !m.cwd.isEmpty) { nav.askNewFolder() }
+                hdrBtn(grid ? "list.bullet" : "square.grid.2x2", on: true) { grid.toggle() }
+            }
+            .background(Color.white.opacity(0.12), in: Capsule())
+            Button { m.beginSearch() } label: {
+                Image(systemName: "magnifyingglass").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                    .frame(width: 40, height: 40).background(Color.white.opacity(0.12), in: Circle())
+            }
+            .buttonStyle(.plain)
+            Menu {
+                Button { nav.showSort = true } label: { Label("Sort by", systemImage: "arrow.up.arrow.down") }
+                Button { m.showHidden.toggle() } label: { Label(m.showHidden ? "Don't show hidden files" : "Show hidden files", systemImage: m.showHidden ? "eye.slash" : "eye") }
+                Button { m.refreshAll() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 16, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 40, height: 40).background(Color.white.opacity(0.12), in: Circle())
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(FC.bg)
+    }
+
+    private func hdrBtn(_ sf: String, on: Bool, _ a: @escaping () -> Void) -> some View {
+        Button(action: a) {
+            Image(systemName: sf).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: 42, height: 40).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(!on).opacity(on ? 1 : 0.35)
+    }
+
+    private var placesGrid: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 118, maximum: 170), spacing: 10)], spacing: 14) {
+            ForEach(m.locations) { l in
+                Button { m.open(l.path) } label: {
+                    VStack(spacing: 6) {
+                        FsFolderIcon(size: 104).frame(height: 104)
+                        Text(l.name).font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(2).multilineTextAlignment(.center)
+                        Text(l.removable ? "Added folder" : "On this iPad").font(.system(size: 11)).foregroundStyle(FC.sub)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 8).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            Button { nav.pickFolder = true } label: {
+                VStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 14).strokeBorder(FC.blue, style: StrokeStyle(lineWidth: 1.5, dash: [6]))
+                        .frame(width: 96, height: 80)
+                        .overlay(Image(systemName: "plus").font(.system(size: 26)).foregroundStyle(FC.blue))
+                        .frame(height: 104)
+                    Text("Add a folder").font(.system(size: 13, weight: .medium)).foregroundStyle(FC.blue)
+                    Text("iCloud, USB, other apps").font(.system(size: 11)).foregroundStyle(FC.sub)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 8).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16).padding(.top, 14)
     }
 
     @ViewBuilder private var placesList: some View {
@@ -801,6 +923,84 @@ struct BrowseTab: View {
         Button { if path.isEmpty { m.cwd = ""; m.reload() } else { m.open(path) } } label: {
             Text(t).font(.system(size: 15, weight: .semibold)).foregroundStyle(last ? .white : FC.sub).padding(.horizontal, 6).padding(.vertical, 8).lineLimit(1)
         }.buttonStyle(.plain)
+    }
+}
+
+// MARK: - Files-app style tiles
+
+struct FsFolderIcon: View {
+    let size: CGFloat
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            RoundedRectangle(cornerRadius: size * 0.07, style: .continuous)
+                .fill(fcol(0x2E8FD9)).frame(width: size * 0.42, height: size * 0.22)
+                .offset(y: -size * 0.66)
+            RoundedRectangle(cornerRadius: size * 0.1, style: .continuous)
+                .fill(LinearGradient(colors: [fcol(0x3AA3EA), fcol(0x2A86D2)], startPoint: .top, endPoint: .bottom))
+                .frame(width: size, height: size * 0.72)
+            RoundedRectangle(cornerRadius: size * 0.1, style: .continuous)
+                .fill(LinearGradient(colors: [fcol(0x8EDBFF), fcol(0x57BDF6)], startPoint: .top, endPoint: .bottom))
+                .frame(width: size, height: size * 0.58)
+        }
+        .frame(width: size, height: size * 0.88, alignment: .bottomLeading)
+    }
+}
+
+struct FsTile: View {
+    @EnvironmentObject var m: FilesModel
+    @EnvironmentObject var nav: FilesNav
+    let item: FsItem
+    let list: [FsItem]
+    @State private var count: Int?
+
+    var body: some View {
+        let sel = m.selection.contains(item.path)
+        let selecting = nav.selecting || !m.selection.isEmpty
+        VStack(spacing: 6) {
+            ZStack {
+                if item.isDir {
+                    FsFolderIcon(size: 104)
+                } else {
+                    FsThumb(item: item, size: 96).frame(width: 96, height: 96)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(alignment: .bottomTrailing) {
+                            if FsRules.kind(item.name) == 2 {
+                                Image(systemName: "play.fill").font(.system(size: 10)).foregroundStyle(.white).padding(4)
+                                    .background(.black.opacity(0.55), in: Circle()).padding(4)
+                            }
+                        }
+                }
+            }
+            .frame(height: 104)
+            .overlay(alignment: .topTrailing) {
+                if selecting {
+                    Image(systemName: sel ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 22)).foregroundStyle(sel ? fcol(0x2F80FF) : .white)
+                        .background(Circle().fill(Color.black.opacity(0.25)))
+                        .padding(2)
+                }
+            }
+            Text(item.name).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                .lineLimit(2).multilineTextAlignment(.center).truncationMode(.middle)
+            Text(sub).font(.system(size: 11)).foregroundStyle(FC.sub).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(sel ? fcol(0x2F80FF).opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+        .contentShape(Rectangle())
+        .onTapGesture { nav.tap(item, in: list, m) }
+        .onLongPressGesture(minimumDuration: 0.4) { UIImpactFeedbackGenerator(style: .medium).impactOccurred(); m.toggle(item.path) }
+        .task(id: item.path) {
+            guard item.isDir else { return }
+            if let c = Fs.peekCount(item.path) { count = c; return }
+            let p = item.path
+            count = await Task.detached(priority: .utility) { Fs.count(p) }.value
+        }
+    }
+
+    private var sub: String {
+        if item.isDir { return count.map { "\($0) item\($0 == 1 ? "" : "s")" } ?? "" }
+        return fsSize(item.size)
     }
 }
 

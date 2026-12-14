@@ -173,7 +173,6 @@ final class PlayerModel: ObservableObject {
     // playlist
     private var items: [PlayItem] = []
     private var index = 0
-    var currentIndex: Int { index }
     private var generation = 0
     private var itemKey = ""
     private var started = false
@@ -771,6 +770,17 @@ final class PlayerModel: ObservableObject {
                     return
                 }
             }
+            // nothing in the file: ask the internet once per video
+            guard IntroOnline.enabled, gen == self.generation, PerVideo.get(item.key).introTried != true else { return }
+            let t: String = item.title
+            let dur: Int64 = max(self.itemDurationMs(), self.dur)
+            let found: (Int64, Int64)? = await IntroOnline.find(title: t, durationMs: dur)
+            if gen != self.generation { return }
+            PerVideo.update(item.key) { d in
+                d.introTried = true
+                if let f = found { d.introStartMs = f.0; d.introEndMs = f.1 }
+            }
+            if let f = found { self.introStart = f.0; self.introEnd = f.1 }
         }
     }
 
@@ -1706,7 +1716,7 @@ struct VideoPlayerScreen: View {
                 if !Task.isCancelled { model.hud = false }
             }
         }
-        .task(id: "\(model.introStart ?? -1)|\(model.introEnd ?? -1)|\(model.currentIndex)") {
+        .task(id: "\(model.introStart ?? -1)|\(model.introEnd ?? -1)|\(model.index)") {
             guard let s = model.introStart, let e = model.introEnd else { model.introActive = false; return }
             while !Task.isCancelled {
                 let p: Int64 = model.currentMs()

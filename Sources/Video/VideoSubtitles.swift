@@ -338,6 +338,10 @@ struct TrackPanel: View {
                 Text("Play to where the intro begins and tap “Intro starts here”. It’s remembered for every episode of the show.")
                     .font(.system(size: 14)).foregroundStyle(panelDim)
             }
+            Toggle(isOn: Binding(get: { IntroOnline.enabled }, set: { IntroOnline.enabled = $0 })) {
+                Text("Find intros online automatically").font(.system(size: 15)).foregroundStyle(.white)
+            }
+            .tint(panelAcc)
             HStack(spacing: 8) {
                 IntroPill(label: "Intro starts here", enabled: true) { model.markIntroStart() }
                 IntroPill(label: "Intro ends here", enabled: model.introStart != nil) { model.markIntroEnd() }

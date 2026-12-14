@@ -72,14 +72,16 @@ final class SubSearchModel: ObservableObject {
     @Published var busy = false
     @Published var message: String? = nil
     @Published var workingOn: UUID? = nil
-    let season: Int?
-    let episode: Int?
+    @Published var seasonText: String
+    @Published var episodeText: String
+    var season: Int? { Int(seasonText.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? $0 : nil } }
+    var episode: Int? { Int(episodeText.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? $0 : nil } }
 
     init(title: String) {
         query = VideoNaming.searchName(title)
         let ep = VideoNaming.episode(title)
-        season = ep?.season
-        episode = (ep?.episode ?? 0) > 0 ? ep?.episode : nil
+        seasonText = ep == nil ? "" : String(ep?.season ?? 1)
+        episodeText = (ep?.episode ?? 0) > 0 ? String(ep?.episode ?? 0) : ""
         lang = UserDefaults.standard.string(forKey: SubSearchModel.langName) ?? "EN"
         apiKey = UserDefaults.standard.string(forKey: SubSearchModel.keyName) ?? ""
     }
@@ -273,10 +275,14 @@ struct SubSearchSheet: View {
                         Picker("Language", selection: Binding(get: { s.lang }, set: { s.setLang($0) })) {
                             ForEach(SubSearchModel.languages, id: \.code) { l in Text(l.name).tag(l.code) }
                         }
-                        if let sn = s.season {
-                            Text("Looking for season \(sn)" + (s.episode != nil ? ", episode \(s.episode ?? 0)" : ""))
-                                .font(.system(size: 14)).foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            Text("Series?").font(.system(size: 15)).foregroundStyle(.secondary)
+                            TextField("Season", text: $s.seasonText).keyboardType(.numberPad).frame(maxWidth: 90)
+                            TextField("Episode", text: $s.episodeText).keyboardType(.numberPad).frame(maxWidth: 90)
+                            Spacer()
                         }
+                        Text("Type any name you like. Leave season empty for a movie.")
+                            .font(.system(size: 13)).foregroundStyle(.secondary)
                         Button { Task { await s.search() } } label: {
                             HStack {
                                 Text("Search")
@@ -337,5 +343,73 @@ struct SubSearchSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - intro times from the internet (TheIntroDB)
+
+enum IntroOnline {
+    static let prefKey = "video_intro_online"
+    static var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: prefKey) == nil ? true : UserDefaults.standard.bool(forKey: prefKey) }
+        set { UserDefaults.standard.set(newValue, forKey: prefKey) }
+    }
+
+    private static func num(_ v: Any?) -> Int64? {
+        if let n = v as? NSNumber { return n.int64Value }
+        return nil
+    }
+
+    /// The film or show's IMDb id, found by name.
+    private static func imdbId(name: String, series: Bool) async -> String? {
+        let q: String = name.lowercased().trimmingCharacters(in: .whitespaces)
+        guard let first = q.first, first.isLetter || first.isNumber,
+              let enc = q.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://v3.sg.media-imdb.com/suggestion/\(first)/\(enc).json") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["d"] as? [[String: Any]] else { return nil }
+        for e in list {
+            guard let id = e["id"] as? String, id.hasPrefix("tt") else { continue }
+            let kind: String = (e["qid"] as? String) ?? ""
+            let isSeries: Bool = kind.hasPrefix("tv") && kind != "tvMovie" && kind != "tvSpecial"
+            if isSeries == series { return id }
+        }
+        return nil
+    }
+
+    /// (start, end) of the intro in ms, or nil when nobody has marked it.
+    static func find(title: String, durationMs: Int64) async -> (Int64, Int64)? {
+        let ep = VideoNaming.episode(title)
+        let name: String = VideoNaming.searchName(title)
+        if name.count < 2 { return nil }
+        guard let imdb = await imdbId(name: name, series: ep != nil) else { return nil }
+        var comps = URLComponents(string: "https://api.theintrodb.org/v4/media")
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "imdbId", value: imdb),
+            URLQueryItem(name: "imdb_id", value: imdb),
+        ]
+        if let e = ep {
+            items.append(URLQueryItem(name: "season", value: String(e.season)))
+            items.append(URLQueryItem(name: "episode", value: String(e.episode)))
+        } else if durationMs > 0 {
+            items.append(URLQueryItem(name: "durationMs", value: String(durationMs)))
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let intros = obj["intro"] as? [[String: Any]] else { return nil }
+        for seg in intros {
+            let s: Int64 = num(seg["start_ms"]) ?? num(seg["startMs"]) ?? 0
+            guard let e = num(seg["end_ms"]) ?? num(seg["endMs"]), e > s else { continue }
+            return (s, e)
+        }
+        return nil
     }
 }

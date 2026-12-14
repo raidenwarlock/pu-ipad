@@ -54,8 +54,8 @@ struct PUApp: App {
 
         // Music and Video open in their own windows, like the separate screens on Android. The player, library and
         // settings are the same objects in every window, so music keeps playing whichever window is in front.
-        WindowGroup("Music", id: "music") {
-            SceneHost(title: "Music") { close in MusicRootView(close: close) }
+        WindowGroup("Music", id: "music", for: String.self) { $token in
+            SceneHost(title: "Music", token: token) { close in MusicRootView(close: close) }
                 .onOpenURL { WidgetRoute.post($0) }
                 .environmentObject(musicLib)
                 .environmentObject(musicPlayer)
@@ -63,20 +63,20 @@ struct PUApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.emerald)
         }
-        WindowGroup("Video", id: "video") {
-            SceneHost(title: "Video") { close in VideoRootView(close: close) }
+        WindowGroup("Video", id: "video", for: String.self) { $token in
+            SceneHost(title: "Video", token: token) { close in VideoRootView(close: close) }
                 .onOpenURL { WidgetRoute.post($0) }
                 .preferredColorScheme(.dark)
                 .tint(Theme.emerald)
         }
-        WindowGroup("Torrent", id: "torrent") {
-            SceneHost(title: "Torrent") { close in TorrentRootView(close: close) }
+        WindowGroup("Torrent", id: "torrent", for: String.self) { $token in
+            SceneHost(title: "Torrent", token: token) { close in TorrentRootView(close: close) }
                 .onOpenURL { WidgetRoute.post($0) }
                 .preferredColorScheme(TT.systemScheme)
                 .tint(TT.accent)
         }
-        WindowGroup("Files", id: "files") {
-            SceneHost(title: "Files") { close in FilesRootView(close: close) }
+        WindowGroup("Files", id: "files", for: String.self) { $token in
+            SceneHost(title: "Files", token: token) { close in FilesRootView(close: close) }
                 .onOpenURL { WidgetRoute.post($0) }
                 .preferredColorScheme(.dark)
                 .tint(FC.blue)
@@ -104,24 +104,42 @@ private struct WindowGrabber: UIViewRepresentable {
 /// Windows the user just asked for. A Music or Video window that is NOT on this list was restored by iPadOS from the
 /// previous run (even after the app was swiped away), so it is closed again and the app opens on its home page.
 enum AppWindows {
-    @MainActor static var pending: [String: Int] = [:]
+    /// Windows this run asked for. A window restored from an earlier run isn't in here, so it is closed.
+    @MainActor static var valid: Set<String> = []
+    /// True when the page was opened from a widget or a link, so closing it leaves the app instead of going to its home page.
+    @MainActor static var fromWidget: [String: Bool] = [:]
+    @MainActor static var lastOpen: [String: Date] = [:]
 }
 
 /// Goes back to the app's main window first, then closes this one (closing the front window alone dropped to the home screen).
 @MainActor func closeAppWindow(_ s: UIWindowScene) {
-    let main = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        .first { $0 !== s && $0.title != "Music" && $0.title != "Video" && $0.title != "Torrent" && $0.title != "Files" }
-    if let main {
-        UIApplication.shared.requestSceneSessionActivation(main.session, userActivity: nil, options: nil, errorHandler: nil)
+    let titles: Set<String> = ["Music", "Video", "Torrent", "Files"]
+    let fromWidget: Bool = AppWindows.fromWidget[s.title ?? ""] ?? false
+    func main() -> UIWindowScene? {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0 !== s && !titles.contains($0.title ?? "") }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-        UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil, errorHandler: nil)
+    func destroy() { UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil, errorHandler: nil) }
+    // Opened from a widget: closing leaves the app, like any other app opened from a widget.
+    guard !fromWidget, let m = main() else { destroy(); return }
+    // Opened from inside the app: show the app's own window first and only close this one once it is really in front.
+    UIApplication.shared.requestSceneSessionActivation(m.session, userActivity: nil, options: nil, errorHandler: nil)
+    var tries = 0
+    func wait() {
+        tries += 1
+        if m.activationState == .foregroundActive || tries > 20 { destroy(); return }
+        if tries % 4 == 0 {
+            UIApplication.shared.requestSceneSessionActivation(m.session, userActivity: nil, options: nil, errorHandler: nil)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { wait() }
     }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { wait() }
 }
 
 /// Hosts one page (Music, Video …) as the content of its own window; `close` closes that window.
 struct SceneHost<Content: View>: View {
     let title: String
+    let token: String?
     let build: (@escaping () -> Void) -> Content
     @State private var scene: UIWindowScene?
     @State private var checked = false
@@ -131,26 +149,33 @@ struct SceneHost<Content: View>: View {
             .background(WindowGrabber { s in
                 scene = s
                 guard let s else { return }
-                s.title = title
-                if !checked {
+                if let t = token, AppWindows.valid.contains(t) {
+                    s.title = title
+                } else if !checked {
+                    // restored from an earlier run (or not asked for): close it so the app starts on its own page
                     checked = true
-                    if AppWindows.pending[title, default: 0] > 0 { AppWindows.pending[title, default: 0] -= 1 }
-                    else { UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil, errorHandler: nil) }
+                    s.title = ""
+                    UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil, errorHandler: nil)
                 }
             })
     }
 }
 
 /// Brings the window to the front if it is already open, otherwise opens a new one.
-@MainActor func openAppWindow(_ id: String, title: String, _ open: OpenWindowAction) {
+@MainActor func openAppWindow(_ id: String, title: String, _ open: OpenWindowAction, fromWidget: Bool = false) {
     func scene() -> UIWindowScene? {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.title == title }
     }
+    AppWindows.fromWidget[title] = fromWidget
     if let existing = scene() {
         UIApplication.shared.requestSceneSessionActivation(existing.session, userActivity: nil, options: nil, errorHandler: nil)
+    } else if let t = AppWindows.lastOpen[title], Date().timeIntervalSince(t) < 1.5 {
+        // the same link reached several windows: one window is enough
     } else {
-        AppWindows.pending[title, default: 0] += 1
-        open(id: id)
+        AppWindows.lastOpen[title] = Date()
+        let tok: String = UUID().uuidString
+        AppWindows.valid.insert(tok)
+        open(id: id, value: tok)
     }
     // A widget tap wakes whichever window iPadOS picks (often the main one or the last one you used) a moment later,
     // which would cover the page that was asked for. Bring it to the front again once that settles.
@@ -239,10 +264,10 @@ struct RootView: View {
         if url.scheme?.lowercased() == WidgetBridge.scheme {
             let page = url.lastPathComponent.lowercased()
             switch page {
-            case "music": openAppWindow("music", title: "Music", openWindow)
-            case "video": openAppWindow("video", title: "Video", openWindow)
-            case "torrent": openAppWindow("torrent", title: "Torrent", openWindow)
-            case "files": openAppWindow("files", title: "Files", openWindow)
+            case "music": openAppWindow("music", title: "Music", openWindow, fromWidget: true)
+            case "video": openAppWindow("video", title: "Video", openWindow, fromWidget: true)
+            case "torrent": openAppWindow("torrent", title: "Torrent", openWindow, fromWidget: true)
+            case "files": openAppWindow("files", title: "Files", openWindow, fromWidget: true)
             default:
                 switch page {
                 case "hub": selection = .hub
@@ -258,14 +283,21 @@ struct RootView: View {
         }
         guard url.scheme?.lowercased() == "magnet" || url.isFileURL else { return }
         TorrentEngine.shared.pendingURL = url
-        openAppWindow("torrent", title: "Torrent", openWindow)
+        openAppWindow("torrent", title: "Torrent", openWindow, fromWidget: true)
         NotificationCenter.default.post(name: .torrentPending, object: nil)
     }
 }
 
 /// Every window passes links here, and the main window (the only one that listens) opens the right page.
 enum WidgetRoute {
-    static func post(_ url: URL) { NotificationCenter.default.post(name: .puRoute, object: url) }
+    private static var last: (String, Date)? = nil
+    static func post(_ url: URL) {
+        // a tap can reach several windows at once; handle it only once
+        let k: String = url.absoluteString
+        if let l = last, l.0 == k, Date().timeIntervalSince(l.1) < 1.2 { return }
+        last = (k, Date())
+        NotificationCenter.default.post(name: .puRoute, object: url)
+    }
     @MainActor static func showMainWindow() {
         let titles: Set<String> = ["Music", "Video", "Torrent", "Files"]
         if let main = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { !titles.contains($0.title ?? "") }) {

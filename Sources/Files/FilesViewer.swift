@@ -9,7 +9,7 @@ struct FilesPreviewCard: View {
     let item: FsItem
     @EnvironmentObject var m: FilesModel
     @EnvironmentObject var nav: FilesNav
-    @Environment(\.dismiss) private var dismiss
+    private func dismiss() { withAnimation(.easeOut(duration: 0.2)) { nav.preview = nil } }
     @State private var img: UIImage?
     @State private var drag: CGSize = .zero
     @State private var share: [URL]?
@@ -20,7 +20,11 @@ struct FilesPreviewCard: View {
     var body: some View {
         let k = FsRules.kind(item.name)
         ZStack {
-            Color.black.opacity(0.96).ignoresSafeArea().onTapGesture { dismiss() }
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(colors: [Color.white.opacity(0.10), Color.black.opacity(0.22)], startPoint: .top, endPoint: .bottom)
+            }
+            .ignoresSafeArea().onTapGesture { dismiss() }
             VStack(spacing: 16) {
                 Spacer(minLength: 20)
                 ZStack {
@@ -33,7 +37,9 @@ struct FilesPreviewCard: View {
                 }
                 .frame(maxWidth: 640, maxHeight: 560)
                 .clipShape(RoundedRectangle(cornerRadius: 18))
-                .shadow(color: .black.opacity(0.6), radius: 18, y: 8)
+                .overlay(RoundedRectangle(cornerRadius: 18)
+                    .stroke(LinearGradient(colors: [Color.white.opacity(0.65), Color.white.opacity(0.08)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.2))
+                .shadow(color: .black.opacity(0.35), radius: 22, y: 10)
                 .onTapGesture { openFull() }
                 panel(k)
                 Spacer(minLength: 20)
@@ -78,8 +84,9 @@ struct FilesPreviewCard: View {
         }
         .padding(18).frame(maxWidth: 640, alignment: .leading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.white.opacity(0.12), lineWidth: 1))
+        .background(LinearGradient(colors: [Color.white.opacity(0.16), Color.white.opacity(0.03)], startPoint: .top, endPoint: .bottom), in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20)
+            .stroke(LinearGradient(colors: [Color.white.opacity(0.5), Color.white.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
     }
 
     private func act(_ sf: String, _ t: String, tint: Color = .white, _ a: @escaping () -> Void) -> some View {
@@ -115,7 +122,7 @@ struct FilesPreviewCard: View {
 struct FilesPhotoPager: View {
     @EnvironmentObject var m: FilesModel
     @EnvironmentObject var nav: FilesNav
-    @Environment(\.dismiss) private var dismiss
+    private func dismiss() { withAnimation(.easeOut(duration: 0.2)) { nav.showPhotos = false } }
     @State private var index = 0
     @State private var chrome = true
     @State private var share: [URL]?
@@ -125,7 +132,7 @@ struct FilesPhotoPager: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Rectangle().fill(.regularMaterial).overlay(Color.black.opacity(0.4)).ignoresSafeArea()
             TabView(selection: $index) {
                 ForEach(Array(pages.enumerated()), id: \.element.id) { i, f in
                     FilesPhotoPage(item: f) { withAnimation(.easeOut(duration: 0.18)) { chrome.toggle() } }.tag(i)
@@ -143,7 +150,7 @@ struct FilesPhotoPager: View {
                         Spacer()
                     }
                     .foregroundStyle(.white).padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 10)
-                    .background(LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                    .background(LinearGradient(colors: [.black.opacity(0.35), .clear], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
                     Spacer()
                     HStack {
                         bar("square.and.arrow.up", "Share / Open with") { if let c = cur { share = [URL(fileURLWithPath: c.path)] } }
@@ -151,7 +158,7 @@ struct FilesPhotoPager: View {
                         bar("trash", "Delete", tint: FC.red) { askDelete = true }
                     }
                     .padding(.vertical, 12)
-                    .background(LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                    .background(LinearGradient(colors: [.clear, .black.opacity(0.4)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
                 }
                 .transition(.opacity)
             }

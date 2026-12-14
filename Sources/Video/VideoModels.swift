@@ -347,6 +347,7 @@ struct PerVideoData: Codable {
     var subSpeed: Double?
     var introStartMs: Int64?
     var introEndMs: Int64?
+    var introTried: Bool?
 }
 
 /// Reads show / episode / search names out of file names.

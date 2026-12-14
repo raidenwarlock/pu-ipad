@@ -179,6 +179,7 @@ final class PlayerModel: ObservableObject {
     private var finished = false
     private var ended = false
     private var accessURL: URL? = nil
+    var currentIndex: Int { index }
 
     // observers
     private var bag = Set<AnyCancellable>()
@@ -1705,7 +1706,7 @@ struct VideoPlayerScreen: View {
                 if !Task.isCancelled { model.hud = false }
             }
         }
-        .task(id: "\(model.introStart ?? -1)|\(model.introEnd ?? -1)|\(model.index)") {
+        .task(id: "\(model.introStart ?? -1)|\(model.introEnd ?? -1)|\(model.currentIndex)") {
             guard let s = model.introStart, let e = model.introEnd else { model.introActive = false; return }
             while !Task.isCancelled {
                 let p: Int64 = model.currentMs()

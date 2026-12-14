@@ -156,7 +156,7 @@ struct SettingsScreen: View {
     @State private var pickFolder = false
     @State private var newSource = ""
 
-    enum SettingSheet: String, Identifiable { case folders, about, lyrics; var id: String { rawValue } }
+    enum SettingSheet: String, Identifiable { case folders, about, lyrics, online; var id: String { rawValue } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -193,6 +193,7 @@ struct SettingsScreen: View {
                         }.labelsHidden()
                     }
                     tap("Lyrics sources") { sheet = .lyrics }
+                    tap("Online sources") { sheet = .online }
                     section("Covers")
                     row("Use my photos for songs without art") { Toggle("", isOn: $st.useInfinityPhotos).labelsHidden() }
                     if st.useInfinityPhotos {
@@ -228,6 +229,7 @@ struct SettingsScreen: View {
             case .folders: FoldersSheet()
             case .about: AboutSheet()
             case .lyrics: LyricSourcesSheet()
+            case .online: OnlineSourcesSheet()
             }
         }
         .fileImporter(isPresented: $pickFolder, allowedContentTypes: [.folder]) { r in
@@ -374,6 +376,15 @@ struct MusicDialogs: View {
                     text = ""
                 }
             }
+            .sheet(item: $ui.addToOnline) { song in AddToOnlinePlaylistSheet(song: song) }
+            .alert("New online playlist", isPresented: Binding(get: { ui.newOnlinePlaylistFor != nil }, set: { if !$0 { ui.newOnlinePlaylistFor = nil } })) {
+                TextField("Name", text: $text)
+                Button("Cancel", role: .cancel) { text = "" }
+                Button("Create") {
+                    if let n = st.createOnlinePlaylist(text), let s = ui.newOnlinePlaylistFor?.song { st.addToOnlinePlaylist(n, s); ui.toast("Added to \(n)") }
+                    text = ""
+                }
+            }
             .alert("Delete this song?", isPresented: Binding(get: { ui.deleteAsk != nil }, set: { if !$0 { ui.deleteAsk = nil } })) {
                 Button("Cancel", role: .cancel) {}
                 Button("Delete", role: .destructive) { if let s = ui.deleteAsk { deleteWithUndo(s) } }
@@ -388,6 +399,7 @@ struct MusicDialogs: View {
             } message: { Text("Only changes how the name is shown here. The file isn't touched.") }
             .onChange(of: ui.renameAsk) { _, s in if let s { text = s.title } }
             .onChange(of: ui.newPlaylistFor?.id) { _, _ in text = "" }
+            .onChange(of: ui.newOnlinePlaylistFor?.id) { _, _ in text = "" }
     }
 
     /// The song leaves the lists now; the file goes when the 5 seconds are up.

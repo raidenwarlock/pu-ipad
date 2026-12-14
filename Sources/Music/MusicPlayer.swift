@@ -65,7 +65,7 @@ final class MusicPlayer: ObservableObject {
             let type = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
             let opts = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map { AVAudioSession.InterruptionOptions(rawValue: $0) }
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !OnlinePlayer.shared.active else { return }
                 if type == .began { self.pause() }
                 else if type == .ended, opts?.contains(.shouldResume) == true { self.play() }
             }
@@ -213,6 +213,7 @@ final class MusicPlayer: ObservableObject {
             if failures < min(queue.count, 5) { next(); return }
             failures = 0; playing = false; return
         }
+        if autoplay { OnlinePlayer.shared.stop() }
         playing = autoplay
         schedule(at: t)
         if !autoplay { pausedPos = t; position = t }
@@ -260,6 +261,7 @@ final class MusicPlayer: ObservableObject {
     func play() {
         guard current != nil else { return }
         if file == nil { load(index, at: pausedPos); return }
+        OnlinePlayer.shared.stop()
         ensureSession()
         playing = true
         if !startEngine() { recover(); return }
@@ -432,6 +434,7 @@ final class MusicPlayer: ObservableObject {
     func stopAll() {
         generation += 1
         node.stop(); engine.stop()
+        OnlinePlayer.shared.stop()
         queue = []; base = []; index = 0; playing = false; position = 0; duration = 0; file = nil; pausedPos = 0
         setSleep(0)
         timer?.invalidate()
@@ -448,7 +451,7 @@ final class MusicPlayer: ObservableObject {
         sleepTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(minutes) * 60 * 1_000_000_000)
             guard !Task.isCancelled else { return }
-            self?.pause(); self?.sleepAt = nil
+            self?.pause(); OnlinePlayer.shared.pause(); self?.sleepAt = nil
         }
     }
 
@@ -500,7 +503,7 @@ final class MusicPlayer: ObservableObject {
     }
 
     private func updateNowPlaying() {
-        guard let s = current else { return }
+        guard !OnlinePlayer.shared.active, let s = current else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: s.title, MPMediaItemPropertyArtist: s.artist,
             MPMediaItemPropertyAlbumTitle: s.album, MPMediaItemPropertyPlaybackDuration: duration,
@@ -513,13 +516,13 @@ final class MusicPlayer: ObservableObject {
 
     private func setupRemote() {
         let c = MPRemoteCommandCenter.shared()
-        c.playCommand.addTarget { [weak self] _ in Task { @MainActor in self?.play() }; return .success }
-        c.pauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.pause() }; return .success }
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.toggle() }; return .success }
-        c.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.next() }; return .success }
-        c.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.prev() }; return .success }
+        c.playCommand.addTarget { [weak self] _ in Task { @MainActor in if OnlinePlayer.shared.active { OnlinePlayer.shared.resume() } else { self?.play() } }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in Task { @MainActor in if OnlinePlayer.shared.active { OnlinePlayer.shared.pause() } else { self?.pause() } }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in Task { @MainActor in if OnlinePlayer.shared.active { OnlinePlayer.shared.toggle() } else { self?.toggle() } }; return .success }
+        c.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in if OnlinePlayer.shared.active { OnlinePlayer.shared.next() } else { self?.next() } }; return .success }
+        c.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in if OnlinePlayer.shared.active { OnlinePlayer.shared.prev() } else { self?.prev() } }; return .success }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in
-            if let e = e as? MPChangePlaybackPositionCommandEvent { let t = e.positionTime; Task { @MainActor in self?.seek(to: t) } }
+            if let e = e as? MPChangePlaybackPositionCommandEvent { let t = e.positionTime; Task { @MainActor in if OnlinePlayer.shared.active { OnlinePlayer.shared.seek(to: t) } else { self?.seek(to: t) } } }
             return .success
         }
     }

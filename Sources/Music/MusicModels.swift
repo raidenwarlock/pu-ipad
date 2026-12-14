@@ -59,6 +59,10 @@ final class MusicSettings: ObservableObject {
     @Published var excluded: Set<String> { didSet { d.set(Array(excluded), forKey: key("excluded")) } }
     @Published var lyricSources: [String] { didSet { d.set(lyricSources, forKey: key("lyric_sources")) } }
     @Published var playlists: [String: [Int64]] { didSet { savePlaylists() } }
+    // online music (More tab)
+    @Published var onlineSources: [String] { didSet { d.set(onlineSources, forKey: key("online_sources")) } }
+    @Published var onlineRecent: [OnlineSong] { didSet { saveJSON(onlineRecent, "online_recent") } }
+    @Published var onlinePlaylists: [String: [OnlineSong]] { didSet { saveJSON(onlinePlaylists, "online_playlists") } }
     @Published var songsGrid: Bool { didSet { d.set(songsGrid, forKey: key("songs_grid")) } }       // Songs tab: grid or list
     @Published var sinsFound: Bool { didSet { d.set(sinsFound, forKey: "sins_found") } }
     @Published var hubSins: Bool { didSet { d.set(hubSins, forKey: "hub_sins") } }
@@ -78,6 +82,9 @@ final class MusicSettings: ObservableObject {
         infinityFolders = (d.array(forKey: "music_inf_folders") as? [Data]) ?? []
         excluded = Set((d.array(forKey: "music_excluded") as? [String]) ?? [])
         lyricSources = (d.array(forKey: "music_lyric_sources") as? [String]) ?? []
+        onlineSources = (d.array(forKey: "music_online_sources") as? [String]) ?? []
+        onlineRecent = d.data(forKey: "music_online_recent").flatMap { try? JSONDecoder().decode([OnlineSong].self, from: $0) } ?? []
+        onlinePlaylists = d.data(forKey: "music_online_playlists").flatMap { try? JSONDecoder().decode([String: [OnlineSong]].self, from: $0) } ?? [:]
         songsGrid = d.bool(forKey: "music_songs_grid")
         sinsFound = d.bool(forKey: "sins_found")
         hubSins = d.bool(forKey: "hub_sins")
@@ -95,6 +102,29 @@ final class MusicSettings: ObservableObject {
     private func savePlaylists() {
         if let data = try? JSONEncoder().encode(playlists) { d.set(data, forKey: "music_playlists") }
     }
+
+    private func saveJSON<T: Encodable>(_ v: T, _ k: String) {
+        if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: key(k)) }
+    }
+    func addOnlineSource(_ url: String) {
+        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !u.isEmpty && !onlineSources.contains(u) { onlineSources.append(u) }
+    }
+    func pushRecent(_ s: OnlineSong) { onlineRecent = Array(([s] + onlineRecent.filter { $0.id != s.id }).prefix(30)) }
+    func clearRecent() { onlineRecent = [] }
+    @discardableResult
+    func createOnlinePlaylist(_ name: String) -> String? {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.isEmpty { return nil }
+        if onlinePlaylists[n] == nil { onlinePlaylists[n] = [] }
+        return n
+    }
+    func deleteOnlinePlaylist(_ name: String) { onlinePlaylists[name] = nil }
+    func addToOnlinePlaylist(_ name: String, _ song: OnlineSong) {
+        let cur = onlinePlaylists[name] ?? []
+        if !cur.contains(song) { onlinePlaylists[name] = cur + [song] }
+    }
+    func removeFromOnlinePlaylist(_ name: String, _ id: String) { onlinePlaylists[name] = (onlinePlaylists[name] ?? []).filter { $0.id != id } }
 
     @discardableResult
     func createPlaylist(_ name: String) -> String? {

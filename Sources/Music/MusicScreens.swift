@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 enum MusicScreen: Hashable {
     case main, now, queue, search, eq, settings
-    case detail(kind: Int, key: String)     // kind 0 artist, 1 folder, 2 playlist
+    case detail(kind: Int, key: String)     // kind 0 artist, 1 folder, 2 playlist, 3 online playlist
 }
 
 struct UndoItem { let id = UUID(); let label: String; let undo: () -> Void; let commit: () -> Void }
@@ -17,6 +17,11 @@ final class MusicUI: ObservableObject {
     @Published var sleepDlg = false
     @Published var addTo: Song?
     @Published var newPlaylistFor: NewPlaylist?
+    @Published var addToOnline: OnlineSong?
+    @Published var newOnlinePlaylistFor: NewOnlinePlaylist?
+    /// Keeps the More tab's search while you visit other screens.
+    var onlineCache: (q: String, results: [OnlineSong], searched: Bool, filter: String) = ("", [], false, "all")
+    struct NewOnlinePlaylist: Identifiable { let id = UUID(); let song: OnlineSong? }
     @Published var deleteAsk: Song?
     @Published var renameAsk: Song?
     @Published var addMusic = false
@@ -91,7 +96,8 @@ struct MusicRootView: View {
                 case .search: SearchScreen(songs: songs)
                 case .eq: EqualizerScreen()
                 case .settings: SettingsScreen(songs: songs)
-                case .detail(let kind, let key): DetailScreen(kind: kind, key: key, songs: songs)
+                case .detail(let kind, let key):
+                    if kind == 3 { OnlineDetailScreen(name: key) } else { DetailScreen(kind: kind, key: key, songs: songs) }
                 }
             }
             .id(ui.top)
@@ -104,9 +110,13 @@ struct MusicRootView: View {
         .background { ArtBackground(song: player.current) }
         .environmentObject(ui)
         .environmentObject(player.clock)
+        .environmentObject(OnlinePlayer.shared)
         .tint(st.accentColor)
         .preferredColorScheme(.dark)
-        .onAppear { rebuild(); lib.reload() }
+        .onAppear { OnlinePlayer.shared.bind(local: player, settings: st); rebuild(); lib.reload() }
+        .onReceive(OnlinePlayer.shared.$errorNote) { n in
+            if let n { ui.toast(n, color: .orange); OnlinePlayer.shared.errorNote = nil }
+        }
         .onChange(of: lib.songs) { _, _ in rebuild() }
         .onChange(of: player.errorNote) { _, n in
             if let n = n { ui.toast(n, color: .orange); player.errorNote = nil }
@@ -187,8 +197,8 @@ struct MainScreen: View {
     @State private var infSearch = false
     @State private var infFocus: InfinityFocus?
 
-    private var pages: [Int] { st.infinity ? [0, 4, 1, 2, 3] : [0, 1, 2, 3] }
-    private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞"]
+    private var pages: [Int] { st.infinity ? [0, 4, 1, 5, 2, 3] : [0, 1, 5, 2, 3] }
+    private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞", "MORE"]
     private var current: Int { pageId ?? startId }
     private var onInf: Bool { current == 4 && st.infinity }
     private var startId: Int { (st.startScreen == 4 && !st.infinity) ? 1 : st.startScreen }
@@ -300,16 +310,6 @@ struct MainScreen: View {
 
     private var pager: some View {
         GeometryReader { geo in
-            if songs.isEmpty && lib.scanned {
-                VStack(spacing: 14) {
-                    Image(systemName: "music.note.list").font(.system(size: 54)).foregroundStyle(.white.opacity(0.5))
-                    Text("No music yet").font(.title3.bold()).foregroundStyle(.white)
-                    Text("Tap Add music, or copy songs into Files › On My iPad › probably useless › Music, then tap Refresh.\nCheck Settings → Hide short clips / Choose folders if you expected songs.")
-                        .font(.footnote).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.6))
-                    Button("Add music or a folder…") { ui.addMusic = true }.buttonStyle(.borderedProminent)
-                }
-                .padding(32).frame(width: geo.size.width, height: geo.size.height)
-            } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 0) {
                         ForEach(pages, id: \.self) { id in
@@ -321,18 +321,30 @@ struct MainScreen: View {
                 .scrollTargetBehavior(.paging)
                 .scrollPosition(id: $pageId)
                 .scrollDisabled(onInf)       // ∞ uses left/right swipes itself; leave it via the tab row
-            }
         }
     }
 
+    private var noMusic: some View {
+                VStack(spacing: 14) {
+                    Image(systemName: "music.note.list").font(.system(size: 54)).foregroundStyle(.white.opacity(0.5))
+                    Text("No music yet").font(.title3.bold()).foregroundStyle(.white)
+                    Text("Tap Add music, or copy songs into Files › On My iPad › probably useless › Music, then tap Refresh.\nCheck Settings → Hide short clips / Choose folders if you expected songs.")
+                        .font(.footnote).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.6))
+                    Button("Add music or a folder…") { ui.addMusic = true }.buttonStyle(.borderedProminent)
+                }
+                .padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     @ViewBuilder private func page(_ id: Int) -> some View {
-        switch id {
+        if songs.isEmpty && lib.scanned && id != 0 && id != 5 { noMusic }
+        else { switch id {
+        case 5: MorePage()
         case 0: PlaylistsPage(songs: songs)
         case 1: SongList(list: sorted, stateKey: "songs")
         case 2: ArtistsPage(songs: songs)
         case 4: infinityPage
         default: FoldersPage(songs: songs)
-        }
+        } }
     }
 
     private var infinityPage: some View {
@@ -552,8 +564,23 @@ struct EmptyNote: View {
 struct MiniPlayer: View {
     @EnvironmentObject var player: MusicPlayer
     @EnvironmentObject var ui: MusicUI
+    @EnvironmentObject var online: OnlinePlayer
     var body: some View {
-        if let s = player.current {
+        if online.active, let s = online.current {
+            HStack {
+                OnlineThumb(url: s.artwork, size: 44)
+                RowText(title: s.title, sub: s.artist.isEmpty ? s.source : s.artist)
+                Spacer()
+                if online.loading { ProgressView().tint(.white) }
+                Button { online.prev() } label: { Image(systemName: "backward.fill").frame(width: 44, height: 44) }
+                Button { online.toggle() } label: { Image(systemName: online.playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44) }
+                Button { online.next() } label: { Image(systemName: "forward.fill").frame(width: 44, height: 44) }
+                Button { online.stop() } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }
+            }
+            .foregroundStyle(.white)
+            .padding(.leading, 16).padding(.trailing, 4).padding(.vertical, 6)
+            .background(Color.black.opacity(0.35))
+        } else if let s = player.current {
             HStack {
                 RowText(title: s.title, sub: s.artist)
                 Spacer()
@@ -678,33 +705,66 @@ struct PlaylistsPage: View {
     @EnvironmentObject var ui: MusicUI
 
     var body: some View {
+        GeometryReader { geo in
+            // side by side on a wide iPad, stacked in portrait or Split View
+            let layout = geo.size.width >= 700 ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) : AnyLayout(VStackLayout(spacing: 12))
+            ScrollView {
+                layout {
+                    offline
+                    online
+                }
+                .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 24)
+            }
+        }
+    }
+
+    private var offline: some View {
         let names = [FAVOURITES] + st.playlists.keys.filter { $0 != FAVOURITES }.sorted()
         let have = Set(songs.map(\.id))
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                Button { ui.newPlaylistFor = .init(song: nil) } label: {
-                    HStack(spacing: 16) { Image(systemName: "plus"); Text("New playlist").font(.system(size: 17)); Spacer() }
-                        .foregroundStyle(st.accentColor).padding(16)
-                }
-                ForEach(names, id: \.self) { n in
-                    let count = (st.playlists[n] ?? []).filter { have.contains($0) }.count
-                    HStack(spacing: 16) {
-                        Image(systemName: n == FAVOURITES ? "heart.fill" : "list.bullet").foregroundStyle(.white.opacity(0.8)).frame(width: 24)
-                        RowText(title: n, sub: "\(count) song\(count == 1 ? "" : "s")")
-                        Spacer()
-                        if n != FAVOURITES {
-                            Menu { Button("Delete playlist", role: .destructive) { st.deletePlaylist(n) } } label: {
-                                Image(systemName: "ellipsis").foregroundStyle(.white.opacity(0.6)).frame(width: 48, height: 48)
-                            }
-                        } else { Spacer().frame(width: 48) }
-                    }
-                    .padding(.leading, 16).padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                    .onTapGesture { ui.push(.detail(kind: 2, key: n)) }
-                }
+        return block("OFFLINE PLAYLISTS", new: { ui.newPlaylistFor = .init(song: nil) }) {
+            ForEach(names, id: \.self) { n in
+                row(n, icon: n == FAVOURITES ? "heart.fill" : "list.bullet", count: (st.playlists[n] ?? []).filter { have.contains($0) }.count,
+                    kind: 2, delete: n == FAVOURITES ? nil : { st.deletePlaylist(n) })
             }
-            .padding(.bottom, 24)
         }
+    }
+
+    private var online: some View {
+        block("ONLINE PLAYLISTS", new: { ui.newOnlinePlaylistFor = .init(song: nil) }) {
+            ForEach(st.onlinePlaylists.keys.sorted(), id: \.self) { n in
+                row(n, icon: "globe", count: st.onlinePlaylists[n]?.count ?? 0, kind: 3, delete: { st.deleteOnlinePlaylist(n) })
+            }
+        }
+    }
+
+    private func block<C: View>(_ title: String, new: @escaping () -> Void, @ViewBuilder rows: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor).padding(.horizontal, 16).padding(.top, 14)
+            Button(action: new) {
+                HStack(spacing: 16) { Image(systemName: "plus"); Text("New playlist").font(.system(size: 17)); Spacer() }
+                    .foregroundStyle(st.accentColor).padding(16)
+            }
+            rows()
+        }
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.05)))
+    }
+
+    private func row(_ n: String, icon: String, count: Int, kind: Int, delete: (() -> Void)?) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: icon).foregroundStyle(.white.opacity(0.8)).frame(width: 24)
+            RowText(title: n, sub: "\(count) song\(count == 1 ? "" : "s")")
+            Spacer()
+            if let delete {
+                Menu { Button("Delete playlist", role: .destructive, action: delete) } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(.white.opacity(0.6)).frame(width: 48, height: 48)
+                }
+            } else { Spacer().frame(width: 48) }
+        }
+        .padding(.leading, 16).padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .onTapGesture { ui.push(.detail(kind: kind, key: n)) }
     }
 }
 

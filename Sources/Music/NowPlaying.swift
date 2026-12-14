@@ -12,6 +12,7 @@ struct NowPlayingScreen: View {
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var ui: MusicUI
     @EnvironmentObject var clock: PlaybackClock
+    @EnvironmentObject var online: OnlinePlayer
 
     @State private var page: Int? = 0
     @State private var settleTask: Task<Void, Never>?
@@ -25,7 +26,8 @@ struct NowPlayingScreen: View {
 
     var body: some View {
         Group {
-            if let s = player.current { content(s) } else { Color.clear.onAppear { ui.pop() } }
+            if online.active && online.current != nil { OnlineNowPlayingView(clock: online.clock) }
+            else if let s = player.current { content(s) } else { Color.clear.onAppear { ui.pop() } }
         }
     }
 
@@ -47,7 +49,9 @@ struct NowPlayingScreen: View {
                 .padding(.vertical, 8)
 
             NowPlayingCard(
-                song: s, playing: player.playing, positionMs: pos, durationMs: dur, accent: accent,
+                title: s.title, artist: s.artist,
+                art: { size, corner in AnyView(Thumb(song: s, size: size, px: 128, corner: corner)) },
+                playing: player.playing, positionMs: pos, durationMs: dur, accent: accent,
                 shuffle: player.shuffle, repeatMode: player.repeatMode,
                 onSeek: { f in seeking = true; seekVal = f * dur },
                 onSeekDone: { player.seek(to: seekVal / 1000); seeking = false },
@@ -188,6 +192,190 @@ struct NowPlayingScreen: View {
             try? await Task.sleep(nanoseconds: 450_000_000)
             guard !Task.isCancelled, page == new, new != player.index, player.queue.indices.contains(new) else { return }
             player.playAt(new)
+        }
+    }
+}
+
+// MARK: - Now playing for online songs (same page, same card)
+
+extension OnlineSong {
+    /// A stand-in Song so lyrics search can work for streamed songs too.
+    var asSong: Song {
+        Song(id: stableId(id), title: title, artist: artist, album: source, duration: duration,
+             url: URL(string: stream) ?? URL(fileURLWithPath: "/"), added: Date(), folder: "")
+    }
+}
+
+struct OnlineNowPlayingView: View {
+    @ObservedObject var clock: PlaybackClock
+    @EnvironmentObject var online: OnlinePlayer
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+
+    @State private var page: Int? = 0
+    @State private var settleTask: Task<Void, Never>?
+    @State private var realignTask: Task<Void, Never>?
+    @State private var seeking = false
+    @State private var seekVal: Double = 0
+    @State private var showLyrics = false
+    @State private var lyrics: LyricsState = .loading
+    @State private var lyricDelay = 0
+    @State private var lyricsReload = 0
+
+    var body: some View {
+        Group {
+            if let s = online.current { content(s) } else { Color.clear.onAppear { ui.pop() } }
+        }
+    }
+
+    private func content(_ s: OnlineSong) -> some View {
+        let dur = max(online.duration > 0 ? online.duration * 1000 : s.duration * 1000, 1)
+        let pos = seeking ? seekVal : clock.position * 1000
+        let proxy = s.asSong
+        return GeometryReader { root in
+        let land = root.size.width > root.size.height
+        VStack(spacing: 0) {
+            HStack {
+                Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
+                Text("Now playing").font(.system(size: 18)).foregroundStyle(.white)
+                Spacer()
+                if online.loading { ProgressView().tint(.white).padding(.trailing, 8) }
+            }
+            .foregroundStyle(.white)
+
+            coverPager(s, land: land)
+                .padding(.vertical, 8)
+
+            NowPlayingCard(
+                title: s.title, artist: s.artist.isEmpty ? s.source : s.artist,
+                art: { size, corner in AnyView(OnlineThumb(url: s.artwork, size: size, corner: corner / 2)) },
+                playing: online.playing, positionMs: pos, durationMs: dur, accent: st.accentColor,
+                shuffle: online.shuffle, repeatMode: online.repeatMode,
+                onSeek: { f in seeking = true; seekVal = f * dur },
+                onSeekDone: { online.seek(to: seekVal / 1000); clock.position = seekVal / 1000; seeking = false },
+                onPrev: { online.prev() }, onToggle: { online.toggle() }, onNext: { online.next() },
+                onShuffle: { online.toggleShuffle() }, onRepeat: { online.cycleRepeat() },
+                onScrub: { d in
+                    let base = seeking ? seekVal : clock.position * 1000
+                    seeking = true
+                    seekVal = min(max(base + d, 0), dur)
+                },
+                onScrubEnd: { if seeking { online.seek(to: seekVal / 1000); clock.position = seekVal / 1000; seeking = false } },
+                rpmExtra: (showLyrics && isTimed) ? AnyView(DelayPill(delay: lyricDelay) { ms in
+                    lyricDelay = min(max(ms, -10_000), 10_000); Lyrics.setDelay(proxy.id, lyricDelay)
+                }) : nil
+            )
+            .frame(maxWidth: land ? min(560, root.size.width * 0.5) : .infinity)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
+
+            HStack {
+                actionButton("gobackward") { online.skip(by: -st.ffSecs) }
+                Spacer()
+                actionButton("text.badge.plus") { ui.addToOnline = s }
+                Spacer()
+                actionButton("list.bullet") { ui.push(.queue) }
+                Spacer()
+                actionButton("goforward") { online.skip(by: st.ffSecs) }
+            }
+            .padding(.top, 8).padding(.bottom, 12)
+        }
+        .padding(.horizontal, 24)
+        }
+        .onAppear { page = online.index; lyricDelay = Lyrics.delay(for: proxy.id) }
+        .onChange(of: s.id) { _, _ in lyricDelay = Lyrics.delay(for: proxy.id); lyricsReload += 1 }
+        .task(id: "\(s.id)-\(showLyrics)-\(lyricsReload)-\(st.lyricSources.count)") {
+            guard showLyrics else { return }
+            lyrics = .loading
+            let src = st.lyricSources
+            let first = await Lyrics.load(proxy, sources: src)
+            lyrics = first
+            if case .found(_, let synced) = first, !synced, let up = await Lyrics.upgrade(proxy, sources: src) { lyrics = up }
+        }
+    }
+
+    private var isTimed: Bool { if case .found(_, let synced) = lyrics { return synced }; return false }
+
+    private func actionButton(_ name: String, tint: Color = .white, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: name).font(.system(size: 20)).foregroundStyle(tint).frame(width: 44, height: 44) }
+    }
+
+    private func coverPager(_ s: OnlineSong, land: Bool) -> some View {
+        GeometryReader { geo in
+            let cover = land ? min(geo.size.height, geo.size.width / 4.3) : min(geo.size.width * 0.66, geo.size.height)
+            ZStack(alignment: .topLeading) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(Array(online.queue.enumerated()), id: \.offset) { i, song in
+                            OnlineThumb(url: song.artwork, size: cover, corner: 20)
+                                .frame(width: cover, height: cover)
+                                .id(i)
+                                .onTapGesture { if i != page { withAnimation { page = i } } }
+                                .visualEffect { content, proxy in
+                                    let mid = proxy.frame(in: .named("opager")).midX
+                                    let v = Double((mid - geo.size.width / 2) / max(cover, 1))
+                                    let a = min(abs(v), 1)
+                                    let c = max(min(v, 1.5), -1.5)
+                                    let far = max(0, min(abs(v), 2) - 1)
+                                    return content
+                                        .scaleEffect(CGFloat(1 - 0.22 * a))
+                                        .rotation3DEffect(.degrees(-c * 34), axis: (x: 0, y: 1, z: 0), perspective: 0.4)
+                                        .rotationEffect(.degrees(c * 3))
+                                        .offset(x: CGFloat(-c * Double(cover) * 0.2))
+                                        .opacity(1 - 0.5 * a - 0.2 * far)
+                                }
+                                .zIndex(i == page ? 1 : 0)
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.horizontal, max((geo.size.width - cover) / 2, 0), for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+                .scrollPosition(id: $page, anchor: .center)
+                .id(land)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .onChange(of: geo.size) { _, _ in realign() }
+                .onChange(of: page) { _, new in settle(new) }
+                .onChange(of: online.index) { _, new in if page != new { withAnimation { page = new } } }
+
+                if showLyrics {
+                    LyricsPanel(song: s.asSong, posMs: Int(seeking ? seekVal : clock.position * 1000), state: lyrics, delay: lyricDelay,
+                                reload: { lyricsReload += 1 }) { ms in online.seek(to: Double(ms) / 1000) }
+                        .frame(width: geo.size.width, height: geo.size.height)
+                }
+                Button { showLyrics.toggle() } label: {
+                    Image(systemName: showLyrics ? "xmark" : "text.quote")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(showLyrics ? .black : .white)
+                        .frame(width: 44, height: 44)
+                        .background(Circle().fill(showLyrics ? st.accentColor : Color.black.opacity(0.55)))
+                }
+                .padding(.top, 4)
+            }
+            .coordinateSpace(name: "opager")
+        }
+    }
+
+    private func realign() {
+        realignTask?.cancel()
+        realignTask = Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            let target = page ?? online.index
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { page = nil }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            withTransaction(t) { page = target }
+        }
+    }
+
+    private func settle(_ new: Int?) {
+        settleTask?.cancel()
+        guard let new, new != online.index else { return }
+        settleTask = Task {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled, page == new, new != online.index, online.queue.indices.contains(new) else { return }
+            online.playAt(new)
         }
     }
 }
@@ -357,7 +545,9 @@ private final class DiscState {
 private final class Smoother { var mix: Double = 0; var last: TimeInterval = 0 }
 
 struct NowPlayingCard: View {
-    let song: Song
+    let title: String
+    let artist: String
+    let art: (CGFloat, CGFloat) -> AnyView          // (size, corner radius) of the label in the middle of the record
     let playing: Bool
     let positionMs: Double
     let durationMs: Double
@@ -390,9 +580,9 @@ struct NowPlayingCard: View {
                             levelBars(tl.date.timeIntervalSinceReferenceDate)
                             Text("NOW PLAYING").font(.system(size: 11, weight: .medium)).tracking(1).foregroundStyle(muted)
                         }
-                        Text(song.title).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color(hex: 0xFAFAFA))
+                        Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color(hex: 0xFAFAFA))
                             .lineLimit(2).padding(.top, 8)
-                        Text(song.artist).font(.system(size: 14)).foregroundStyle(muted).lineLimit(1)
+                        Text(artist).font(.system(size: 14)).foregroundStyle(muted).lineLimit(1)
                         HStack(spacing: 10) {
                             let rpm = Int((disc.omega / 6).rounded())
                             Text(rpm == 33 ? "33⅓ rpm" : "\(rpm) rpm").font(.system(size: 11, design: .monospaced)).foregroundStyle(faint)
@@ -476,7 +666,7 @@ struct NowPlayingCard: View {
                     for r in stride(from: 28, through: 46, by: 3) { ctx.stroke(circle(CGFloat(r)), with: .color(.white.opacity(0.08)), lineWidth: 0.6 * u) }
                     ctx.stroke(circle(49), with: .color(.white.opacity(0.16)), lineWidth: 0.8 * u)
                 }
-                Thumb(song: song, size: diameter * 0.48, px: 128, corner: diameter)
+                art(diameter * 0.48, diameter)
                 Circle().fill(cardBg).frame(width: 4, height: 4)
             }
             .frame(width: diameter, height: diameter)

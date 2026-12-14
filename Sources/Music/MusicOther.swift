@@ -5,8 +5,44 @@ import UniformTypeIdentifiers
 
 struct QueueScreen: View {
     @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var online: OnlinePlayer
 
     var body: some View {
+        VStack(spacing: 0) {
+            if online.active { onlineQueue } else { offlineQueue }
+            MiniPlayer()
+        }
+    }
+
+    private var onlineQueue: some View {
+        VStack(spacing: 0) {
+            MusicTopBar("Queue · \(online.queue.count)")
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(online.queue.enumerated()), id: \.offset) { i, s in
+                            HStack(spacing: 12) {
+                                OnlineThumb(url: s.artwork, size: 48)
+                                RowText(title: s.title, sub: s.artist.isEmpty ? s.source : s.artist, hot: i == online.index)
+                                Spacer()
+                                Button { online.removeAt(i) } label: {
+                                    Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44)
+                                }
+                            }
+                            .padding(.leading, 12).padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                            .onTapGesture { online.playAt(i) }
+                            .id(i)
+                        }
+                    }
+                    .padding(.bottom, 16)
+                }
+                .onAppear { proxy.scrollTo(max(online.index - 2, 0), anchor: .top) }
+            }
+        }
+    }
+
+    private var offlineQueue: some View {
         VStack(spacing: 0) {
             MusicTopBar("Queue · \(player.queue.count)")
             if player.queue.isEmpty { EmptyNote("The queue is empty. Play a song first.") }
@@ -35,7 +71,6 @@ struct QueueScreen: View {
                     .onAppear { proxy.scrollTo(max(player.index - 2, 0), anchor: .top) }
                 }
             }
-            MiniPlayer()
         }
     }
 }

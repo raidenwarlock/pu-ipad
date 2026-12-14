@@ -216,6 +216,13 @@ final class OnlinePlayer: ObservableObject {
     /// True from the moment an online song is started until the offline player (or Quit) takes over.
     @Published private(set) var active = false
     @Published var errorNote: String?
+    @Published private(set) var duration: Double = 0
+    @Published var shuffle = false
+    @Published var repeatMode = 0                  // 0 off, 1 all, 2 one
+    /// Seconds into the song; the Now playing page watches this (it changes 4x a second).
+    let clock = PlaybackClock()
+    private var unshuffled: [OnlineSong] = []
+    private var timeObs: Any?
 
     weak var local: MusicPlayer?
     weak var settings: MusicSettings?
@@ -229,6 +236,9 @@ final class OnlinePlayer: ObservableObject {
     var current: OnlineSong? { queue.indices.contains(index) ? queue[index] : nil }
 
     private init() {
+        timeObs = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
+            Task { @MainActor in self?.tick(t) }
+        }
         rateObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             let s = p.timeControlStatus
             Task { @MainActor in
@@ -265,19 +275,65 @@ final class OnlinePlayer: ObservableObject {
 
     func bind(local: MusicPlayer, settings: MusicSettings) { self.local = local; self.settings = settings }
 
+    private func tick(_ t: CMTime) {
+        guard active else { return }
+        let s = t.seconds
+        clock.position = s.isFinite ? max(s, 0) : 0
+        let d = player.currentItem?.duration.seconds ?? 0
+        let nd = (d.isFinite && d > 0) ? d : (current?.duration ?? 0)
+        if abs(nd - duration) > 0.5 { duration = nd }
+    }
+
     // MARK: transport
 
     func play(_ list: [OnlineSong], start: Int) {
         guard list.indices.contains(start) else { return }
         queue = list
+        unshuffled = []
         failures = 0
         load(start)
+        if shuffle { shuffleQueue() }
     }
+
+    func playAt(_ i: Int) { if queue.indices.contains(i) && i != index { load(i) } }
+
+    func removeAt(_ i: Int) {
+        guard queue.indices.contains(i) else { return }
+        if queue.count == 1 { stop(); return }
+        queue.remove(at: i)
+        if i < index { index -= 1 }
+        else if i == index { load(min(index, queue.count - 1)) }
+    }
+
+    private func shuffleQueue() {
+        guard let cur = current else { return }
+        unshuffled = queue
+        var rest = queue
+        rest.remove(at: index)
+        rest.shuffle()
+        queue = [cur] + rest
+        index = 0
+    }
+
+    func toggleShuffle() {
+        shuffle.toggle()
+        if shuffle { shuffleQueue() }
+        else if !unshuffled.isEmpty, let cur = current {
+            queue = unshuffled
+            index = queue.firstIndex(where: { $0.id == cur.id }) ?? 0
+            unshuffled = []
+        }
+    }
+
+    func cycleRepeat() { repeatMode = (repeatMode + 1) % 3 }
+    func skip(by seconds: Int) { seek(to: clock.position + Double(seconds)) }
 
     private func load(_ i: Int) {
         guard queue.indices.contains(i) else { return }
         index = i
         let song = queue[i]
+        clock.position = 0
+        duration = song.duration
         guard let url = URL(string: song.stream) else { fail(song); return }
         local?.pause()
         active = true
@@ -313,7 +369,9 @@ final class OnlinePlayer: ObservableObject {
     }
 
     private func ended() {
+        if repeatMode == 2 { player.seek(to: .zero); player.play(); return }
         if index + 1 < queue.count { load(index + 1) }
+        else if repeatMode == 1, !queue.isEmpty { load(0) }
         else { player.seek(to: .zero); player.pause(); updateNowPlaying() }
     }
 
@@ -343,7 +401,8 @@ final class OnlinePlayer: ObservableObject {
         player.pause()
         player.replaceCurrentItem(with: nil)
         itemObs = nil
-        queue = []; index = 0; playing = false; loading = false; active = false
+        queue = []; unshuffled = []; index = 0; playing = false; loading = false; active = false
+        clock.position = 0; duration = 0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 

@@ -499,7 +499,7 @@ struct InfinitySearch: View {
         VStack(spacing: 0) {
             HStack {
                 Button { focused = false; task?.cancel(); onClose() } label: { Image(systemName: "chevron.left").font(.title3).frame(width: 44, height: 44) }
-                TextField(onlineMode ? "Search songs on the internet" : "Search songs, artists, albums", text: $q)
+                TextField(onlineMode ? "Search your songs and the internet" : "Search songs, artists, albums", text: $q)
                     .focused($focused).textFieldStyle(.plain).padding(10)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
@@ -539,30 +539,54 @@ struct InfinitySearch: View {
         }
     }
 
-    // MARK: online (found as you type, streamed on tap)
+    // MARK: online (your own songs first, then the internet; found as you type)
 
     @ViewBuilder private var onlineBody: some View {
         let t = q.trimmingCharacters(in: .whitespaces)
-        if t.isEmpty { emptyText("Type to find a song on the internet and stream it.") }
-        else if results.isEmpty && (loading || !searched) { ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity) }
-        else if results.isEmpty { emptyText("No results. Try another search.") }
+        let hits = t.isEmpty ? [] : songs.filter { $0.title.localizedCaseInsensitiveContains(t) || $0.artist.localizedCaseInsensitiveContains(t) || $0.album.localizedCaseInsensitiveContains(t) }
+        if t.isEmpty { emptyText("Type to find a song on this iPad or on the internet.") }
         else {
             ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(results.enumerated()), id: \.element.id) { i, s in
-                        Button { focused = false; online.play(results, start: i); onClose() } label: {
-                            HStack(spacing: 12) {
-                                OnlineThumb(url: s.artwork, size: 56, corner: 8)
-                                RowText(title: s.title, sub: s.artist.isEmpty ? s.source : "\(s.artist) · \(s.source)",
-                                        hot: online.active && online.current?.id == s.id)
-                                Spacer()
-                            }.padding(.horizontal, 12).padding(.vertical, 6)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !hits.isEmpty {
+                        sectionTitle("ON THIS IPAD")
+                        ForEach(hits) { s in
+                            Button { focused = false; onPick(s) } label: {
+                                HStack(spacing: 12) {
+                                    Thumb(song: s, size: 56, px: 128)
+                                    RowText(title: s.title, sub: s.artist, hot: !online.active && player.current?.id == s.id)
+                                    Spacer()
+                                }.padding(.horizontal, 12).padding(.vertical, 6)
+                            }
+                        }
+                    }
+                    sectionTitle("ONLINE")
+                    if results.isEmpty && (loading || !searched) {
+                        HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(20)
+                    } else if results.isEmpty {
+                        Text("No online results.").font(.footnote).foregroundStyle(.white.opacity(0.6)).padding(.horizontal, 16).padding(.vertical, 12)
+                    } else {
+                        ForEach(Array(results.enumerated()), id: \.element.id) { i, s in
+                            Button { focused = false; online.play(results, start: i); onClose() } label: {
+                                HStack(spacing: 12) {
+                                    OnlineThumb(url: s.artwork, size: 56, corner: 8)
+                                    RowText(title: s.title, sub: s.artist.isEmpty ? s.source : "\(s.artist) · \(s.source)",
+                                            hot: online.active && online.current?.id == s.id)
+                                    Spacer()
+                                }.padding(.horizontal, 12).padding(.vertical, 6)
+                            }
                         }
                     }
                 }
+                .padding(.bottom, 24)
             }
             .scrollDismissesKeyboard(.interactively)
         }
+    }
+
+    private func sectionTitle(_ t: String) -> some View {
+        Text(t).font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 4)
     }
 
     private func schedule(_ v: String) {
@@ -651,6 +675,8 @@ struct MiniPlayer: View {
             .foregroundStyle(.white)
             .padding(.leading, 16).padding(.trailing, 4).padding(.vertical, 6)
             .background(Color.black.opacity(0.35))
+            .contentShape(Rectangle())
+            .onTapGesture { ui.push(.now) }
         } else if let s = player.current {
             HStack {
                 RowText(title: s.title, sub: s.artist)

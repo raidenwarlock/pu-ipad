@@ -150,6 +150,8 @@ final class SubState: ObservableObject {
     @Published var offsetMs: Int64 = 0
     /// Subtitle timeline speed (1.0 = same as the video); fixes 23.976 vs 25 fps drift.
     @Published var speed: Double = 1
+    /// Delay for the video's own (embedded) subtitles; they can only be shown later, not earlier.
+    @Published var embOffsetMs: Int64 = 0
     /// We switched the file's own text track off so it doesn't draw on top of the opened file.
     var disabledByExt: Bool = false
 
@@ -266,8 +268,8 @@ private let panelDim = Color(hex: 0xB0B8C4)
 private let panelAcc = Color(hex: 0xFF3B30)
 
 private func fmtOffset(_ ms: Int64) -> String {
-    let s: String = String(format: "%+.1fs", Double(ms) / 1000.0)
-    return s.replacingOccurrences(of: "+0.0s", with: "0.0s").replacingOccurrences(of: "-0.0s", with: "0.0s")
+    let s: String = String(format: "%+.2fs", Double(ms) / 1000.0)
+    return s.replacingOccurrences(of: "+0.00s", with: "0.00s").replacingOccurrences(of: "-0.00s", with: "0.00s")
 }
 
 /// Bottom-centre track sheet: Audio on the left, Subtitles on the right, each with a collapsible header.
@@ -315,11 +317,12 @@ struct TrackPanel: View {
                     if model.audioChoices.isEmpty {
                         NoTrackNote()
                     } else {
-                        TrackItem(selected: model.audioOff, label: "Disable track") { model.setAudioOff() }
+                        TrackItem(selected: model.audioOff && !model.ext.active, label: "Disable track") { model.ext.clear(); model.setAudioOff() }
                         ForEach(model.audioChoices) { c in
-                            TrackItem(selected: !model.audioOff && c.selected, label: c.label) { model.selectAudio(c.id) }
+                            TrackItem(selected: !model.audioOff && !model.ext.active && c.selected, label: c.label) { model.selectAudio(c.id) }
                         }
                     }
+                    ExtAudioSection(model: model, ext: model.ext)
                 }
             }
             .padding(.bottom, 16)
@@ -402,10 +405,14 @@ struct TrackPanel: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        if !syncOn && embeddedOn {
+                            SyncRow(label: "Subtitle synchronization", value: fmtOffset(sub.embOffsetMs), canReset: sub.embOffsetMs != 0,
+                                    note: "The video's own subtitles can only be delayed. Open a subtitle file to move them earlier.",
+                                    step: { sub.embOffsetMs = max(sub.embOffsetMs + $0, 0) }, reset: { sub.embOffsetMs = 0 })
+                        }
                         if syncOn {
-                            StepRow(label: "Synchronization", value: fmtOffset(sub.offsetMs), bigLabel: "1s", smallLabel: "0.1",
-                                    minusBig: { sub.offsetMs -= 1000 }, minus: { sub.offsetMs -= 100 },
-                                    plus: { sub.offsetMs += 100 }, plusBig: { sub.offsetMs += 1000 })
+                            SyncRow(label: "Subtitle synchronization", value: fmtOffset(sub.offsetMs), canReset: sub.offsetMs != 0, note: nil,
+                                    step: { sub.offsetMs += $0 }, reset: { sub.offsetMs = 0 })
                             StepRow(label: "Speed", value: String(format: "%.1f%%", sub.speed * 100), bigLabel: "1%", smallLabel: "0.1",
                                     minusBig: { sub.speed = min(max(sub.speed - 0.01, 0.8), 1.25) },
                                     minus: { sub.speed = min(max(sub.speed - 0.001, 0.8), 1.25) },
@@ -502,6 +509,78 @@ private struct NoTrackNote: View {
     var body: some View {
         Text("No track").font(.system(size: 16)).foregroundStyle(panelDim)
             .frame(maxWidth: .infinity).padding(.vertical, 22)
+    }
+}
+
+/// Manual sync: six buttons (±1 s, ±0.1 s, ±0.01 s) around the current value.
+private struct SyncRow: View {
+    let label: String
+    let value: String
+    let canReset: Bool
+    let note: String?
+    let step: (Int64) -> Void
+    let reset: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(label).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                Spacer()
+                if canReset { Button("Reset") { reset() }.font(.system(size: 14)).foregroundStyle(panelAcc).buttonStyle(.plain) }
+            }
+            Text(value).font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
+                .frame(maxWidth: .infinity).padding(.vertical, 8)
+                .background(Color.white.opacity(0.13)).clipShape(RoundedRectangle(cornerRadius: 8))
+            HStack(spacing: 4) {
+                StepPill(label: "−1s") { step(-1000) }
+                StepPill(label: "−0.1") { step(-100) }
+                StepPill(label: "−0.01") { step(-10) }
+                StepPill(label: "+0.01") { step(10) }
+                StepPill(label: "+0.1") { step(100) }
+                StepPill(label: "+1s") { step(1000) }
+            }
+            if let n = note { Text(n).font(.system(size: 12)).foregroundStyle(panelDim) }
+        }
+        .padding(.top, 10)
+    }
+}
+
+/// Added audio: open a file or search for one, then line it up with the picture.
+private struct ExtAudioSection: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject var ext: ExtAudio
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let n = ext.name {
+                TrackItem(selected: true, label: n) { }
+                Button { ext.clear(deleteCopy: true) } label: {
+                    Text("Remove added audio").font(.system(size: 15)).foregroundStyle(panelAcc)
+                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                SyncRow(label: "Audio synchronization", value: fmtOffset(ext.offsetMs), canReset: ext.offsetMs != 0,
+                        note: "Plus plays the added audio later, minus earlier.",
+                        step: { ext.offsetMs += $0 }, reset: { ext.offsetMs = 0 })
+            }
+            Button { model.showAudioPicker = true } label: {
+                Text("Open audio file…").font(.system(size: 17)).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 8)
+            Button { model.showAudioSearch = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .semibold))
+                    Text("Search audio online…").font(.system(size: 17))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if ext.name == nil {
+                Text("An added audio file plays instead of the video's own sound, and its sync can be adjusted here.")
+                    .font(.system(size: 12)).foregroundStyle(panelDim).padding(.top, 2)
+            }
+        }
     }
 }
 

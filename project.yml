@@ -52,6 +52,7 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UIUserInterfaceStyle: Dark
         NSCameraUsageDescription: Used to scan paper documents into a PDF.
+        NSFaceIDUsageDescription: Opens the Vault with Face ID.
         CFBundleURLTypes:
           - CFBundleURLName: com.rwproductions.probablyuseless.magnet
             CFBundleURLSchemes: [magnet]

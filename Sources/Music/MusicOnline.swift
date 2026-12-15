@@ -200,7 +200,7 @@ enum AdFilter {
 
 /// An artist or an online playlist found by a search.
 struct OnlineCollection: Identifiable, Hashable {
-    enum Kind { case playlist, artist }
+    enum Kind { case playlist, artist, album }
     let id: String
     let kind: Kind
     let title: String
@@ -436,6 +436,7 @@ enum OnlineSearch {
     }
 
     static func tracks(of c: OnlineCollection) async -> [OnlineSong] {
+        if c.kind == .album { return await LangSearch.albumTracks(c.rawId) }
         let path = c.kind == .playlist ? "/v1/playlists/\(c.rawId)/tracks" : "/v1/users/\(c.rawId)/tracks"
         var comps = URLComponents(string: c.base + path)
         var items = [URLQueryItem(name: "app_name", value: "PU_IPAD")]
@@ -940,6 +941,7 @@ struct OnlineRow: View {
             }
             Spacer()
             if hot && online.loading { ProgressView().tint(.white) }
+            if song.isPreview { FullVersionButton(song: song) }
             Menu {
                 Button("Play next") { online.playNext(song); ui.toast("Playing next") }
                 Button("Add to queue") { online.addToQueue(song); ui.toast("Added to queue") }
@@ -960,6 +962,8 @@ struct MorePage: View {
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var online: OnlinePlayer
     @EnvironmentObject var ui: MusicUI
+    @EnvironmentObject var lib: MusicLibrary
+    @EnvironmentObject var player: MusicPlayer
     @State private var q = ""
     @State private var results: [OnlineSong] = []
     @State private var loading = false
@@ -1014,6 +1018,7 @@ struct MorePage: View {
                         HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(24)
                     } else if !results.isEmpty || !collections.isEmpty {
                         if !collections.isEmpty { collectionsStrip }
+                        if !ownCopies.isEmpty { ownCopySection }
                         HStack(spacing: 8) {
                             Text("RESULTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
                             if loading { ProgressView().controlSize(.mini).tint(.white) }
@@ -1056,20 +1061,46 @@ struct MorePage: View {
     /// Artists and playlists that match the search (a movie or an artist name finds its playlists here).
     private var collectionsStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("ARTISTS & PLAYLISTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor).padding(.horizontal, 16)
+            Text("ARTISTS, ALBUMS & PLAYLISTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor).padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(collections) { c in
                         VStack(alignment: .leading, spacing: 4) {
                             OnlineThumb(url: c.artwork, size: 112, corner: c.kind == .artist ? 56 : 12)
                             Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(.white).lineLimit(1)
-                            Text(c.kind == .artist ? "Artist · \(c.subtitle)" : c.subtitle).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                            Text(c.kind == .artist ? "Artist · \(c.subtitle)" : (c.kind == .album ? "Album · \(c.subtitle)" : c.subtitle)).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                         }
                         .frame(width: 112)
                         .contentShape(Rectangle())
                         .onTapGesture { openColl = c }
                     }
                 }.padding(.horizontal, 16)
+            }
+        }
+        .padding(.bottom, 14)
+    }
+
+    /// Songs you already own that match the search (so you don't settle for a 30 second clip).
+    private var ownCopies: [Song] { searched ? LocalMatch.find(q, in: lib.songs) : [] }
+
+    private var ownCopySection: some View {
+        let list = ownCopies
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("IN YOUR LIBRARY").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+                .padding(.horizontal, 16).padding(.bottom, 4)
+            ForEach(Array(list.enumerated()), id: \.element.id) { i, s in
+                HStack(spacing: 12) {
+                    OnlineThumb(url: nil)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(s.title).font(.system(size: 17)).foregroundStyle(.white).lineLimit(1)
+                        Text("\(s.artist.isEmpty ? "" : s.artist + " · ")On this iPad").font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "play.fill").foregroundStyle(.white.opacity(0.7)).padding(.trailing, 16)
+                }
+                .padding(.leading, 12).padding(.vertical, 6)
+                .contentShape(Rectangle())
+                .onTapGesture { online.stop(); player.playList(list, start: i) }
             }
         }
         .padding(.bottom, 14)
@@ -1126,14 +1157,23 @@ struct MorePage: View {
         loading = true; searched = true
         let chosen = OnlineSource.all(st.onlineSources).filter { filter == "all" || $0.id == filter }
         let wantCollections = filter == "all" || filter == "audius"
+        let intent = LangSearch.intent(t)
+        let wantApple = intent != nil && (filter == "all" || filter == "itunes") && OnlinePrefs.enabled("itunes")
         task = Task { @MainActor in
-            async let extra: [OnlineCollection] = wantCollections ? OnlineSearch.collections(t) : []
+            async let extra: [OnlineCollection] = wantCollections ? OnlineSearch.collections(intent.map { "\($0.language) \($0.extra)".trimmingCharacters(in: .whitespaces) } ?? t) : []
+            async let langSongs: [OnlineSong] = wantApple ? LangSearch.songs(intent!) : []
+            async let langAlbums: [OnlineCollection] = wantApple ? LangSearch.albums(intent!) : []
             let merged = await OnlineSearch.merged(chosen, t)
             let cols = await extra
+            let ls = await langSongs
+            let albums = await langAlbums
             if Task.isCancelled { return }
-            results = merged.songs
+            var songs = ls
+            let have = Set(ls.map { $0.id })
+            songs += merged.songs.filter { !have.contains($0.id) }
+            results = songs
             hiddenAds = merged.hidden
-            collections = cols
+            collections = albums + cols
             loading = false
         }
     }
@@ -1180,7 +1220,7 @@ struct OnlineCollectionSheet: View {
                 }
             }
             .background(Color.black.ignoresSafeArea())
-            .navigationTitle(coll.kind == .artist ? "Artist" : "Playlist").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(coll.kind == .artist ? "Artist" : (coll.kind == .album ? "Album" : "Playlist")).navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
             .task { songs = await OnlineSearch.tracks(of: coll); loading = false }
         }

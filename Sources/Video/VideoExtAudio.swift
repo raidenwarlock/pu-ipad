@@ -144,12 +144,35 @@ final class AudioSearchModel: ObservableObject {
         results = []
         defer { busy = false }
         let custom = (UserDefaults.standard.array(forKey: "music_online_sources") as? [String]) ?? []
-        let chosen = OnlineSource.all(custom).filter { $0.kind != .itunes }
-        if chosen.isEmpty { message = "No sources are switched on. Turn some on in Music → Settings → Online sources."; return }
+        // Music sites (Audius, iTunes, ccMixter, Jamendo) only hold songs, so for a film or series only the
+        // Internet Archive and sources you added yourself are searched.
+        let chosen = OnlineSource.all(custom).filter { $0.kind == .archive || $0.kind == .template || $0.kind == .host }
+        if chosen.isEmpty { message = "Switch on Internet Archive in Music → Settings → Online sources, or add a source of your own."; return }
         let r = await OnlineSearch.merged(chosen, q)
-        results = r.songs.filter { !$0.isPreview }
-        if results.isEmpty { message = "Nothing found. Try another name or fewer words." }
+        let want = OnlineSearch.tokens(q)
+        var kept: [(Double, OnlineSong)] = []
+        var tooShort = 0
+        var offTopic = 0
+        for song in r.songs where !song.isPreview {
+            // a film or an episode is long: short files are songs, jingles and samples
+            if song.duration > 0 && song.duration < AudioSearchModel.minSeconds { tooShort += 1; continue }
+            let idPart: String = song.id.split(separator: ":").dropFirst().joined(separator: " ")
+            let have = OnlineSearch.tokens(song.title + " " + song.artist + " " + idPart)
+            let cover: Double = want.isEmpty ? 0 : Double(want.intersection(have).count) / Double(want.count)
+            if cover < (song.duration > 0 ? 0.5 : 0.8) { offTopic += 1; continue }
+            kept.append((cover + min(song.duration, 7200) / 7200 * 0.3, song))
+        }
+        results = kept.sorted { $0.0 > $1.0 }.map { $0.1 }
+        if results.isEmpty {
+            var m = "No full-length audio found for “\(q)”."
+            if tooShort + offTopic > 0 { m += " \(tooShort + offTopic) unrelated or short results were hidden." }
+            m += " Free sites rarely have film or series dubs. Try the original title or a language word, or use “Open audio file…” for a file you already have."
+            message = m
+        }
     }
+
+    /// Anything shorter than this is not a film or an episode.
+    static let minSeconds: Double = 600
 
     /// Downloads one result into the app and returns the file.
     func fetch(_ s: OnlineSong) async -> URL? {
@@ -202,7 +225,7 @@ struct AudioSearchSheet: View {
                         HStack { Text("Search"); Spacer(); if s.busy { ProgressView() } }
                     }
                     .disabled(s.busy || s.query.trimmingCharacters(in: .whitespaces).isEmpty)
-                    Text("Searches the music sources from Music → Settings → Online sources. A pick is downloaded into the app and plays instead of the video's own sound; use the sync buttons to line it up.")
+                    Text("Looks for long audio (over 10 minutes) that matches the title, on Internet Archive and any source you added. A pick is downloaded into the app and plays instead of the video's own sound; use the sync buttons to line it up.")
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                 }
                 if let m = s.message { Section { Text(m).font(.system(size: 15)).foregroundStyle(.secondary) } }

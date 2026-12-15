@@ -71,6 +71,7 @@ struct HomeView: View {
     @State private var barWork: DispatchWorkItem? = nil
     @State private var toast: String? = nil
     @State private var unavailable: String? = nil
+    @State private var showVault = false
 
     private var pondMode: Bool { pondFlag == 1 }
     private var lowIcon: Bool { battery.state == .charging || battery.state == .full || (battery.level >= 0 && battery.level < 6) }
@@ -213,6 +214,7 @@ struct HomeView: View {
             }
             introToken += 1
         }
+        .fullScreenCover(isPresented: $showVault) { VaultRoot { showVault = false } }
         .alert(item: Binding(get: { unavailable.map { HomeNote(text: $0) } }, set: { if $0 == nil { unavailable = nil } })) { n in
             Alert(title: Text(n.text), message: Text("iPadOS doesn't allow apps to do this, so this page isn't part of the iPad version."),
                   dismissButton: .default(Text("OK")))
@@ -224,7 +226,12 @@ struct HomeView: View {
     private func koiSpecs() -> [KoiSpec] {
         HubPages.all.enumerated().map { i, pg in
             KoiSpec(label: pg.real, pattern: i, icon: pg.icon) {
-                if let s = pg.section { selection = s } else { unavailable = pg.real }
+                // the same targets as the Hub list: Torrent and Files open in their own windows, the Vault covers the screen
+                if let s = pg.section { selection = s }
+                else if pg.real == "Torrent" { NotificationCenter.default.post(name: .openTorrent, object: nil) }
+                else if pg.real == "Files" { NotificationCenter.default.post(name: .openFiles, object: nil) }
+                else if pg.real == "Vault" { showVault = true }
+                else { unavailable = pg.real }
             }
         }
     }

@@ -10,7 +10,7 @@ struct HubPage {
 
 enum HubPages {
     static let all: [HubPage] = [
-        HubPage(sin: "Wrath", real: "Antivirus", icon: Icons.pentacle, section: nil),
+        HubPage(sin: "Wrath", real: "Vault", icon: Icons.pentacle, section: nil),
         HubPage(sin: "Gluttony", real: "Files", icon: Icons.scroll, section: nil),
         HubPage(sin: "Lust", real: "Video Player", icon: Icons.owl, section: .video),
         HubPage(sin: "Envy", real: "Music", icon: Icons.masks, section: .music),
@@ -28,6 +28,7 @@ struct HubView: View {
     @EnvironmentObject var musicSettings: MusicSettings
     @State private var unavailable: String? = nil
     @State private var replay = 0
+    @State private var showVault = false
 
     private var sins: Bool { musicSettings.sinsFound && musicSettings.hubSins }
 
@@ -61,6 +62,7 @@ struct HubView: View {
         .navigationTitle("Hub")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { replay += 1 }
+        .fullScreenCover(isPresented: $showVault) { VaultRoot { showVault = false } }
         .alert(item: Binding(get: { unavailable.map { HubNote(text: $0) } }, set: { if $0 == nil { unavailable = nil } })) { n in
             Alert(title: Text(n.text), message: Text("iPadOS doesn't allow apps to do this, so this page isn't part of the iPad version."),
                   dismissButton: .default(Text("OK")))
@@ -74,6 +76,7 @@ struct HubView: View {
                 if let s = pg.section { selection = s }
                 else if pg.real == "Torrent" { NotificationCenter.default.post(name: .openTorrent, object: nil) }
                 else if pg.real == "Files" { NotificationCenter.default.post(name: .openFiles, object: nil) }
+                else if pg.real == "Vault" { showVault = true }
                 else { unavailable = pg.real }
             } label: {
                 HStack(spacing: 14) {

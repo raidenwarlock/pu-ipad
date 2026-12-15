@@ -85,7 +85,7 @@ final class VideoStore: ObservableObject {
     private var durationTask: Task<Void, Never>?
 
     nonisolated static var root: URL { Library.folder("Videos") }
-    nonisolated static let exts: Set<String> = ["mp4", "mov", "m4v", "3gp"]
+    nonisolated static let exts: Set<String> = ["mp4", "mov", "m4v", "3gp", "mkv", "webm"]
 
     func reload() {
         LinkedMedia.cleanup("video")
@@ -139,8 +139,14 @@ final class VideoStore: ObservableObject {
             var batch: [String: Int64] = [:]
             for v in todo {
                 if Task.isCancelled { return }
-                let d = (try? await AVURLAsset(url: v.url).load(.duration)) ?? .zero
-                let ms = d.isNumeric ? Int64(d.seconds * 1000) : 0
+                var ms: Int64 = 0
+                if MKVProbe.handles(v.url) {
+                    let u = v.url
+                    ms = await Task.detached { MKVProbe.durationMs(url: u) }.value
+                } else {
+                    let d = (try? await AVURLAsset(url: v.url).load(.duration)) ?? .zero
+                    ms = d.isNumeric ? Int64(d.seconds * 1000) : 0
+                }
                 if ms > 0 { batch[v.rel] = ms }
                 if batch.count >= 6 { apply(batch); batch = [:] }
             }
@@ -205,6 +211,8 @@ struct PlayRequest: Identifiable {
     let id = UUID()
     var items: [PlayItem]
     var start: Int
+    /// The whole library, so the player can suggest what to watch next (empty = no suggestions).
+    var library: [Video] = []
 }
 
 // MARK: - Local History (kept so it survives closing the app)
@@ -496,6 +504,7 @@ enum VideoThumbs {
             if let b = bookmark, let u = try? URL(resolvingBookmarkData: b, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) { target = u }
             let ok = (scoped || bookmark != nil) ? target.startAccessingSecurityScopedResource() : false
             defer { if ok { target.stopAccessingSecurityScopedResource() } }
+            if MKVProbe.handles(target) { return MKVProbe.thumbnail(url: target, maxWidth: 512) }
             let asset = AVURLAsset(url: target)
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true

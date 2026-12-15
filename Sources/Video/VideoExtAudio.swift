@@ -19,31 +19,32 @@ final class ExtAudio: ObservableObject {
     private(set) var bookmark: Data? = nil
 
     private let ap = AVPlayer()
-    private weak var video: AVPlayer?
-    private var bag = Set<AnyCancellable>()
-    private var timeObs: Any?
+    private var timer: Timer?
     private var scoped: URL? = nil
     private var ownedCopy: URL? = nil
+    private var clock: Clock?
+    private var lastWant: Double = -1
+
+    /// What the video is doing right now (works for the system player and for the MKV engine alike).
+    struct Clock {
+        let timeMs: () -> Int64
+        let playing: () -> Bool
+        let rate: () -> Float
+    }
 
     init() {
         ap.actionAtItemEnd = .pause
         ap.automaticallyWaitsToMinimizeStalling = false
     }
 
-    func attach(video v: AVPlayer) {
-        video = v
-        v.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.follow() }.store(in: &bag)
-        v.publisher(for: \.rate).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.follow() }.store(in: &bag)
-        timeObs = v.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.drift() }
+    func bind(_ c: Clock) {
+        clock = c
+        timer?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
         }
-        NotificationCenter.default.publisher(for: AVPlayerItem.timeJumpedNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] n in
-                guard let self, let v = self.video, (n.object as? AVPlayerItem) === v.currentItem else { return }
-                self.resync()
-            }
-            .store(in: &bag)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     func setMuted(_ m: Bool) { ap.isMuted = m }
@@ -90,37 +91,26 @@ final class ExtAudio: ObservableObject {
     // MARK: following the video
 
     private func wanted() -> Double? {
-        guard let v = video else { return nil }
-        let t = v.currentTime().seconds
-        if !t.isFinite { return nil }
-        return t - Double(offsetMs) / 1000
+        guard let c = clock else { return nil }
+        return Double(c.timeMs() - offsetMs) / 1000
     }
 
     private func resync() {
         guard active, let want = wanted() else { return }
-        if want < 0 {
-            ap.pause()
-            ap.seek(to: .zero)
-            return
-        }
-        ap.seek(to: CMTime(seconds: want, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            Task { @MainActor in self?.follow() }
-        }
+        lastWant = want
+        if want < 0 { ap.pause(); ap.seek(to: .zero); return }
+        ap.seek(to: CMTime(seconds: want, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
-    private func follow() {
-        guard active, let v = video else { return }
-        let playing = v.timeControlStatus == .playing
-        guard playing, let want = wanted(), want >= 0 else { ap.pause(); return }
-        let r: Float = v.rate > 0 ? v.rate : 1
-        if ap.timeControlStatus == .paused || ap.rate != r { ap.rate = r }
-    }
-
-    private func drift() {
-        guard active, let v = video, v.timeControlStatus == .playing, let want = wanted() else { return }
-        if want < 0 { ap.pause(); return }
+    private func tick() {
+        guard active, let c = clock, let want = wanted() else { return }
+        if !c.playing() || want < 0 { if ap.rate != 0 { ap.pause() }; lastWant = want; return }
         let have = ap.currentTime().seconds
-        if !have.isFinite || abs(have - want) > 0.15 { resync() } else { follow() }
+        // a jump in the video (seek) or drift: line up again
+        if !have.isFinite || abs(have - want) > 0.2 || abs(want - lastWant) > 1.5 { resync() }
+        lastWant = want
+        let r = c.rate()
+        if ap.rate != r { ap.rate = r }
     }
 
     /// Where downloaded audio lives (inside the app, so it can be removed again).

@@ -141,6 +141,9 @@ enum PlayerSubLoader {
 
 // MARK: - the player's brain
 
+/// How long the "up next" fill takes before the next video starts by itself.
+let kAutoNextSeconds: Double = 5
+
 @MainActor
 final class PlayerModel: ObservableObject {
     // what the screen shows
@@ -180,6 +183,11 @@ final class PlayerModel: ObservableObject {
     @Published var introActive = false
     @Published var suggestResult = VideoSuggestResult()
     @Published var showNext = false
+    /// the suggestion that is filling up (it starts when the fill is full); nil when nothing is counting down
+    @Published var autoNextId: String? = nil
+    /// the next video of the play list when it isn't among the suggestions
+    @Published var nextPick: VideoSuggestion? = nil
+    private var autoTask: Task<Void, Never>? = nil
     private var legibleOut: AVPlayerItemLegibleOutput? = nil
     private var legibleSeen = false
     @Published var embeddedText = ""
@@ -567,6 +575,8 @@ final class PlayerModel: ObservableObject {
 
     private func refreshSuggestions(for item: PlayItem, gen: Int) {
         suggestTask?.cancel()
+        cancelAutoNext()
+        nextPick = nil
         suggestResult = VideoSuggestResult()
         showNext = false
         guard item.key.hasPrefix("lib:") else { return }
@@ -580,7 +590,72 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    // MARK: up next (the tray that fills up, then plays the next video)
+
+    var trayItems: [VideoSuggestion] {
+        if let p = nextPick { return [p] + suggestResult.items.filter { $0.id != p.id } }
+        return suggestResult.items
+    }
+    var trayHeading: String { nextPick != nil ? "Up next" : suggestResult.heading }
+
+    /// What should start by itself when this video ends: the next play-list entry, or the next episode.
+    private func autoNextTarget() -> VideoSuggestion? {
+        let r: VideoSuggestResult = suggestResult
+        if hasNext, index + 1 < items.count {
+            let k: String = items[index + 1].key
+            guard k.hasPrefix("lib:") else { return nil }
+            let rel: String = String(k.dropFirst(4))
+            if let s = r.items.first(where: { $0.video.rel == rel }) { return s }
+            guard let v = library.first(where: { $0.rel == rel }) else { return nil }
+            let s = VideoSuggestion(video: v, label: "", progress: 0, leftMs: 0)
+            nextPick = s
+            return s
+        }
+        if r.isSeries { return r.items.first }
+        return nil
+    }
+
+    private func startAutoNext(_ s: VideoSuggestion) {
+        autoTask?.cancel()
+        autoNextId = s.id
+        let gen: Int = generation
+        autoTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(kAutoNextSeconds * 1_000_000_000))
+            guard let self = self, !Task.isCancelled, self.generation == gen, self.autoNextId == s.id else { return }
+            self.activateSuggestion(s)
+        }
+    }
+
+    func cancelAutoNext() {
+        autoTask?.cancel()
+        autoTask = nil
+        autoNextId = nil
+    }
+
+    /// Tapping a card: cancels the fill if it is filling, otherwise plays it.
+    func tapSuggestion(_ s: VideoSuggestion) {
+        if autoNextId == s.id { cancelAutoNext() }
+        else { activateSuggestion(s) }
+    }
+
+    func dismissNext() {
+        cancelAutoNext()
+        showNext = false
+        hudBump += 1
+    }
+
+    private func activateSuggestion(_ s: VideoSuggestion) {
+        cancelAutoNext()
+        if hasNext, index + 1 < items.count, items[index + 1].key == "lib:" + s.video.rel {
+            showNext = false
+            load(index + 1)          // keeps the play list
+        } else {
+            playSuggestion(s)
+        }
+    }
+
     func playSuggestion(_ s: VideoSuggestion) {
+        cancelAutoNext()
         showNext = false
         let r = suggestResult
         if r.isSeries, let i = r.playlist.firstIndex(where: { $0.rel == s.video.rel }) {
@@ -625,6 +700,15 @@ final class PlayerModel: ObservableObject {
                     Task { @MainActor in self?.player.play() }
                 }
             }
+        } else if let t = autoNextTarget() {
+            // show the tray with the next video; its fill runs out, then that video starts (a tap cancels it)
+            savePosition()
+            pausePlayback()
+            ended = true
+            hud = true
+            hudBump += 1
+            showNext = true
+            startAutoNext(t)
         } else if hasNext {
             savePosition()
             load(index + 1)
@@ -2163,11 +2247,14 @@ struct VideoPlayerScreen: View {
                 }
                 if let t = model.syncTarget, !model.inPip {
                     SyncFloat(model: model, sub: model.sub, ext: model.ext, target: t, container: geo.size)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                if model.showNext && !model.inPip && !model.suggestResult.items.isEmpty {
+                if model.showNext && !model.inPip && !model.trayItems.isEmpty {
                     Color.black.opacity(0.35).contentShape(Rectangle())
-                        .onTapGesture { model.showNext = false; model.hudBump += 1 }
+                        .onTapGesture { model.dismissNext() }
+                        .transition(.opacity)
                     PlayerWatchNext(model: model, container: geo.size)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
                 if model.showCap && !model.inPip {
                     CaptionDialog(style: model.capStyle,
@@ -2176,6 +2263,8 @@ struct VideoPlayerScreen: View {
                 }
                 PlayerSubSync(sub: model.sub, model: model)
             }
+            .animation(.spring(response: 0.42, dampingFraction: 0.86), value: model.showNext)
+            .animation(.easeInOut(duration: 0.32), value: model.syncTarget != nil)
             .coordinateSpace(name: "pl")
             .frame(width: geo.size.width, height: geo.size.height)
         }

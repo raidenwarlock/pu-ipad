@@ -329,6 +329,7 @@ enum VideoSuggest {
 struct PlayerWatchNext: View {
     @ObservedObject var model: PlayerModel
     let container: CGSize
+    @State private var drag: CGFloat = 0
 
     var body: some View {
         let landscape = container.width > container.height
@@ -336,10 +337,12 @@ struct PlayerWatchNext: View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             VStack(alignment: .leading, spacing: 10) {
+                Capsule().fill(Color.white.opacity(0.35)).frame(width: 40, height: 4)
+                    .frame(maxWidth: .infinity)
                 HStack {
-                    Text(model.suggestResult.heading).font(.system(size: 18, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+                    Text(model.trayHeading).font(.system(size: 18, weight: .bold)).foregroundStyle(.white).lineLimit(1)
                     Spacer()
-                    Button { model.showNext = false; model.hudBump += 1 } label: {
+                    Button { model.dismissNext() } label: {
                         Image(systemName: "xmark").font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
                             .frame(width: 34, height: 34).background(Circle().fill(Color.white.opacity(0.18)))
                     }
@@ -348,9 +351,11 @@ struct PlayerWatchNext: View {
                 .padding(.horizontal, 20)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 14) {
-                        ForEach(model.suggestResult.items) { s in
-                            Button { model.playSuggestion(s) } label: { WatchNextCard(s: s, width: cardW) }
-                                .buttonStyle(.plain)
+                        ForEach(model.trayItems) { s in
+                            Button { model.tapSuggestion(s) } label: {
+                                WatchNextCard(s: s, width: cardW, filling: model.autoNextId == s.id)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 20)
@@ -361,13 +366,43 @@ struct PlayerWatchNext: View {
             .background(LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.92)], startPoint: .top, endPoint: .center))
             .contentShape(Rectangle())
             .onTapGesture { }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { v in
+                        if v.translation.height > 0 && v.translation.height > abs(v.translation.width) { drag = v.translation.height }
+                        else { drag = 0 }
+                    }
+                    .onEnded { v in
+                        if v.translation.height > 70 || v.predictedEndTranslation.height > 180 { model.dismissNext() }
+                        else { withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { drag = 0 } }
+                    }
+            )
         }
+        .offset(y: drag)
+    }
+}
+
+/// The circle that fills up over the next video; when it is full that video starts. Tapping the card cancels it.
+private struct AutoFillRing: View {
+    @State private var f: CGFloat = 0
+    var body: some View {
+        ZStack {
+            Circle().fill(Color.black.opacity(0.55))
+            Circle().stroke(Color.white.opacity(0.25), lineWidth: 4)
+            Circle().trim(from: 0, to: f)
+                .stroke(VP.accent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Image(systemName: "xmark").font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
+        }
+        .frame(width: 48, height: 48)
+        .onAppear { withAnimation(.linear(duration: kAutoNextSeconds)) { f = 1 } }
     }
 }
 
 private struct WatchNextCard: View {
     let s: VideoSuggestion
     let width: CGFloat
+    var filling: Bool = false
     @State private var img: UIImage? = nil
 
     var body: some View {
@@ -376,6 +411,9 @@ private struct WatchNextCard: View {
                 Color(hex: 0x1C1C20)
                 if let img { Image(uiImage: img).resizable().scaledToFill() }
                 Image(systemName: "play.fill").font(.system(size: 14)).foregroundStyle(.white).padding(8)
+                if filling {
+                    AutoFillRing().frame(maxWidth: .infinity, maxHeight: .infinity).transition(.opacity)
+                }
                 if s.progress > 0 {
                     GeometryReader { g in
                         VStack { Spacer(); ZStack(alignment: .leading) {
@@ -389,7 +427,7 @@ private struct WatchNextCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             Text(s.video.displayTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
                 .frame(width: width, alignment: .leading)
-            Text(subtitle).font(.system(size: 12)).foregroundStyle(Color.white.opacity(0.65)).lineLimit(1)
+            Text(filling ? "Starting… tap to cancel" : subtitle).font(.system(size: 12)).foregroundStyle(Color.white.opacity(filling ? 0.9 : 0.65)).lineLimit(1)
                 .frame(width: width, alignment: .leading)
         }
         .task(id: s.id) {

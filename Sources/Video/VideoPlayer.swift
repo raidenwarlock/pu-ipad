@@ -472,6 +472,13 @@ final class PlayerModel: ObservableObject {
         }
 
         let pItem = AVPlayerItem(url: url)
+        pItem.preferredPeakBitRate = 0                  // never cap the quality
+        pItem.preferredMaximumResolution = .zero
+        if !url.isFileURL {
+            pItem.preferredForwardBufferDuration = 20   // a longer cushion for streams = fewer stalls
+            pItem.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        }
+        player.automaticallyWaitsToMinimizeStalling = true
         let out = AVPlayerItemLegibleOutput(mediaSubtypesForNativeRepresentation: [])
         out.suppressesPlayerRendering = true
         out.setDelegate(legibleDelegate, queue: DispatchQueue.main)
@@ -1625,7 +1632,13 @@ final class PlayerContainerView: UIView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private var laidOut = false
+
     func update(kind: Int, ratio: CGFloat, zoom: CGFloat, panX: CGFloat, panY: CGFloat, useSample: Bool) {
+        // SwiftUI calls this for every change anywhere in the player (position ticks, HUD...): only re-lay the picture when it really changed
+        if laidOut && self.useSample == useSample && self.kind == kind && self.ratio == ratio
+            && self.zoom == zoom && self.panX == panX && self.panY == panY { return }
+        laidOut = true
         self.useSample = useSample
         self.kind = kind
         self.ratio = ratio

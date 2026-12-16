@@ -172,8 +172,8 @@ final class MKVFrameTap {
         if let s = session { VTDecompressionSessionInvalidate(s) }
         session = nil
         fmt = fd
+        // no pixel format asked for: the decoder hands over its own (8 or 10 bit YUV), nothing is converted or rounded
         let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
         var s: VTDecompressionSession? = nil
@@ -214,13 +214,14 @@ final class MKVFrameTap {
     }
 }
 
-// MARK: - Metal drawing (MetalFX scaler + sharpen)
+// MARK: - Metal drawing (YUV → float16 → MetalFX → sharpen + dither)
 
 private let upscaleShader = """
 #include <metal_stdlib>
 using namespace metal;
 
 struct U { float2 scale; float sharp; float pad; };
+struct YU { float4 rowR; float4 rowG; float4 rowB; float4 range; float4 misc; };
 struct V { float4 pos [[position]]; float2 uv; };
 
 vertex V up_vtx(uint vid [[vertex_id]], constant U &u [[buffer(0)]]) {
@@ -232,20 +233,46 @@ vertex V up_vtx(uint vid [[vertex_id]], constant U &u [[buffer(0)]]) {
     return o;
 }
 
+// 8 or 10 bit 4:2:0 video straight to float16 RGB (colours stay as encoded, nothing is rounded to 8 bit)
+fragment half4 yuv_frag(V in [[stage_in]], texture2d<float> yT [[texture(0)]], texture2d<float> cT [[texture(1)]],
+                        constant YU &u [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float ts = u.misc.x;
+    float y = yT.sample(s, in.uv).r * ts;
+    float2 c = cT.sample(s, in.uv).rg * ts;
+    float Y = (y - u.range.x) * u.range.y;
+    float cb = (c.x - u.range.z) * u.range.w;
+    float cr = (c.y - u.range.z) * u.range.w;
+    float3 yc = float3(Y, cb, cr);
+    float3 rgb = float3(dot(u.rowR.xyz, yc), dot(u.rowG.xyz, yc), dot(u.rowB.xyz, yc));
+    return half4(half3(clamp(rgb, 0.0, 1.0)), 1.0h);
+}
+
+fragment half4 rgb_frag(V in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    return half4(half3(tex.sample(s, in.uv).rgb), 1.0h);
+}
+
 fragment float4 up_frag(V in [[stage_in]], texture2d<float> tex [[texture(0)]], constant U &u [[buffer(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float3 c = tex.sample(s, in.uv).rgb;
-    if (u.sharp <= 0.001) { return float4(c, 1); }
-    float2 px = 1.0 / float2(tex.get_width(), tex.get_height());
-    float3 n = tex.sample(s, in.uv + float2(0, -px.y)).rgb;
-    float3 so = tex.sample(s, in.uv + float2(0, px.y)).rgb;
-    float3 e = tex.sample(s, in.uv + float2(px.x, 0)).rgb;
-    float3 w = tex.sample(s, in.uv + float2(-px.x, 0)).rgb;
-    float3 avg = (n + so + e + w) * 0.25;
-    float3 sh = c + (c - avg) * (u.sharp * 2.0);
-    float3 mn = min(min(min(n, so), min(e, w)), c);
-    float3 mx = max(max(max(n, so), max(e, w)), c);
-    return float4(clamp(sh, mn, mx), 1);
+    float3 outc = c;
+    if (u.sharp > 0.001) {
+        float2 px = 1.0 / float2(tex.get_width(), tex.get_height());
+        float3 n = tex.sample(s, in.uv + float2(0, -px.y)).rgb;
+        float3 so = tex.sample(s, in.uv + float2(0, px.y)).rgb;
+        float3 e = tex.sample(s, in.uv + float2(px.x, 0)).rgb;
+        float3 w = tex.sample(s, in.uv + float2(-px.x, 0)).rgb;
+        float3 avg = (n + so + e + w) * 0.25;
+        float3 sh = c + (c - avg) * (u.sharp * 2.0);
+        float3 mn = min(min(min(n, so), min(e, w)), c);
+        float3 mx = max(max(max(n, so), max(e, w)), c);
+        outc = clamp(sh, mn, mx);
+    }
+    // a whisper of noise so smooth gradients (sky, fades) don't band when squeezed into 8 bit
+    float g = fract(52.9829189 * fract(dot(in.pos.xy, float2(0.06711056, 0.00583715)))) - 0.5;
+    outc += g / 255.0;
+    return float4(clamp(outc, 0.0, 1.0), 1);
 }
 """
 
@@ -255,17 +282,29 @@ private struct UpU {
     var pad: Float = 0
 }
 
+private struct UpYU {
+    var rowR: SIMD4<Float>
+    var rowG: SIMD4<Float>
+    var rowB: SIMD4<Float>
+    var range: SIMD4<Float>
+    var misc: SIMD4<Float>
+}
+
 final class UpscaleRenderer {
-    enum Result { case drawn(Int, Int, Bool), skipped, failed }
+    enum Result { case drawn(Int, Int, Bool), skipped, hdr, failed }
 
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private var cache: CVMetalTextureCache?
-    private var pipeline: MTLRenderPipelineState?
+    private var pipeYUV: MTLRenderPipelineState?
+    private var pipeRGB: MTLRenderPipelineState?
+    private var pipeFinal: MTLRenderPipelineState?
     private var scaler: MTLFXSpatialScaler? = nil
     private var scalerKey: [Int] = []
-    private var inTex: MTLTexture? = nil
+    private var rgbTex: MTLTexture? = nil
     private var outTex: MTLTexture? = nil
+    private var frames = 0
+    private var tagged = -1
     let fxSupported: Bool
 
     init?() {
@@ -275,46 +314,108 @@ final class UpscaleRenderer {
         fxSupported = MTLFXSpatialScalerDescriptor.supportsDevice(d)
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, d, nil, &cache)
         guard cache != nil, let lib = try? d.makeLibrary(source: upscaleShader, options: nil),
-              let v = lib.makeFunction(name: "up_vtx"), let f = lib.makeFunction(name: "up_frag") else { return nil }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = v
-        desc.fragmentFunction = f
-        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        guard let p = try? d.makeRenderPipelineState(descriptor: desc) else { return nil }
-        pipeline = p
+              let v = lib.makeFunction(name: "up_vtx"), let fy = lib.makeFunction(name: "yuv_frag"),
+              let fr = lib.makeFunction(name: "rgb_frag"), let ff = lib.makeFunction(name: "up_frag") else { return nil }
+        func make(_ frag: MTLFunction, _ fmt: MTLPixelFormat) -> MTLRenderPipelineState? {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = v
+            desc.fragmentFunction = frag
+            desc.colorAttachments[0].pixelFormat = fmt
+            return try? d.makeRenderPipelineState(descriptor: desc)
+        }
+        pipeYUV = make(fy, .rgba16Float)
+        pipeRGB = make(fr, .rgba16Float)
+        pipeFinal = make(ff, .bgra8Unorm)
+        if pipeYUV == nil || pipeRGB == nil || pipeFinal == nil { return nil }
     }
 
-    private func ensureScaler(_ inW: Int, _ inH: Int, _ outW: Int, _ outH: Int) -> Bool {
-        let key: [Int] = [inW, inH, outW, outH]
-        if scaler != nil && key == scalerKey { return true }
+    // MARK: picture facts
+
+    private static func attachment(_ pb: CVPixelBuffer, _ key: CFString) -> String? {
+        return CVBufferGetAttachment(pb, key, nil)?.takeUnretainedValue() as? String
+    }
+
+    /// 0 = BT.601, 1 = BT.709, 2 = BT.2020
+    private static func matrix(_ pb: CVPixelBuffer) -> Int {
+        if let m = attachment(pb, kCVImageBufferYCbCrMatrixKey) {
+            if m == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) { return 2 }
+            if m == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) { return 0 }
+            if m == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) { return 1 }
+        }
+        return CVPixelBufferGetHeight(pb) >= 720 ? 1 : 0
+    }
+
+    private static func isHDR(_ pb: CVPixelBuffer) -> Bool {
+        guard let t = attachment(pb, kCVImageBufferTransferFunctionKey) else { return false }
+        return t == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) || t == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
+    }
+
+    private func yuParams(_ fmt: OSType, _ matrix: Int) -> UpYU {
+        let ten: Bool = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let full: Bool = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        var range: SIMD4<Float>
+        if ten {
+            range = full ? SIMD4<Float>(0, 1, 512.0 / 1023.0, 1) : SIMD4<Float>(64.0 / 1023.0, 1023.0 / 876.0, 512.0 / 1023.0, 1023.0 / 896.0)
+        } else {
+            range = full ? SIMD4<Float>(0, 1, 128.0 / 255.0, 1) : SIMD4<Float>(16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0)
+        }
+        let ts: Float = ten ? 65535.0 / 65472.0 : 1
+        switch matrix {
+        case 2:
+            return UpYU(rowR: SIMD4(1, 0, 1.4746, 0), rowG: SIMD4(1, -0.164553, -0.571353, 0), rowB: SIMD4(1, 1.8814, 0, 0), range: range, misc: SIMD4(ts, 0, 0, 0))
+        case 0:
+            return UpYU(rowR: SIMD4(1, 0, 1.402, 0), rowG: SIMD4(1, -0.344136, -0.714136, 0), rowB: SIMD4(1, 1.772, 0, 0), range: range, misc: SIMD4(ts, 0, 0, 0))
+        default:
+            return UpYU(rowR: SIMD4(1, 0, 1.5748, 0), rowG: SIMD4(1, -0.187324, -0.468124, 0), rowB: SIMD4(1, 1.8556, 0, 0), range: range, misc: SIMD4(ts, 0, 0, 0))
+        }
+    }
+
+    // MARK: textures
+
+    private func floatTexture(_ w: Int, _ h: Int) -> MTLTexture? {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        d.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        d.storageMode = .private
+        return device.makeTexture(descriptor: d)
+    }
+
+    private func ensureRGB(_ w: Int, _ h: Int) -> MTLTexture? {
+        if let t = rgbTex, t.width == w, t.height == h { return t }
+        rgbTex = floatTexture(w, h)
+        scaler = nil
+        return rgbTex
+    }
+
+    private func ensureScaler(_ rgb: MTLTexture, _ outW: Int, _ outH: Int) -> Bool {
+        let key: [Int] = [rgb.width, rgb.height, outW, outH]
+        if scaler != nil && key == scalerKey && outTex != nil { return true }
         scaler = nil
         guard fxSupported else { return false }
         let d = MTLFXSpatialScalerDescriptor()
-        d.inputWidth = inW
-        d.inputHeight = inH
+        d.inputWidth = rgb.width
+        d.inputHeight = rgb.height
         d.outputWidth = outW
         d.outputHeight = outH
-        d.colorTextureFormat = .bgra8Unorm
-        d.outputTextureFormat = .bgra8Unorm
+        d.colorTextureFormat = .rgba16Float
+        d.outputTextureFormat = .rgba16Float
         d.colorProcessingMode = .perceptual
-        guard let s = d.makeSpatialScaler(device: device) else { return false }
-        let a = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: inW, height: inH, mipmapped: false)
-        a.usage = [.shaderRead, .shaderWrite, .renderTarget]
-        a.storageMode = .private
-        let b = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
-        b.usage = [.shaderRead, .shaderWrite, .renderTarget]
-        b.storageMode = .private
-        guard let ti = device.makeTexture(descriptor: a), let to = device.makeTexture(descriptor: b) else { return false }
-        inTex = ti
-        outTex = to
+        guard let s = d.makeSpatialScaler(device: device), let o = floatTexture(outW, outH) else { return false }
+        outTex = o
         scaler = s
         scalerKey = key
         return true
     }
 
-    /// gravity: 0 fit, 2 fill, anything else stretch. Returns the on-screen size of the picture.
-    func draw(_ pb: CVPixelBuffer, to layer: CAMetalLayer, gravity: Int, sharp: Float, useFX: Bool) -> Result {
-        guard let pipeline = pipeline, let cache = cache else { return .failed }
+    private func setColorSpace(_ layer: CAMetalLayer, _ matrix: Int) {
+        if tagged == matrix { return }
+        tagged = matrix
+        layer.colorspace = CGColorSpace(name: matrix == 2 ? CGColorSpace.itur_2020 : CGColorSpace.itur_709)
+    }
+
+    /// gravity: 0 fit, 2 fill, anything else stretch. `tag` is the original decoded frame (its colour info is used).
+    func draw(_ pb: CVPixelBuffer, tag: CVPixelBuffer, to layer: CAMetalLayer, gravity: Int, sharp: Float, useFX: Bool) -> Result {
+        guard let pipeYUV = pipeYUV, let pipeRGB = pipeRGB, let pipeFinal = pipeFinal, let cache = cache else { return .failed }
+        if UpscaleRenderer.isHDR(tag) { return .hdr }
         let w: Int = CVPixelBufferGetWidth(pb)
         let h: Int = CVPixelBufferGetHeight(pb)
         let dw: CGFloat = layer.drawableSize.width
@@ -332,27 +433,74 @@ final class UpscaleRenderer {
         // already as big as the screen: nothing to gain, the normal layer looks the same or better
         if useFX && outW <= w + w / 20 && outH <= h + h / 20 { return .skipped }
 
-        var cvTex: CVMetalTexture? = nil
-        let st: CVReturn = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, .bgra8Unorm, w, h, 0, &cvTex)
-        guard st == kCVReturnSuccess, let ct = cvTex, let src = CVMetalTextureGetTexture(ct) else { return .failed }
-        guard let cb = queue.makeCommandBuffer() else { return .failed }
+        let fmt: OSType = CVPixelBufferGetPixelFormatType(pb)
+        let isBGRA: Bool = fmt == kCVPixelFormatType_32BGRA
+        let isYUV: Bool = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        if !isBGRA && !isYUV { return .failed }
+        let mtx: Int = UpscaleRenderer.matrix(tag)
 
-        var sample: MTLTexture = src
-        var usedFX = false
-        if useFX && ensureScaler(w, h, min(outW, 8192), min(outH, 8192)),
-           let s = scaler, let ti = inTex, let to = outTex, let blit = cb.makeBlitCommandEncoder() {
-            blit.copy(from: src, to: ti)
-            blit.endEncoding()
-            s.colorTexture = ti
-            s.outputTexture = to
-            s.inputContentWidth = w
-            s.inputContentHeight = h
-            s.encode(commandBuffer: cb)
-            sample = to
-            usedFX = true
+        guard let cb = queue.makeCommandBuffer() else { return .failed }
+        var keep: [CVMetalTexture] = []
+        var sample: MTLTexture
+        let needFloat: Bool = isYUV || useFX
+
+        if needFloat {
+            guard let rgb = ensureRGB(w, h) else { return .failed }
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = rgb
+            pass.colorAttachments[0].loadAction = .dontCare
+            pass.colorAttachments[0].storeAction = .store
+            guard let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return .failed }
+            var u0 = UpU(scale: SIMD2<Float>(1, 1), sharp: 0)
+            enc.setVertexBytes(&u0, length: MemoryLayout<UpU>.size, index: 0)
+            if isYUV {
+                let ten: Bool = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                var yTex: CVMetalTexture? = nil
+                var cTex: CVMetalTexture? = nil
+                let cw: Int = CVPixelBufferGetWidthOfPlane(pb, 1)
+                let ch: Int = CVPixelBufferGetHeightOfPlane(pb, 1)
+                let s0: CVReturn = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, ten ? .r16Unorm : .r8Unorm, w, h, 0, &yTex)
+                let s1: CVReturn = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, ten ? .rg16Unorm : .rg8Unorm, cw, ch, 1, &cTex)
+                guard s0 == kCVReturnSuccess, s1 == kCVReturnSuccess, let yc = yTex, let cc = cTex,
+                      let yt = CVMetalTextureGetTexture(yc), let ct = CVMetalTextureGetTexture(cc) else { enc.endEncoding(); return .failed }
+                keep = [yc, cc]
+                var yu: UpYU = yuParams(fmt, mtx)
+                enc.setRenderPipelineState(pipeYUV)
+                enc.setFragmentBytes(&yu, length: MemoryLayout<UpYU>.size, index: 0)
+                enc.setFragmentTexture(yt, index: 0)
+                enc.setFragmentTexture(ct, index: 1)
+            } else {
+                var t: CVMetalTexture? = nil
+                let s0: CVReturn = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, .bgra8Unorm, w, h, 0, &t)
+                guard s0 == kCVReturnSuccess, let tc = t, let tt = CVMetalTextureGetTexture(tc) else { enc.endEncoding(); return .failed }
+                keep = [tc]
+                enc.setRenderPipelineState(pipeRGB)
+                enc.setFragmentTexture(tt, index: 0)
+            }
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            enc.endEncoding()
+            sample = rgb
+            if useFX, ensureScaler(rgb, min(outW, 8192), min(outH, 8192)), let s = scaler, let to = outTex {
+                s.colorTexture = rgb
+                s.outputTexture = to
+                s.inputContentWidth = w
+                s.inputContentHeight = h
+                s.encode(commandBuffer: cb)
+                sample = to
+            }
+        } else {
+            // 8-bit picture (AI result) drawn as it is
+            var t: CVMetalTexture? = nil
+            let s0: CVReturn = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, .bgra8Unorm, w, h, 0, &t)
+            guard s0 == kCVReturnSuccess, let tc = t, let tt = CVMetalTextureGetTexture(tc) else { return .failed }
+            keep = [tc]
+            sample = tt
         }
+        let usedFX: Bool = sample === outTex
 
         guard let drawable = layer.nextDrawable() else { return .failed }
+        setColorSpace(layer, mtx)
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
@@ -360,17 +508,18 @@ final class UpscaleRenderer {
         pass.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return .failed }
         var u = UpU(scale: SIMD2<Float>(sx, sy), sharp: sharp)
-        enc.setRenderPipelineState(pipeline)
+        enc.setRenderPipelineState(pipeFinal)
         enc.setVertexBytes(&u, length: MemoryLayout<UpU>.size, index: 0)
         enc.setFragmentBytes(&u, length: MemoryLayout<UpU>.size, index: 0)
         enc.setFragmentTexture(sample, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         enc.endEncoding()
         cb.present(drawable)
-        let keep: CVMetalTexture = ct
         let keepPB: CVPixelBuffer = pb
         cb.addCompletedHandler { _ in _ = keep; _ = keepPB }
         cb.commit()
+        frames += 1
+        if frames % 120 == 0 { CVMetalTextureCacheFlush(cache, 0) }
         return .drawn(outW, outH, usedFX)
     }
 }
@@ -529,6 +678,9 @@ final class Upscaler: ObservableObject {
     private var output: AVPlayerItemVideoOutput? = nil
     private var lastAV: CVPixelBuffer? = nil
     private var avCount: Int64 = 0
+    private var avFormatIdx = 0
+    private var avAttachedAt: Double = 0
+    private let avFormats: [OSType] = [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_32BGRA]
     private var tap: MKVFrameTap? = nil
 
     // pictures
@@ -625,12 +777,14 @@ final class Upscaler: ObservableObject {
 
     private func attachOutput() {
         guard output == nil, let it = item else { return }
+        // 10-bit YUV first (keeps every bit of 8 and 10 bit video); plain 8-bit RGB only if the system can't deliver that
         let o = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: avFormats[min(avFormatIdx, avFormats.count - 1)],
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ])
         it.add(o)
         output = o
+        avAttachedAt = CACurrentMediaTime()
     }
 
     private func detachOutput() {
@@ -653,6 +807,12 @@ final class Upscaler: ObservableObject {
     private func currentFrame() -> (id: Int64, pb: CVPixelBuffer)? {
         if let t = tap { return t.frame(at: t.now()) }
         guard let o = output else { return nil }
+        if avCount == 0 && avFormatIdx + 1 < avFormats.count && CACurrentMediaTime() - avAttachedAt > 2.5 {
+            avFormatIdx += 1
+            detachOutput()
+            attachOutput()
+            return nil
+        }
         let t: CMTime = o.itemTime(forHostTime: CACurrentMediaTime())
         if o.hasNewPixelBuffer(forItemTime: t), let pb = o.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) {
             avCount += 1
@@ -679,7 +839,7 @@ final class Upscaler: ObservableObject {
         layer?.pixelFormat = .bgra8Unorm
         layer?.framebufferOnly = true
         let l = CADisplayLink(target: target, selector: #selector(UpscaleLinkTarget.tick))
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 30)
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 120, preferred: 60)
         l.add(to: .main, forMode: .common)
         link = l
     }
@@ -724,7 +884,7 @@ final class Upscaler: ObservableObject {
         }
         dirty = false
         aiFresh = false
-        let res: UpscaleRenderer.Result = r.draw(pb, to: layer, gravity: gravity, sharp: Float(sharp), useFX: useFX)
+        let res: UpscaleRenderer.Result = r.draw(pb, tag: frame.pb, to: layer, gravity: gravity, sharp: Float(sharp), useFX: useFX)
         switch res {
         case .drawn(let w, let h, let fx):
             if !showing { layer.isHidden = false; showing = true }
@@ -736,6 +896,10 @@ final class Upscaler: ObservableObject {
         case .skipped:
             if showing { layer.isHidden = true; showing = false }
             let line = "Already as sharp as the screen, nothing to upscale."
+            if status != line { status = line }
+        case .hdr:
+            if showing { layer.isHidden = true; showing = false }
+            let line = "HDR video: the upscaler stays off so the HDR picture is kept."
             if status != line { status = line }
         case .failed:
             break

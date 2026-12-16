@@ -467,9 +467,40 @@ enum PerVideo {
         cache = m
         return m
     }
+    private static let io = DispatchQueue(label: "pu.pv.save", qos: .utility)
+    private static var pending: DispatchWorkItem? = nil
+    private static var observing = false
+
+    /// The new data is used at once; writing it to disk is done a moment later on a background queue,
+    /// so a pause / seek / track change never freezes the picture while the whole list is re-encoded.
     private static func write(_ m: [String: PerVideoData]) {
         cache = m
-        if let d = try? JSONEncoder().encode(m) { UserDefaults.standard.set(d, forKey: key) }
+        if !observing {
+            observing = true
+            let flushNow: (Notification) -> Void = { _ in PerVideo.flush() }
+            NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main, using: flushNow)
+            NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main, using: flushNow)
+            NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main, using: flushNow)
+        }
+        pending?.cancel()
+        let snap: [String: PerVideoData] = m
+        let k: String = key
+        let w = DispatchWorkItem {
+            if let d = try? JSONEncoder().encode(snap) { UserDefaults.standard.set(d, forKey: k) }
+        }
+        pending = w
+        io.asyncAfter(deadline: .now() + 0.8, execute: w)
+    }
+
+    /// Writes anything still waiting (called when the app leaves the screen).
+    static func flush() {
+        pending?.cancel()
+        pending = nil
+        guard let m = cache else { return }
+        let k: String = key
+        io.sync {
+            if let d = try? JSONEncoder().encode(m) { UserDefaults.standard.set(d, forKey: k) }
+        }
     }
     static func get(_ k: String) -> PerVideoData { all()[k] ?? PerVideoData() }
     static func update(_ k: String, _ change: (inout PerVideoData) -> Void) {

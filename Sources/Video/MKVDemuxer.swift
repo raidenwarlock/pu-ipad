@@ -38,6 +38,14 @@ struct MKVTrack {
     var pixelH: Int = 0
     var displayW: Int = 0
     var displayH: Int = 0
+    // video colour (Matroska "Colour" element, H.273 numbering); 0 = not stated
+    var colorMatrix: Int = 0
+    var colorRange: Int = 0              // 1 limited, 2 full
+    var colorTransfer: Int = 0
+    var colorPrimaries: Int = 0
+    var maxCLL: Int = 0
+    var maxFALL: Int = 0
+    var mastering: [Double]? = nil       // Rx Ry Gx Gy Bx By Wx Wy Lmax Lmin
     // audio
     var sampleRate: Double = 8000
     var outputSampleRate: Double = 0
@@ -344,6 +352,38 @@ final class MKVFile {
                     case 0xBA: t.pixelH = Int(self.readUInt(s2, e2))
                     case 0x54B0: t.displayW = Int(self.readUInt(s2, e2))
                     case 0x54BA: t.displayH = Int(self.readUInt(s2, e2))
+                    case 0x55B0:
+                        var m = [Double](repeating: -1, count: 10)
+                        self.forEachElement(from: s2, to: e2) { id3, s3, e3 in
+                            switch id3 {
+                            case 0x55B1: t.colorMatrix = Int(self.readUInt(s3, e3))
+                            case 0x55B9: t.colorRange = Int(self.readUInt(s3, e3))
+                            case 0x55BA: t.colorTransfer = Int(self.readUInt(s3, e3))
+                            case 0x55BB: t.colorPrimaries = Int(self.readUInt(s3, e3))
+                            case 0x55BC: t.maxCLL = Int(self.readUInt(s3, e3))
+                            case 0x55BD: t.maxFALL = Int(self.readUInt(s3, e3))
+                            case 0x55D0:
+                                self.forEachElement(from: s3, to: e3) { id4, s4, e4 in
+                                    let idx: Int
+                                    switch id4 {
+                                    case 0x55D1: idx = 0
+                                    case 0x55D2: idx = 1
+                                    case 0x55D3: idx = 2
+                                    case 0x55D4: idx = 3
+                                    case 0x55D5: idx = 4
+                                    case 0x55D6: idx = 5
+                                    case 0x55D7: idx = 6
+                                    case 0x55D8: idx = 7
+                                    case 0x55D9: idx = 8
+                                    case 0x55DA: idx = 9
+                                    default: return
+                                    }
+                                    m[idx] = self.readFloat(s4, e4)
+                                }
+                                if !m.contains(where: { $0 < 0 }) { t.mastering = m }
+                            default: break
+                            }
+                        }
                     default: break
                     }
                 }

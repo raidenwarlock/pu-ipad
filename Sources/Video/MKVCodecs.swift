@@ -99,6 +99,61 @@ enum MKVCodecs {
 
     // MARK: video
 
+    /// Tells the decoder / screen how the colours are meant to look (HDR10, HLG, wide colour...), from the file's Colour info.
+    /// Only what the file states is set, so anything already in the video stream itself is left alone.
+    private static func addColorInfo(_ t: MKVTrack, into ext: inout [String: Any]) {
+        switch t.colorPrimaries {
+        case 1: ext[kCMFormatDescriptionExtension_ColorPrimaries as String] = kCMFormatDescriptionColorPrimaries_ITU_R_709_2
+        case 5: ext[kCMFormatDescriptionExtension_ColorPrimaries as String] = kCMFormatDescriptionColorPrimaries_EBU_3213
+        case 6, 7: ext[kCMFormatDescriptionExtension_ColorPrimaries as String] = kCMFormatDescriptionColorPrimaries_SMPTE_C
+        case 9: ext[kCMFormatDescriptionExtension_ColorPrimaries as String] = kCMFormatDescriptionColorPrimaries_ITU_R_2020
+        case 11: ext[kCMFormatDescriptionExtension_ColorPrimaries as String] = kCMFormatDescriptionColorPrimaries_DCI_P3
+        case 12: ext[kCMFormatDescriptionExtension_ColorPrimaries as String] = kCMFormatDescriptionColorPrimaries_P3_D65
+        default: break
+        }
+        switch t.colorTransfer {
+        case 1, 6, 14, 15: ext[kCMFormatDescriptionExtension_TransferFunction as String] = kCMFormatDescriptionTransferFunction_ITU_R_709_2
+        case 16: ext[kCMFormatDescriptionExtension_TransferFunction as String] = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ
+        case 18: ext[kCMFormatDescriptionExtension_TransferFunction as String] = kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG
+        case 13: ext[kCMFormatDescriptionExtension_TransferFunction as String] = kCMFormatDescriptionTransferFunction_sRGB
+        case 8: ext[kCMFormatDescriptionExtension_TransferFunction as String] = kCMFormatDescriptionTransferFunction_Linear
+        default: break
+        }
+        switch t.colorMatrix {
+        case 1: ext[kCMFormatDescriptionExtension_YCbCrMatrix as String] = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
+        case 5, 6: ext[kCMFormatDescriptionExtension_YCbCrMatrix as String] = kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4
+        case 7: ext[kCMFormatDescriptionExtension_YCbCrMatrix as String] = kCMFormatDescriptionYCbCrMatrix_SMPTE_240M_1995
+        case 9, 10: ext[kCMFormatDescriptionExtension_YCbCrMatrix as String] = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
+        default: break
+        }
+        if t.colorRange == 1 { ext[kCMFormatDescriptionExtension_FullRangeVideo as String] = false }
+        if t.colorRange == 2 { ext[kCMFormatDescriptionExtension_FullRangeVideo as String] = true }
+        if let m = t.mastering {
+            func be16(_ v: Double, _ unit: Double) -> [UInt8] {
+                let n: UInt16 = UInt16(max(0, min(65535, (v * unit).rounded())))
+                return [UInt8(n >> 8), UInt8(n & 0xFF)]
+            }
+            func be32(_ v: Double, _ unit: Double) -> [UInt8] {
+                let n: UInt32 = UInt32(max(0, min(Double(UInt32.max), (v * unit).rounded())))
+                return [UInt8(n >> 24), UInt8((n >> 16) & 0xFF), UInt8((n >> 8) & 0xFF), UInt8(n & 0xFF)]
+            }
+            var b: [UInt8] = []
+            // green, blue, red primaries, then white point (chromaticity in 0.00002 steps)
+            b += be16(m[2], 50000) + be16(m[3], 50000)
+            b += be16(m[4], 50000) + be16(m[5], 50000)
+            b += be16(m[0], 50000) + be16(m[1], 50000)
+            b += be16(m[6], 50000) + be16(m[7], 50000)
+            // max / min luminance in 0.0001 cd/m2
+            b += be32(m[8], 10000) + be32(m[9], 10000)
+            ext[kCMFormatDescriptionExtension_MasteringDisplayColorVolume as String] = Data(b)
+        }
+        if t.maxCLL > 0 || t.maxFALL > 0 {
+            let a: UInt16 = UInt16(min(max(t.maxCLL, 0), 65535))
+            let f: UInt16 = UInt16(min(max(t.maxFALL, 0), 65535))
+            ext[kCMFormatDescriptionExtension_ContentLightLevelInfo as String] = Data([UInt8(a >> 8), UInt8(a & 0xFF), UInt8(f >> 8), UInt8(f & 0xFF)])
+        }
+    }
+
     static func videoFormat(_ t: MKVTrack) -> (desc: CMVideoFormatDescription?, error: String?) {
         if t.unsupportedEncoding { return (nil, "This video track is compressed or encrypted in a way that isn't supported.") }
         var codec: CMVideoCodecType = 0
@@ -132,6 +187,7 @@ enum MKVCodecs {
                 ] as [String: Int]
             }
         }
+        addColorInfo(t, into: &ext)
         var fd: CMVideoFormatDescription? = nil
         let st = CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault, codecType: codec,
                                                 width: Int32(max(t.pixelW, 16)), height: Int32(max(t.pixelH, 16)),

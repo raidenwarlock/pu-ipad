@@ -368,7 +368,7 @@ struct VaultHost: View {
             Color.black.ignoresSafeArea()
             if !setUp { VaultCreate(done: { setUp = true; unlocked = true }, cancel: { dismiss() }) }
             else if !unlocked { VaultLockScreen(unlock: { unlocked = true }, cancel: { dismiss() }) }
-            else { VaultMain(vm: vm, lock: { lockNow() }, close: { lockNow(); dismiss() }) }
+            else { SafeMain(vm: vm, lock: { lockNow() }, close: { lockNow(); dismiss() }) }
             if phase != .active { Color.black.ignoresSafeArea() }   // nothing on the app switcher
         }
         .preferredColorScheme(.dark)
@@ -434,7 +434,7 @@ struct VaultLockScreen: View {
     }
 }
 
-struct VaultMain: View {
+struct SafeMain: View {
     @ObservedObject var vm: VaultModel
     let lock: () -> Void
     let close: () -> Void
@@ -464,7 +464,7 @@ struct VaultMain: View {
                 }
             } else {
                 ScrollView {
-                    LazyVGrid(columns: cols, spacing: 3) { ForEach(vm.entries) { e in VaultCell(e: e, vm: vm, open: { open(e) }) } }.padding(3).padding(.bottom, 90)
+                    LazyVGrid(columns: cols, spacing: 3) { ForEach(vm.entries) { e in SafeCell(e: e, vm: vm, open: { open(e) }) } }.padding(3).padding(.bottom, 90)
                 }
             }
             if !vm.selection.isEmpty {
@@ -529,7 +529,7 @@ struct VaultMain: View {
     }
 }
 
-struct VaultCell: View {
+struct SafeCell: View {
     let e: VEntry
     @ObservedObject var vm: VaultModel
     let open: () -> Void

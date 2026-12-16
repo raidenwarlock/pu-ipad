@@ -171,6 +171,9 @@ final class PlayerModel: ObservableObject {
     @Published var capStyle = CaptionStyle()
     @Published var showTracks = false
     @Published var showIntro = false
+    /// the queue is a list of network channels: shows the channel list button
+    @Published var isNetList = false
+    @Published var showChannels = false
     @Published var syncTarget: SyncTarget? = nil
     @Published var showCap = false
     @Published var showSubPicker = false
@@ -266,6 +269,7 @@ final class PlayerModel: ObservableObject {
         if started { return }
         started = true
         items = request.items
+        isNetList = request.items.count > 1 && request.items.allSatisfy { $0.key.hasPrefix("net:") }
         library = request.library
         index = min(max(request.start, 0), max(items.count - 1, 0))
         initialBrightness = UIScreen.main.brightness
@@ -448,10 +452,10 @@ final class PlayerModel: ObservableObject {
         applyMute()
 
         let url: URL = resolveURL(item)
-        VideoHistory.record(uri: item.key, title: item.title, bookmark: item.bookmark)
+        if !item.key.hasPrefix("net:") { VideoHistory.record(uri: item.key, title: item.title, bookmark: item.bookmark) }
         switchLevels(to: item)
 
-        if MKVProbe.isMatroska(url) {
+        if url.isFileURL && MKVProbe.isMatroska(url) {
             loadMatroska(item: item, url: url, gen: gen)
             return
         }
@@ -488,7 +492,7 @@ final class PlayerModel: ObservableObject {
             .store(in: &itemBag)
 
         player.replaceCurrentItem(with: pItem)
-        let saved: Int64 = PerVideo.get(item.key).positionMs ?? 0
+        let saved: Int64 = item.key.hasPrefix("net:") ? 0 : (PerVideo.get(item.key).positionMs ?? 0)      // streams start from the top
         if saved > 0 {
             pos = saved
             player.seek(to: cm(saved), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -588,6 +592,25 @@ final class PlayerModel: ObservableObject {
             guard let self, !Task.isCancelled, self.generation == gen else { return }
             self.suggestResult = r
         }
+    }
+
+    // MARK: network channel list
+
+    /// (queue index, title) of the channels that match the search words.
+    func channelRows(_ q: String) -> [(Int, String)] {
+        let words: [String] = q.lowercased().split(separator: " ").map(String.init)
+        var out: [(Int, String)] = []
+        for (i, it) in items.enumerated() {
+            if words.isEmpty || words.allSatisfy({ it.title.lowercased().contains($0) }) { out.append((i, it.title)) }
+        }
+        return out
+    }
+
+    func jump(_ i: Int) {
+        guard items.indices.contains(i), i != index else { return }
+        savePosition()
+        load(i)
+        hudBump += 1
     }
 
     // MARK: up next (the tray that fills up, then plays the next video)
@@ -2172,6 +2195,7 @@ struct PlayerHUD: View {
                 PlayerRoundBtn(action: { model.rotateTapped() }) {
                     Image(systemName: "rotate.left").font(.system(size: 20)).foregroundStyle(.white)
                 }
+                PlayerRoutePicker().frame(width: 44, height: 44)
                 if !model.suggestResult.items.isEmpty {
                     Button { model.showNext = true; model.hudBump += 1 } label: {
                         HStack(spacing: 6) {
@@ -2224,6 +2248,9 @@ struct PlayerHUD: View {
                     PlayerHudIcon(symbol: "lock.fill") { model.locked = true; model.hud = true; model.hudBump += 1 }
                     PlayerCCButton(sub: model.sub) { model.showTracks = true; model.hudBump += 1 }
                     PlayerIntroButton(model: model) { model.showIntro = true; model.hudBump += 1 }
+                    if model.isNetList {
+                        PlayerHudIcon(symbol: "list.bullet") { model.showChannels = true; model.hudBump += 1 }
+                    }
                     Spacer(minLength: 0)
                 }
                 HStack(spacing: 0) {
@@ -2312,6 +2339,13 @@ struct VideoPlayerScreen: View {
                     TrackPanel(model: model, sub: model.sub, container: geo.size)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+                if model.showChannels && !model.inPip {
+                    Color.black.opacity(0.35).contentShape(Rectangle())
+                        .onTapGesture { model.showChannels = false; model.hudBump += 1 }
+                        .transition(.opacity)
+                    ChannelPanel(model: model, container: geo.size)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
                 if model.showIntro && !model.inPip {
                     Color.black.opacity(0.35).contentShape(Rectangle())
                         .onTapGesture { model.showIntro = false; model.hudBump += 1 }
@@ -2337,6 +2371,7 @@ struct VideoPlayerScreen: View {
             }
             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: model.showNext)
             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: model.showTracks)
+            .animation(.spring(response: 0.42, dampingFraction: 0.86), value: model.showChannels)
             .animation(.easeInOut(duration: 0.32), value: model.syncTarget != nil)
             .coordinateSpace(name: "pl")
             .frame(width: geo.size.width, height: geo.size.height)
@@ -2355,9 +2390,9 @@ struct VideoPlayerScreen: View {
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
-        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)|\(model.showNext)|\(model.showIntro)") {
+        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)|\(model.showNext)|\(model.showIntro)|\(model.showChannels)") {
             // auto-hide the HUD while playing
-            if model.hud && model.isPlaying && !model.showTracks && !model.showCap && !model.showNext && !model.showIntro {
+            if model.hud && model.isPlaying && !model.showTracks && !model.showCap && !model.showNext && !model.showIntro && !model.showChannels {
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 if !Task.isCancelled { model.hud = false }
             }

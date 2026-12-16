@@ -73,6 +73,72 @@ enum NetStore {
     }
 }
 
+// MARK: - protection: secure streaming and ad filter (same idea as the Music page)
+
+enum NetGuard {
+    private static func flag(_ k: String) -> Bool { UserDefaults.standard.object(forKey: k) as? Bool ?? true }
+    /// https only, no logins inside links, no addresses that point at this iPad
+    static var secure: Bool { flag("video_net_secure") }
+    /// with secure streaming on: still allow addresses on your own network (a NAS)
+    static var allowLocal: Bool { flag("video_net_local") }
+    /// hide channels and links that look like ads
+    static var adFilter: Bool { flag("video_net_adfilter") }
+
+    private static func loopback(_ host: String) -> Bool {
+        let h: String = host.lowercased()
+        return h == "localhost" || h.hasSuffix(".localhost") || h == "::1" || h == "[::1]" || h.hasPrefix("127.") || h == "0.0.0.0"
+    }
+
+    /// nil when the link may be used, otherwise the reason it can't.
+    static func check(_ u: URL) -> String? {
+        guard let s = u.scheme?.lowercased(), s == "http" || s == "https", let host = u.host, !host.isEmpty else {
+            return "Only http and https links are supported."
+        }
+        guard secure else { return nil }
+        if u.user != nil || u.password != nil { return "Secure streaming blocks links with a user name or password inside." }
+        if SecureStream.privateHost(host) {
+            if loopback(host) { return "Secure streaming blocks addresses that point at this iPad." }
+            if !allowLocal { return "Secure streaming blocks addresses on your own network. Turn on “Allow my home network” for a NAS." }
+            return nil                                  // a device on your own network may use plain http
+        }
+        if s != "https" { return "Secure streaming only plays https links. Turn it off to allow plain http." }
+        return nil
+    }
+
+    static func check(_ s: String) -> String? {
+        guard let u = URL(string: s) else { return "That link can't be read." }
+        return check(u)
+    }
+}
+
+enum NetAds {
+    private static let domains: [String] = [
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adnxs.com", "adsrvr.org", "pubmatic.com",
+        "taboola.com", "outbrain.com", "criteo.com", "criteo.net", "adform.net", "moatads.com", "rubiconproject.com",
+        "openx.net", "smartadserver.com", "imasdk.googleapis.com", "advertising.com", "adcolony.com", "applovin.com",
+        "unityads.unity3d.com", "mopub.com", "yieldmo.com", "amazon-adsystem.com", "casalemedia.com", "serving-sys.com",
+    ]
+
+    static func badHost(_ host: String) -> Bool {
+        let h: String = host.lowercased()
+        if h.hasPrefix("ads.") || h.hasPrefix("adserver.") || h.hasPrefix("adservice.") || h.hasPrefix("adserv.") { return true }
+        return domains.contains { h == $0 || h.hasSuffix("." + $0) }
+    }
+
+    private static let nameRx: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "\\badvert(isement|isements|isers?|ising)?\\b|\\bsponsored\\b|[\\[(]\\s*ads?\\s*[\\])]|\\bads?\\s*(break|only|channel|stream)\\b",
+        options: [.caseInsensitive])
+
+    static func isAd(_ c: NetChannel) -> Bool {
+        if let h = URL(string: c.url)?.host, badHost(h) { return true }
+        let g: String = c.group.lowercased().trimmingCharacters(in: .whitespaces)
+        if g == "ads" || g == "ad" || g == "advertisement" || g == "advertisements" || g == "advertising" { return true }
+        guard let rx = nameRx else { return false }
+        let n: String = c.name
+        return rx.firstMatch(in: n, range: NSRange(location: 0, length: (n as NSString).length)) != nil
+    }
+}
+
 // MARK: - M3U / M3U8
 
 enum M3U {
@@ -146,20 +212,43 @@ enum M3U {
 enum NetFetchError: Error {
     case http(Int)
     case tooBig
+    case blocked(String)
     var message: String {
         switch self {
         case .http(let c): return "The server answered \(c)."
         case .tooBig: return "That list is too big."
+        case .blocked(let why): return why
         }
     }
 }
 
 enum NetFetch {
+    /// A redirect to an address the protection refuses is not followed.
+    private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            if let u = request.url, NetGuard.check(u) == nil { completionHandler(request) } else { completionHandler(nil) }
+        }
+    }
+
+    /// No cookies, no cache, TLS 1.2 or newer.
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieAcceptPolicy = .never
+        c.httpShouldSetCookies = false
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.tlsMinimumSupportedProtocolVersion = .TLSv12
+        c.timeoutIntervalForRequest = 25
+        return URLSession(configuration: c, delegate: RedirectGuard(), delegateQueue: nil)
+    }()
+
     static func text(_ url: URL) async throws -> String {
+        if let why = NetGuard.check(url) { throw NetFetchError.blocked(why) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 25
         req.setValue("Mozilla/5.0 (iPad; probably useless)", forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { throw NetFetchError.http(h.statusCode) }
         if data.count > 40_000_000 { throw NetFetchError.tooBig }
         return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
@@ -186,6 +275,11 @@ final class NetModel: ObservableObject {
         error = nil
         guard let url = NetStore.normalize(raw) else {
             error = "That isn't a web address. Use an http:// or https:// link."
+            return nil
+        }
+        if let why = NetGuard.check(url) { error = why; return nil }
+        if NetGuard.adFilter, NetAds.badHost(url.host ?? "") {
+            error = "That link points at an ad server, so it was blocked."
             return nil
         }
         if let ex = streams.first(where: { $0.url == url.absoluteString }) { return ex }
@@ -240,6 +334,7 @@ final class NetModel: ObservableObject {
     /// Loads a channel list again from its link.
     func refresh(_ s: NetStream) async -> String {
         guard s.isPlaylist, let url = URL(string: s.url) else { return "Nothing to refresh." }
+        if let why = NetGuard.check(url) { return why }
         busy = true
         defer { busy = false }
         do {
@@ -270,6 +365,9 @@ struct NetworkPage: View {
     @State private var nameText = ""
     @State private var renaming: NetStream? = nil
     @State private var renameText = ""
+    @AppStorage("video_net_secure") private var secure = true
+    @AppStorage("video_net_local") private var allowLocal = true
+    @AppStorage("video_net_adfilter") private var adFilter = true
 
     var body: some View {
         if let s = open {
@@ -278,6 +376,7 @@ struct NetworkPage: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     addCard
+                    protectionCard
                     if m.streams.isEmpty {
                         Text("Nothing saved yet. Paste a stream link (HLS .m3u8, MP4 …) or an M3U playlist above. Saved streams stay in this list.")
                             .font(VP.mono(13)).foregroundStyle(VP.pageSub).padding(24)
@@ -328,6 +427,36 @@ struct NetworkPage: View {
         .padding(.horizontal, 16).padding(.vertical, 12)
     }
 
+    private var protectionCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Protection").font(VP.mono(15, .bold)).foregroundStyle(VP.ink)
+            Toggle(isOn: $secure) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Secure streaming").font(VP.mono(14)).foregroundStyle(VP.ink)
+                    Text("Only https links, no logins inside links, nothing pointing at this iPad. Playlists load without cookies or cache.")
+                        .font(VP.mono(11)).foregroundStyle(VP.pageSub)
+                }
+            }
+            if secure {
+                Toggle(isOn: $allowLocal) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Allow my home network").font(VP.mono(14)).foregroundStyle(VP.ink)
+                        Text("Lets a NAS or media server on your Wi-Fi use plain http.").font(VP.mono(11)).foregroundStyle(VP.pageSub)
+                    }
+                }
+            }
+            Toggle(isOn: $adFilter) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Hide ads").font(VP.mono(14)).foregroundStyle(VP.ink)
+                    Text("Hides channels named like ads and links on ad-network servers. It can't remove ads inside a video.")
+                        .font(VP.mono(11)).foregroundStyle(VP.pageSub)
+                }
+            }
+        }
+        .tint(VP.ink)
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+
     private func pill(_ text: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(text).font(VP.mono(14, .bold)).foregroundStyle(VP.ink)
@@ -349,6 +478,7 @@ struct NetworkPage: View {
     }
 
     private func playStream(_ s: NetStream) {
+        if let why = NetGuard.check(s.url) { toast(why); return }
         guard let item = NetStore.playItem(url: s.url, title: s.name) else { toast("That link can't be played."); return }
         onPlay([item], 0)
     }
@@ -400,15 +530,18 @@ struct NetChannelList: View {
     @State private var group = ""
     @State private var loaded = false
 
+    /// the channels without the ones that look like ads (when the ad filter is on)
+    private var visible: [NetChannel] { NetGuard.adFilter ? channels.filter { !NetAds.isAd($0) } : channels }
+
     private var groups: [String] {
         var count: [String: Int] = [:]
-        for c in channels where !c.group.isEmpty { count[c.group, default: 0] += 1 }
+        for c in visible where !c.group.isEmpty { count[c.group, default: 0] += 1 }
         return count.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(40).map { $0.key }
     }
 
     private var filtered: [NetChannel] {
         let words: [String] = query.lowercased().split(separator: " ").map(String.init)
-        return channels.filter { c in
+        return visible.filter { c in
             if !group.isEmpty && c.group != group { return false }
             if words.isEmpty { return true }
             let hay: String = (c.name + " " + c.group).lowercased()
@@ -451,7 +584,8 @@ struct NetChannelList: View {
             } else if list.isEmpty {
                 MessageView("No channel matches “\(query)”.")
             } else {
-                Text(plural(list.count, "channel") + (list.count == channels.count ? "" : " of \(channels.count)"))
+                Text(plural(list.count, "channel") + (list.count == channels.count ? "" : " of \(channels.count)")
+                     + (NetGuard.adFilter && visible.count < channels.count ? " · \(channels.count - visible.count) hidden as ads" : ""))
                     .font(VP.mono(11)).foregroundStyle(VP.pageSub).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18)
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -499,15 +633,17 @@ struct NetChannelList: View {
                 if !c.group.isEmpty { Text(c.group).font(VP.mono(11)).foregroundStyle(VP.pageSub).lineLimit(1) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "play.fill").font(.system(size: 13)).foregroundStyle(VP.pageSub)
+            Image(systemName: NetGuard.check(c.url) == nil ? "play.fill" : "lock.fill").font(.system(size: 13)).foregroundStyle(VP.pageSub)
         }
+        .opacity(NetGuard.check(c.url) == nil ? 1 : 0.45)
         .padding(.horizontal, 18).padding(.vertical, 6)
         .contentShape(Rectangle())
     }
 
     private func play(_ c: NetChannel, in list: [NetChannel]) {
-        // the whole filtered list becomes the queue, so previous / next and the in-player channel list follow it
-        let items: [PlayItem] = list.compactMap { NetStore.playItem(url: $0.url, title: $0.name) }
+        if let why = NetGuard.check(c.url) { toast(why); return }
+        // the whole filtered list (minus blocked links) becomes the queue, so previous / next and the in-player channel list follow it
+        let items: [PlayItem] = list.filter { NetGuard.check($0.url) == nil }.compactMap { NetStore.playItem(url: $0.url, title: $0.name) }
         guard let i = items.firstIndex(where: { $0.url.absoluteString == c.url }) else { toast("That link can't be played."); return }
         onPlay(items, i)
     }

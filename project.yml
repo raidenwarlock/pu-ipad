@@ -53,6 +53,7 @@ targets:
         UIUserInterfaceStyle: Dark
         NSCameraUsageDescription: Used to scan paper documents into a PDF.
         NSFaceIDUsageDescription: Opens the Vault with Face ID.
+        NSLocalNetworkUsageDescription: Plays streams from devices on your home network.
         CFBundleURLTypes:
           - CFBundleURLName: com.rwproductions.probablyuseless.magnet
             CFBundleURLSchemes: [magnet]

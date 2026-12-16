@@ -380,8 +380,13 @@ enum IntroOnline {
         return nil
     }
 
-    /// (start, end) of the intro in ms, or nil when nobody has marked it.
-    static func find(title: String, durationMs: Int64) async -> (Int64, Int64)? {
+    private static var lastKey = ""
+    private static var lastObj: [String: Any]? = nil
+
+    /// The whole TheIntroDB answer for this video (kept for a moment so intro and outro share one request).
+    private static func media(title: String, durationMs: Int64) async -> [String: Any]? {
+        let ck: String = title + "|" + String(durationMs / 60_000)
+        if ck == lastKey, let o = lastObj { return o }
         let ep = VideoNaming.episode(title)
         let name: String = VideoNaming.searchName(title)
         if name.count < 2 { return nil }
@@ -403,7 +408,29 @@ enum IntroOnline {
         req.timeoutInterval = 12
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        lastKey = ck
+        lastObj = obj
+        return obj
+    }
+
+    /// (start, end) of the end credits in ms; end is nil when they run to the end of the video.
+    static func findCredits(title: String, durationMs: Int64) async -> (Int64, Int64?)? {
+        guard let obj = await media(title: title, durationMs: durationMs),
+              let segs = obj["credits"] as? [[String: Any]] else { return nil }
+        var best: (Int64, Int64?)? = nil
+        for seg in segs {
+            guard let s = num(seg["start_ms"]) ?? num(seg["startMs"]), s > 0 else { continue }
+            let e: Int64? = num(seg["end_ms"]) ?? num(seg["endMs"])
+            if let e = e, e <= s { continue }
+            if best == nil || s > best!.0 { best = (s, e) }
+        }
+        return best
+    }
+
+    /// (start, end) of the intro in ms, or nil when nobody has marked it.
+    static func find(title: String, durationMs: Int64) async -> (Int64, Int64)? {
+        guard let obj = await media(title: title, durationMs: durationMs),
               let intros = obj["intro"] as? [[String: Any]] else { return nil }
         for seg in intros {
             let s: Int64 = num(seg["start_ms"]) ?? num(seg["startMs"]) ?? 0

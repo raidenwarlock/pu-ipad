@@ -356,6 +356,9 @@ struct PerVideoData: Codable {
     var introStartMs: Int64?
     var introEndMs: Int64?
     var introTried: Bool?
+    var outroStartMs: Int64?
+    var outroEndMs: Int64?
+    var outroTried: Bool?
     var audioBookmark: Data?
     var audioName: String?
     var audioOffsetMs: Int64?
@@ -425,6 +428,25 @@ enum IntroStore {
     static func set(_ show: String, _ s: Int64, _ e: Int64) {
         var d: [String: Any] = UserDefaults.standard.dictionary(forKey: key) ?? [:]
         d[show] = [Int(s), Int(e)]
+        UserDefaults.standard.set(d, forKey: key)
+    }
+    static func remove(_ show: String) {
+        var d: [String: Any] = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        d.removeValue(forKey: show)
+        UserDefaults.standard.set(d, forKey: key)
+    }
+}
+
+/// Outro (end credits) remembered per show as "how long before the end it starts", since episodes differ in length.
+enum OutroStore {
+    private static let key = "video_outro_show"
+    static func get(_ show: String) -> Int64? {
+        guard let d = UserDefaults.standard.dictionary(forKey: key), let t = d[show] as? Int, t > 0 else { return nil }
+        return Int64(t)
+    }
+    static func set(_ show: String, tailMs: Int64) {
+        var d: [String: Any] = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        d[show] = Int(tailMs)
         UserDefaults.standard.set(d, forKey: key)
     }
     static func remove(_ show: String) {

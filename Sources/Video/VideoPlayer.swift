@@ -184,6 +184,9 @@ final class PlayerModel: ObservableObject {
     @Published var introStart: Int64? = nil
     @Published var introEnd: Int64? = nil
     @Published var introActive = false
+    @Published var outroStart: Int64? = nil
+    @Published var outroEnd: Int64? = nil
+    @Published var outroActive = false
     @Published var suggestResult = VideoSuggestResult()
     @Published var showNext = false
     /// the suggestion that is filling up (it starts when the fill is full); nil when nothing is counting down
@@ -228,6 +231,7 @@ final class PlayerModel: ObservableObject {
     private var started = false
     private var finished = false
     private var ended = false
+    var isEnded: Bool { ended }
     private var accessURL: URL? = nil
 
     // observers
@@ -436,6 +440,9 @@ final class PlayerModel: ObservableObject {
         introStart = nil
         introEnd = nil
         introActive = false
+        outroStart = nil
+        outroEnd = nil
+        outroActive = false
         showIntro = false
         syncTarget = nil
         legibleSeen = false
@@ -505,6 +512,7 @@ final class PlayerModel: ObservableObject {
         restoreExternalSub(for: item, gen: gen)
         restoreExternalAudio(for: item, gen: gen)
         loadIntro(for: item, pItem: pItem, gen: gen)
+        loadOutro(for: item, pItem: pItem, gen: gen)
         refreshSuggestions(for: item, gen: gen)
     }
 
@@ -571,6 +579,7 @@ final class PlayerModel: ObservableObject {
         restoreExternalSub(for: item, gen: gen)
         restoreExternalAudio(for: item, gen: gen)
         loadIntro(for: item, pItem: nil, gen: gen)
+        loadOutro(for: item, pItem: nil, gen: gen)
         refreshSuggestions(for: item, gen: gen)
         applySubPref()
     }
@@ -1190,6 +1199,126 @@ final class PlayerModel: ObservableObject {
                 if let f = found { d.introStartMs = f.0; d.introEndMs = f.1 }
             }
             if let f = found { self.introStart = f.0; self.introEnd = f.1 }
+        }
+    }
+
+    // MARK: skip outro (end credits)
+
+    private func loadOutro(for item: PlayItem, pItem: AVPlayerItem?, gen: Int) {
+        let d0: PerVideoData = PerVideo.get(item.key)
+        if let s = d0.outroStartMs {
+            outroStart = s; outroEnd = d0.outroEndMs
+            return
+        }
+        Task { @MainActor in
+            func looksLikeOutro(_ name: String) -> Bool {
+                let low: String = name.lowercased()
+                if low.contains("opening") { return false }
+                return low.contains("outro") || low.contains("credits") || low.contains("closing")
+                    || low == "ending" || low.hasPrefix("ending ") || low == "ed" || low.hasPrefix("ed ")
+            }
+            // the picture's length is needed to know whether a window runs to the very end
+            var total: Int64 = 0
+            for _ in 0..<24 {
+                total = max(self.itemDurationMs(), 0)
+                if total > 0 || gen != self.generation { break }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            if gen != self.generation { return }
+            func window(_ s: Int64, _ e: Int64) -> (Int64, Int64?) {
+                return (s, (total > 0 && e >= total - 3000) ? nil : e)
+            }
+            if let eng = self.engine, pItem == nil {
+                for c in eng.chapters where looksLikeOutro(c.title) {
+                    let s: Int64 = c.startNs / 1_000_000
+                    let e: Int64 = c.endNs / 1_000_000
+                    if s > 0 && e > s {
+                        let w = window(s, e)
+                        self.outroStart = w.0
+                        self.outroEnd = w.1
+                    }
+                    return
+                }
+            }
+            if let pItem = pItem {
+                if let groups = try? await pItem.asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: ["en"]) {
+                    for g in groups {
+                        var name = ""
+                        for md in g.items where md.identifier == .commonIdentifierTitle {
+                            if let t = try? await md.load(.stringValue) { name = t }
+                        }
+                        if looksLikeOutro(name) {
+                            let s: Int64 = Int64(max(g.timeRange.start.seconds, 0) * 1000)
+                            let e: Int64 = Int64(max(g.timeRange.end.seconds, 0) * 1000)
+                            if gen == self.generation && s > 0 && e > s {
+                                let w = window(s, e)
+                                self.outroStart = w.0
+                                self.outroEnd = w.1
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+            if gen != self.generation { return }
+            // same show, earlier episode: credits start this long before the end
+            if total > 0, let ep = VideoNaming.episode(item.title), let tail = OutroStore.get(ep.show), tail < total {
+                self.outroStart = total - tail
+                self.outroEnd = nil
+                return
+            }
+            guard IntroOnline.enabled, PerVideo.get(item.key).outroTried != true else { return }
+            let found: (Int64, Int64?)? = await IntroOnline.findCredits(title: item.title, durationMs: total)
+            if gen != self.generation { return }
+            PerVideo.update(item.key) { d in
+                d.outroTried = true
+                if let f = found { d.outroStartMs = f.0; d.outroEndMs = f.1 }
+            }
+            if let f = found { self.outroStart = f.0; self.outroEnd = f.1 }
+        }
+    }
+
+    /// Jump past the credits, or when they run to the end, finish the video (next episode / Watch Next).
+    func skipOutro() {
+        outroActive = false
+        let d: Int64 = max(itemDurationMs(), dur)
+        if let e = outroEnd, d <= 0 || e < d - 2500 {
+            seekExact(e)
+            hudBump += 1
+            return
+        }
+        itemEnded()
+    }
+
+    func markOutroStart() {
+        outroStart = currentMs()
+        outroEnd = nil
+        saveOutro()
+        hudBump += 1
+    }
+
+    func clearOutro() {
+        outroStart = nil
+        outroEnd = nil
+        outroActive = false
+        saveOutro()
+        hudBump += 1
+    }
+
+    private func saveOutro() {
+        guard index < items.count else { return }
+        let it: PlayItem = items[index]
+        let s: Int64? = outroStart
+        let e: Int64? = outroEnd
+        PerVideo.update(it.key) { d in
+            d.outroStartMs = s
+            d.outroEndMs = e
+            if s == nil { d.outroTried = true }
+        }
+        if let ep = VideoNaming.episode(it.title) {
+            let total: Int64 = max(itemDurationMs(), dur)
+            if let s = s, e == nil, total > s { OutroStore.set(ep.show, tailMs: total - s) }
+            else if s == nil { OutroStore.remove(ep.show) }
         }
     }
 
@@ -2044,7 +2173,7 @@ private struct PlayerIntroButton: View {
     @ObservedObject var model: PlayerModel
     let action: () -> Void
     var body: some View {
-        let has: Bool = model.introStart != nil && model.introEnd != nil
+        let has: Bool = (model.introStart != nil && model.introEnd != nil) || model.outroStart != nil
         Button(action: action) {
             Image(systemName: "forward.end.alt.fill")
                 .font(.system(size: 20, weight: .regular))
@@ -2397,12 +2526,23 @@ struct VideoPlayerScreen: View {
                 if !Task.isCancelled { model.hud = false }
             }
         }
-        .task(id: "\(model.introStart ?? -1)|\(model.introEnd ?? -1)|\(model.currentIndex)") {
-            guard let s = model.introStart, let e = model.introEnd else { model.introActive = false; return }
+        .task(id: "\(model.introStart ?? -1)|\(model.introEnd ?? -1)|\(model.outroStart ?? -1)|\(model.outroEnd ?? -1)|\(model.currentIndex)") {
+            let hasIntro: Bool = model.introStart != nil && model.introEnd != nil
+            if !hasIntro { model.introActive = false }
+            if model.outroStart == nil { model.outroActive = false }
+            guard hasIntro || model.outroStart != nil else { return }
             while !Task.isCancelled {
                 let p: Int64 = model.currentMs()
-                let on: Bool = p >= s && p < e - 1500
-                if on != model.introActive { model.introActive = on }
+                if let s = model.introStart, let e = model.introEnd {
+                    let on: Bool = p >= s && p < e - 1500
+                    if on != model.introActive { model.introActive = on }
+                }
+                if let s = model.outroStart {
+                    let d: Int64 = max(model.itemDurationMs(), model.dur)
+                    let stop: Int64 = model.outroEnd.map { $0 - 1500 } ?? (d > 0 ? d - 1000 : Int64.max)
+                    let on: Bool = p >= s && p < stop && !model.isEnded
+                    if on != model.outroActive { model.outroActive = on }
+                }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
@@ -2465,14 +2605,14 @@ struct VideoPlayerScreen: View {
                 ProgressView().progressViewStyle(.circular).tint(VP.accent).scaleEffect(1.4)
                     .allowsHitTesting(false)
             }
-            if model.introActive && !model.showTracks && !model.showNext && !model.showIntro {
+            if (model.introActive || model.outroActive) && !model.showTracks && !model.showNext && !model.showIntro {
                 VStack {
                     Spacer()
                     HStack {
                         Spacer()
-                        Button { model.skipIntro() } label: {
+                        Button { if model.introActive { model.skipIntro() } else { model.skipOutro() } } label: {
                             HStack(spacing: 8) {
-                                Text("Skip intro").font(.system(size: 17, weight: .semibold))
+                                Text(model.introActive ? "Skip intro" : "Skip outro").font(.system(size: 17, weight: .semibold))
                                 Image(systemName: "forward.end.fill").font(.system(size: 14))
                             }
                             .foregroundStyle(.white)
@@ -2483,7 +2623,7 @@ struct VideoPlayerScreen: View {
                         .buttonStyle(.plain)
                     }
                     .padding(.trailing, max(geo.safeAreaInsets.trailing, 20) + 14)
-                    .padding(.bottom, model.hud ? 140 : 56)
+                    .padding(.bottom, model.hud ? 116 : 56)
                 }
                 .animation(.easeInOut(duration: 0.2), value: model.hud)
             }

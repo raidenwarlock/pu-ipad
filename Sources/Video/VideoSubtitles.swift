@@ -692,7 +692,7 @@ struct IntroPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Skip intro").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                    Text("Skip intro & outro").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
                     Spacer()
                     Button { model.showIntro = false; model.hudBump += 1 } label: {
                         Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
@@ -709,7 +709,7 @@ struct IntroPanel: View {
                         .font(.system(size: 14)).foregroundStyle(panelDim)
                 }
                 Toggle(isOn: Binding(get: { IntroOnline.enabled }, set: { IntroOnline.enabled = $0 })) {
-                    Text("Find intros online automatically").font(.system(size: 15)).foregroundStyle(.white)
+                    Text("Find intros and outros online automatically").font(.system(size: 15)).foregroundStyle(.white)
                 }
                 .tint(panelAcc)
                 HStack(spacing: 8) {
@@ -717,6 +717,23 @@ struct IntroPanel: View {
                     IntroPill(label: "Intro ends here", enabled: model.introStart != nil) { model.markIntroEnd() }
                     if model.introStart != nil {
                         IntroPill(label: "Clear", enabled: true) { model.clearIntro() }
+                    }
+                }
+                Divider().overlay(Color.white.opacity(0.15)).padding(.vertical, 4)
+                if let s = model.outroStart {
+                    if let e = model.outroEnd {
+                        Text("Outro button shows from \(fmtClock(s)) to \(fmtClock(e))").font(.system(size: 14)).foregroundStyle(panelDim)
+                    } else {
+                        Text("Outro button shows from \(fmtClock(s)) until the end").font(.system(size: 14)).foregroundStyle(panelDim)
+                    }
+                } else {
+                    Text("Play to where the end credits begin and tap “Outro starts here”. It’s remembered for every episode of the show.")
+                        .font(.system(size: 14)).foregroundStyle(panelDim)
+                }
+                HStack(spacing: 8) {
+                    IntroPill(label: "Outro starts here", enabled: true) { model.markOutroStart() }
+                    if model.outroStart != nil {
+                        IntroPill(label: "Clear outro", enabled: true) { model.clearOutro() }
                     }
                 }
             }

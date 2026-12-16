@@ -215,6 +215,8 @@ final class PlayerModel: ObservableObject {
     let player = AVPlayer()
     let sampleLayer = AVSampleBufferDisplayLayer()      // picture of the MKV engine
     @Published var useSampleLayer = false
+    let upscaler = Upscaler()
+    @Published var showUpscale = false
     var engine: MKVEngine? = nil
     let sub = SubState()
     /// Caption box in the gesture view's coordinates (so a finger on it drags / resizes the caption).
@@ -350,6 +352,7 @@ final class PlayerModel: ObservableObject {
         savePosition()
         if let it = levelItem { saveLevels(it) }
         ext.clear(silent: true)
+        upscaler.stop()
         player.pause()
         player.replaceCurrentItem(with: nil)
         closeEngine()
@@ -405,6 +408,7 @@ final class PlayerModel: ObservableObject {
 
     private func closeEngine() {
         if let e = engine {
+            upscaler.bind(engine: nil)
             e.close()
             engine = nil
         }
@@ -499,6 +503,8 @@ final class PlayerModel: ObservableObject {
             .store(in: &itemBag)
 
         player.replaceCurrentItem(with: pItem)
+        upscaler.bind(engine: nil)
+        upscaler.setItem(pItem)
         let saved: Int64 = item.key.hasPrefix("net:") ? 0 : (PerVideo.get(item.key).positionMs ?? 0)      // streams start from the top
         if saved > 0 {
             pos = saved
@@ -569,6 +575,8 @@ final class PlayerModel: ObservableObject {
                 self.setOverlay(nil, text)
             }
         }
+        upscaler.setItem(nil)
+        upscaler.bind(engine: eng)
         applyMute()
         eng.setRate(Float(playerSpeeds[speedIdx]))
         tracksReady = true
@@ -1598,6 +1606,7 @@ final class PlayerSampleHostView: UIView {
 final class PlayerContainerView: UIView {
     let picture = PlayerLayerView()
     let sampleHost = PlayerSampleHostView()
+    let upscaleHost = UpscaleHostView()
     private var useSample = false
     private var kind = 0
     private var ratio: CGFloat = 0
@@ -1611,6 +1620,7 @@ final class PlayerContainerView: UIView {
         clipsToBounds = true
         addSubview(picture)
         addSubview(sampleHost)
+        addSubview(upscaleHost)
         sampleHost.isHidden = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -1654,7 +1664,7 @@ final class PlayerContainerView: UIView {
         sampleHost.sampleLayer?.videoGravity = gravity
         picture.isHidden = useSample
         sampleHost.isHidden = !useSample
-        let targets: [UIView] = [picture, sampleHost]
+        let targets: [UIView] = [picture, sampleHost, upscaleHost]
         for v in targets {
             v.transform = .identity
             v.frame = f
@@ -1674,9 +1684,12 @@ struct PlayerPictureView: UIViewRepresentable {
         let layer: AVPlayerLayer = v.picture.playerLayer
         let m: PlayerModel = model
         v.sampleHost.sampleLayer = model.sampleLayer
+        v.upscaleHost.upscaler = model.upscaler
+        let metal: CAMetalLayer = v.upscaleHost.metalLayer
         Task { @MainActor in
             m.attachLayer(layer)
             m.attachSampleLayer()
+            m.upscaler.bind(layer: metal)
         }
         return v
     }
@@ -1686,6 +1699,8 @@ struct PlayerPictureView: UIViewRepresentable {
         let a: PlayerAspect = playerAspects[idx]
         let pip: Bool = model.inPip
         let r: CGFloat = a.kind == 3 ? a.ratio : 0
+        v.upscaleHost.isHidden = pip
+        model.upscaler.gravity = pip ? 0 : a.kind
         v.update(kind: pip ? 0 : a.kind, ratio: r, zoom: pip ? 1 : model.zoom, panX: pip ? 0 : model.panX, panY: pip ? 0 : model.panY,
                  useSample: model.useSampleLayer)
     }
@@ -2377,6 +2392,7 @@ struct PlayerHUD: View {
                     PlayerHudIcon(symbol: "lock.fill") { model.locked = true; model.hud = true; model.hudBump += 1 }
                     PlayerCCButton(sub: model.sub) { model.showTracks = true; model.hudBump += 1 }
                     PlayerIntroButton(model: model) { model.showIntro = true; model.hudBump += 1 }
+                    PlayerUpscaleButton(up: model.upscaler) { model.showUpscale = true; model.hudBump += 1 }
                     if model.isNetList {
                         PlayerHudIcon(symbol: "list.bullet") { model.showChannels = true; model.hudBump += 1 }
                     }
@@ -2480,6 +2496,11 @@ struct VideoPlayerScreen: View {
                         .onTapGesture { model.showIntro = false; model.hudBump += 1 }
                     IntroPanel(model: model, container: geo.size)
                 }
+                if model.showUpscale && !model.inPip {
+                    Color.black.opacity(0.35).contentShape(Rectangle())
+                        .onTapGesture { model.showUpscale = false; model.hudBump += 1 }
+                    UpscalePanel(model: model, up: model.upscaler, container: geo.size)
+                }
                 if let t = model.syncTarget, !model.inPip {
                     SyncFloat(model: model, sub: model.sub, ext: model.ext, target: t, container: geo.size)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -2519,9 +2540,9 @@ struct VideoPlayerScreen: View {
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
-        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)|\(model.showNext)|\(model.showIntro)|\(model.showChannels)") {
+        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)|\(model.showNext)|\(model.showIntro)|\(model.showUpscale)|\(model.showChannels)") {
             // auto-hide the HUD while playing
-            if model.hud && model.isPlaying && !model.showTracks && !model.showCap && !model.showNext && !model.showIntro && !model.showChannels {
+            if model.hud && model.isPlaying && !model.showTracks && !model.showCap && !model.showNext && !model.showIntro && !model.showUpscale && !model.showChannels {
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 if !Task.isCancelled { model.hud = false }
             }

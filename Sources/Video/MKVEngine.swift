@@ -61,6 +61,17 @@ final class MKVEngine: NSObject {
 
     // shared state (guarded by `lock`)
     private let lock = NSLock()
+    private var tapVideo: ((CMSampleBuffer) -> Void)? = nil
+    private var tapFlush: (() -> Void)? = nil
+    /// Gets every compressed picture frame that goes to the screen (used by the upscaler's own decoder).
+    var videoTap: ((CMSampleBuffer) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return tapVideo }
+        set { lock.lock(); tapVideo = newValue; lock.unlock() }
+    }
+    var flushTap: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return tapFlush }
+        set { lock.lock(); tapFlush = newValue; lock.unlock() }
+    }
     private var wantsPlayFlag = true
     private var rateValue: Float = 1
     private var waitingStart = true
@@ -364,6 +375,7 @@ final class MKVEngine: NSObject {
         stopRequesting()
         synchronizer.setRate(0, time: CMTime(value: t, timescale: 1_000_000_000))
         displayLayer.flush()
+        flushTap?()
         audioRenderer.flush()
         videoQ.removeAll()
         audioQ.removeAll()
@@ -416,7 +428,7 @@ final class MKVEngine: NSObject {
 
     private func drain() {
         while !videoQ.isEmpty && displayLayer.isReadyForMoreMediaData {
-            if let s = videoQ.pop() { displayLayer.enqueue(s); videoEnqueued += 1 }
+            if let s = videoQ.pop() { displayLayer.enqueue(s); videoTap?(s); videoEnqueued += 1 }
         }
         while !audioQ.isEmpty && audioRenderer.isReadyForMoreMediaData {
             if let s = audioQ.pop() { audioRenderer.enqueue(s); audioEnqueued += 1 }

@@ -182,13 +182,22 @@ struct SceneHost<Content: View>: View {
     }
     // A widget tap wakes whichever window iPadOS picks (often the main one or the last one you used) a moment later,
     // which would cover the page that was asked for. Bring it to the front again once that settles.
-    for delay in [0.4, 1.0, 1.8] {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            if let sc = scene(), sc.activationState != .foregroundActive {
-                UIApplication.shared.requestSceneSessionActivation(sc.session, userActivity: nil, options: nil, errorHandler: nil)
+    // While a video floats in picture-in-picture, iPadOS keeps bringing the video window back, so keep asking until
+    // the requested window has stayed in front for a moment (up to about 5 seconds).
+    func poll(_ n: Int, _ stable: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            var st: Int = stable
+            if let sc = scene(), sc.activationState == .foregroundActive { st += 1 }
+            else {
+                st = 0
+                if let sc = scene() {
+                    UIApplication.shared.requestSceneSessionActivation(sc.session, userActivity: nil, options: nil, errorHandler: nil)
+                }
             }
+            if st < 3 && n < 20 { poll(n + 1, st) }
         }
     }
+    poll(0, 0)
 }
 
 
@@ -294,7 +303,11 @@ struct RootView: View {
 /// Every window passes links here, and the main window (the only one that listens) opens the right page.
 enum WidgetRoute {
     private static var last: (String, Date)? = nil
+    /// When a link or widget tap last arrived (the video window uses this to tell a launch from a restore).
+    static var lastAt: Date = .distantPast
+    static var recent: Bool { Date().timeIntervalSince(lastAt) < 6 }
     static func post(_ url: URL) {
+        lastAt = Date()
         // a tap can reach several windows at once; handle it only once
         let k: String = url.absoluteString
         if let l = last, l.0 == k, Date().timeIntervalSince(l.1) < 1.2 { return }

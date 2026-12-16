@@ -359,6 +359,10 @@ struct PerVideoData: Codable {
     var audioBookmark: Data?
     var audioName: String?
     var audioOffsetMs: Int64?
+    /// the audio language and subtitle choice made for this video (by track name), so replaying keeps them
+    var audioLabel: String?
+    var subLabel: String?
+    var subOff: Bool?
 }
 
 /// Reads show / episode / search names out of file names.

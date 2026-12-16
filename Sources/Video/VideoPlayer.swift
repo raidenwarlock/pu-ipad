@@ -87,6 +87,8 @@ final class PlayerLegibleDelegate: NSObject, AVPlayerItemLegibleOutputPushDelega
 
 final class PlayerPipDelegate: NSObject, AVPictureInPictureControllerDelegate {
     var onChange: (@Sendable (Bool) -> Void)?
+    /// When the floating video was tapped to come back full size.
+    var restoredAt: Date? = nil
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         onChange?(true)
@@ -96,6 +98,7 @@ final class PlayerPipDelegate: NSObject, AVPictureInPictureControllerDelegate {
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        restoredAt = Date()
         completionHandler(true)
     }
 }
@@ -164,6 +167,8 @@ final class PlayerModel: ObservableObject {
     @Published var volume: Double = 1
     @Published var capStyle = CaptionStyle()
     @Published var showTracks = false
+    @Published var showIntro = false
+    @Published var syncTarget: SyncTarget? = nil
     @Published var showCap = false
     @Published var showSubPicker = false
     @Published var showSubSearch = false
@@ -308,8 +313,11 @@ final class PlayerModel: ObservableObject {
             }
         }
         pipDelegate.onChange = { [weak self] on in
-            Task { @MainActor in self?.inPip = on }
+            Task { @MainActor in self?.pipChanged(on) }
         }
+        NotificationCenter.default.publisher(for: UIScene.didActivateNotification)
+            .sink { [weak self] n in self?.sceneActivated(n.object as? UIWindowScene) }
+            .store(in: &bag)
 
         if items.isEmpty {
             alertTitle = "Nothing to play"
@@ -337,6 +345,37 @@ final class PlayerModel: ObservableObject {
         UIScreen.main.brightness = initialBrightness
         UIApplication.shared.isIdleTimerDisabled = prevIdle
         requestOrientation(.all)
+    }
+
+    private var pipStartedAt: Date = .distantPast
+
+    private func pipChanged(_ on: Bool) {
+        inPip = on
+        guard on else { return }
+        pipStartedAt = Date()
+        // Started with the video window in front: show the app's main window so the app can be used while the video floats.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self = self, self.inPip else { return }
+            if self.videoSceneActive() { WidgetRoute.showMainWindow() }
+        }
+    }
+
+    private func videoSceneActive() -> Bool {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .contains { $0.title == "Video" && $0.activationState == .foregroundActive }
+    }
+
+    /// The video window came to the front while the video floats. If that wasn't a tap on the floating video and no
+    /// widget or link asked for it, the app was just launched, so show the main window instead.
+    private func sceneActivated(_ sc: UIWindowScene?) {
+        guard inPip, let sc = sc, sc.title == "Video" else { return }
+        if Date().timeIntervalSince(pipStartedAt) < 2 { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self = self, self.inPip, self.videoSceneActive() else { return }
+            if let r = self.pipDelegate.restoredAt, Date().timeIntervalSince(r) < 4 { return }
+            if WidgetRoute.recent { return }
+            WidgetRoute.showMainWindow()
+        }
     }
 
     private func didBackground() {
@@ -385,6 +424,8 @@ final class PlayerModel: ObservableObject {
         introStart = nil
         introEnd = nil
         introActive = false
+        showIntro = false
+        syncTarget = nil
         legibleSeen = false
         audioChoices = []
         textChoices = []
@@ -917,6 +958,7 @@ final class PlayerModel: ObservableObject {
             audioOff = false
             applyMute()
             refreshChoices()
+            rememberAudio()
             hudBump += 1
             return
         }
@@ -926,6 +968,7 @@ final class PlayerModel: ObservableObject {
         if ext.active { ext.clear() }          // picking one of the video's own tracks switches the added audio off
         applyMute()
         refreshChoices()
+        rememberAudio()
         hudBump += 1
     }
 
@@ -949,8 +992,9 @@ final class PlayerModel: ObservableObject {
         refreshChoices()
     }
 
-    func setTextOff() {
+    func setTextOff(remember: Bool = true) {
         disableText(true)
+        if remember { rememberText(off: true) }
         hudBump += 1
     }
 
@@ -958,12 +1002,14 @@ final class PlayerModel: ObservableObject {
         if let e = engine {
             e.selectSubtitle(index: i)
             refreshChoices()
+            rememberText(off: false)
             hudBump += 1
             return
         }
         guard let item = player.currentItem, let g = textGroup, textOptions.indices.contains(i) else { return }
         item.select(textOptions[i], in: g)
         refreshChoices()
+        rememberText(off: false)
         hudBump += 1
         watchLegible()
     }
@@ -1086,8 +1132,55 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    // MARK: remembered audio language / subtitle choice (per video)
+
+    private var memKey = ""
+    private var restoringChoice = false
+
+    private func rememberAudio() {
+        guard !restoringChoice, !itemKey.isEmpty, !ext.active, let c = audioChoices.first(where: { $0.selected }) else { return }
+        let label: String = c.label
+        PerVideo.update(itemKey) { $0.audioLabel = label }
+    }
+
+    private func rememberText(off: Bool) {
+        guard !restoringChoice, !itemKey.isEmpty else { return }
+        if off {
+            PerVideo.update(itemKey) { $0.subOff = true }
+        } else if let c = textChoices.first(where: { $0.selected }) {
+            let label: String = c.label
+            PerVideo.update(itemKey) { $0.subOff = false; $0.subLabel = label }
+        }
+    }
+
+    /// Puts back the audio language and subtitle track picked the last time this video was watched.
+    /// Returns true when a remembered subtitle choice decided the subtitle state.
+    private func applyRemembered() -> Bool {
+        guard subReady, tracksReady, !itemKey.isEmpty else { return false }
+        let d: PerVideoData = PerVideo.get(itemKey)
+        if memKey != itemKey {
+            memKey = itemKey
+            restoringChoice = true
+            defer { restoringChoice = false }
+            if d.audioBookmark == nil, let l = d.audioLabel,
+               let c = audioChoices.first(where: { $0.label == l }), !c.selected {
+                selectAudio(c.id)
+            }
+            if sub.ext == nil {
+                if d.subOff == true {
+                    if !textOff { disableText(true) }
+                } else if let l = d.subLabel, let c = textChoices.first(where: { $0.label == l }) {
+                    if !(c.selected && !textOff) { selectText(c.id) }
+                }
+            }
+        }
+        if sub.ext != nil { return false }
+        return d.subOff == true || (d.subLabel != nil && textChoices.contains { $0.label == d.subLabel })
+    }
+
     /// Carries the last on/off choice over to this video's own subtitle tracks.
     private func applySubPref() {
+        if applyRemembered() { return }
         if let e = engine {
             guard subReady, tracksReady, sub.ext == nil, let want = PlayerModel.subPref() else { return }
             if !want {
@@ -1776,6 +1869,23 @@ struct PlayerHudIcon: View {
     }
 }
 
+/// Skip-intro settings, next to the CC button. Lit when this video has an intro window.
+private struct PlayerIntroButton: View {
+    @ObservedObject var model: PlayerModel
+    let action: () -> Void
+    var body: some View {
+        let has: Bool = model.introStart != nil && model.introEnd != nil
+        Button(action: action) {
+            Image(systemName: "forward.end.alt.fill")
+                .font(.system(size: 20, weight: .regular))
+                .foregroundStyle(has ? VP.accent : Color.white)
+                .frame(width: 46, height: 46)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 private struct PlayerCCButton: View {
     @ObservedObject var sub: SubState
     let action: () -> Void
@@ -1964,6 +2074,7 @@ struct PlayerHUD: View {
                 HStack(spacing: 0) {
                     PlayerHudIcon(symbol: "lock.fill") { model.locked = true; model.hud = true; model.hudBump += 1 }
                     PlayerCCButton(sub: model.sub) { model.showTracks = true; model.hudBump += 1 }
+                    PlayerIntroButton(model: model) { model.showIntro = true; model.hudBump += 1 }
                     Spacer(minLength: 0)
                 }
                 HStack(spacing: 0) {
@@ -2045,6 +2156,14 @@ struct VideoPlayerScreen: View {
                         .onTapGesture { model.showTracks = false; model.hudBump += 1 }
                     TrackPanel(model: model, sub: model.sub, container: geo.size)
                 }
+                if model.showIntro && !model.inPip {
+                    Color.black.opacity(0.35).contentShape(Rectangle())
+                        .onTapGesture { model.showIntro = false; model.hudBump += 1 }
+                    IntroPanel(model: model, container: geo.size)
+                }
+                if let t = model.syncTarget, !model.inPip {
+                    SyncFloat(model: model, sub: model.sub, ext: model.ext, target: t, container: geo.size)
+                }
                 if model.showNext && !model.inPip && !model.suggestResult.items.isEmpty {
                     Color.black.opacity(0.35).contentShape(Rectangle())
                         .onTapGesture { model.showNext = false; model.hudBump += 1 }
@@ -2074,9 +2193,9 @@ struct VideoPlayerScreen: View {
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
-        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)|\(model.showNext)") {
+        .task(id: "\(model.hud)|\(model.isPlaying)|\(model.hudBump)|\(model.showTracks)|\(model.showCap)|\(model.showNext)|\(model.showIntro)") {
             // auto-hide the HUD while playing
-            if model.hud && model.isPlaying && !model.showTracks && !model.showCap && !model.showNext {
+            if model.hud && model.isPlaying && !model.showTracks && !model.showCap && !model.showNext && !model.showIntro {
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 if !Task.isCancelled { model.hud = false }
             }
@@ -2149,7 +2268,7 @@ struct VideoPlayerScreen: View {
                 ProgressView().progressViewStyle(.circular).tint(VP.accent).scaleEffect(1.4)
                     .allowsHitTesting(false)
             }
-            if model.introActive && !model.showTracks && !model.showNext {
+            if model.introActive && !model.showTracks && !model.showNext && !model.showIntro {
                 VStack {
                     Spacer()
                     HStack {

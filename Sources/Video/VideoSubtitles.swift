@@ -314,6 +314,7 @@ struct TrackPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 TrackHeader(title: "Audio", open: audioOpen) { audioOpen.toggle() }
                 if audioOpen {
+                    ExtAudioActions(model: model)
                     if model.audioChoices.isEmpty {
                         NoTrackNote()
                     } else {
@@ -322,38 +323,12 @@ struct TrackPanel: View {
                             TrackItem(selected: !model.audioOff && !model.ext.active && c.selected, label: c.label) { model.selectAudio(c.id) }
                         }
                     }
-                    ExtAudioSection(model: model, ext: model.ext)
+                    ExtAudioEntry(model: model, ext: model.ext)
                 }
             }
             .padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private var introSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Skip intro").font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
-            if let s = model.introStart, let e = model.introEnd {
-                Text("Button shows from \(fmtClock(s)) to \(fmtClock(e))").font(.system(size: 14)).foregroundStyle(panelDim)
-            } else if let s = model.introStart {
-                Text("Starts at \(fmtClock(s)). Play to where it ends, then tap “Intro ends here”.").font(.system(size: 14)).foregroundStyle(panelDim)
-            } else {
-                Text("Play to where the intro begins and tap “Intro starts here”. It’s remembered for every episode of the show.")
-                    .font(.system(size: 14)).foregroundStyle(panelDim)
-            }
-            Toggle(isOn: Binding(get: { IntroOnline.enabled }, set: { IntroOnline.enabled = $0 })) {
-                Text("Find intros online automatically").font(.system(size: 15)).foregroundStyle(.white)
-            }
-            .tint(panelAcc)
-            HStack(spacing: 8) {
-                IntroPill(label: "Intro starts here", enabled: true) { model.markIntroStart() }
-                IntroPill(label: "Intro ends here", enabled: model.introStart != nil) { model.markIntroEnd() }
-                if model.introStart != nil {
-                    IntroPill(label: "Clear", enabled: true) { model.clearIntro() }
-                }
-            }
-        }
-        .padding(.top, 14)
     }
 
     private var subtitleColumn: some View {
@@ -363,6 +338,25 @@ struct TrackPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 TrackHeader(title: "Subtitles", open: subOpen) { subOpen.toggle() }
                 if subOpen {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button { model.showSubPicker = true } label: {
+                            Text("Open subtitle file…").font(.system(size: 17)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Button { model.showSubSearch = true } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .semibold))
+                                Text("Search subtitles online…").font(.system(size: 17))
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 20)
                     if model.textChoices.isEmpty && sub.ext == nil {
                         NoTrackNote()
                     } else {
@@ -375,7 +369,7 @@ struct TrackPanel: View {
                             TrackItem(selected: sub.extOn, label: e.name) {
                                 sub.extOn = true
                                 sub.disabledByExt = true
-                                model.setTextOff()
+                                model.setTextOff(remember: false)
                                 PlayerModel.setSubPref(true)
                             }
                         }
@@ -388,42 +382,23 @@ struct TrackPanel: View {
                         }
                     }
                     VStack(alignment: .leading, spacing: 0) {
-                        Button { model.showSubPicker = true } label: {
-                            Text("Open subtitle file…").font(.system(size: 17)).foregroundStyle(.white)
+                        if syncOn || embeddedOn {
+                            Button {
+                                model.showTracks = false
+                                model.syncTarget = .subtitle
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "slider.horizontal.3").font(.system(size: 15, weight: .semibold))
+                                    Text("Subtitle sync").font(.system(size: 17))
+                                    Spacer(minLength: 8)
+                                    Text(fmtOffset(syncOn ? sub.offsetMs : sub.embOffsetMs))
+                                        .font(.system(size: 15).monospacedDigit()).foregroundStyle(panelDim)
+                                }
+                                .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 8)
-                        Button { model.showSubSearch = true } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .semibold))
-                                Text("Search subtitles online…").font(.system(size: 17))
                             }
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        if !syncOn && embeddedOn {
-                            SyncRow(label: "Subtitle synchronization", value: fmtOffset(sub.embOffsetMs), canReset: sub.embOffsetMs != 0,
-                                    note: "The video's own subtitles can only be delayed. Open a subtitle file to move them earlier.",
-                                    step: { sub.embOffsetMs = max(sub.embOffsetMs + $0, 0) }, reset: { sub.embOffsetMs = 0 })
-                        }
-                        if syncOn {
-                            SyncRow(label: "Subtitle synchronization", value: fmtOffset(sub.offsetMs), canReset: sub.offsetMs != 0, note: nil,
-                                    step: { sub.offsetMs += $0 }, reset: { sub.offsetMs = 0 })
-                            StepRow(label: "Speed", value: String(format: "%.1f%%", sub.speed * 100), bigLabel: "1%", smallLabel: "0.1",
-                                    minusBig: { sub.speed = min(max(sub.speed - 0.01, 0.8), 1.25) },
-                                    minus: { sub.speed = min(max(sub.speed - 0.001, 0.8), 1.25) },
-                                    plus: { sub.speed = min(max(sub.speed + 0.001, 0.8), 1.25) },
-                                    plusBig: { sub.speed = min(max(sub.speed + 0.01, 0.8), 1.25) })
-                            if sub.offsetMs != 0 || sub.speed != 1 {
-                                Button { sub.offsetMs = 0; sub.speed = 1 } label: {
-                                    Text("Reset sync").font(.system(size: 14)).foregroundStyle(panelAcc).padding(8)
-                                }
-                                .padding(.top, 6)
-                            }
+                            .buttonStyle(.plain)
                         }
                         Button { model.showCap = true } label: {
                             Text("Customize captions…").font(.system(size: 17)).foregroundStyle(.white)
@@ -431,10 +406,9 @@ struct TrackPanel: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .padding(.top, 4)
-                        introSection
                     }
                     .padding(.horizontal, 20)
+                    .padding(.top, 4)
                 }
             }
             .padding(.bottom, 16)
@@ -512,61 +486,16 @@ private struct NoTrackNote: View {
     }
 }
 
-/// Manual sync: six buttons (±1 s, ±0.1 s, ±0.01 s) around the current value.
-private struct SyncRow: View {
-    let label: String
-    let value: String
-    let canReset: Bool
-    let note: String?
-    let step: (Int64) -> Void
-    let reset: () -> Void
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(label).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                Spacer()
-                if canReset { Button("Reset") { reset() }.font(.system(size: 14)).foregroundStyle(panelAcc).buttonStyle(.plain) }
-            }
-            Text(value).font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
-                .frame(maxWidth: .infinity).padding(.vertical, 8)
-                .background(Color.white.opacity(0.13)).clipShape(RoundedRectangle(cornerRadius: 8))
-            HStack(spacing: 4) {
-                StepPill(label: "−1s") { step(-1000) }
-                StepPill(label: "−0.1") { step(-100) }
-                StepPill(label: "−0.01") { step(-10) }
-                StepPill(label: "+0.01") { step(10) }
-                StepPill(label: "+0.1") { step(100) }
-                StepPill(label: "+1s") { step(1000) }
-            }
-            if let n = note { Text(n).font(.system(size: 12)).foregroundStyle(panelDim) }
-        }
-        .padding(.top, 10)
-    }
-}
-
-/// Added audio: open a file or search for one, then line it up with the picture.
-private struct ExtAudioSection: View {
+/// Open an audio file or search for one (shown above the audio list).
+private struct ExtAudioActions: View {
     @ObservedObject var model: PlayerModel
-    @ObservedObject var ext: ExtAudio
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let n = ext.name {
-                TrackItem(selected: true, label: n) { }
-                Button { ext.clear(deleteCopy: true) } label: {
-                    Text("Remove added audio").font(.system(size: 15)).foregroundStyle(panelAcc)
-                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                SyncRow(label: "Audio synchronization", value: fmtOffset(ext.offsetMs), canReset: ext.offsetMs != 0,
-                        note: "Plus plays the added audio later, minus earlier.",
-                        step: { ext.offsetMs += $0 }, reset: { ext.offsetMs = 0 })
-            }
             Button { model.showAudioPicker = true } label: {
                 Text("Open audio file…").font(.system(size: 17)).foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.top, 8)
             Button { model.showAudioSearch = true } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .semibold))
@@ -576,9 +505,45 @@ private struct ExtAudioSection: View {
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if ext.name == nil {
-                Text("An added audio file plays instead of the video's own sound, and its sync can be adjusted here.")
-                    .font(.system(size: 12)).foregroundStyle(panelDim).padding(.top, 2)
+        }
+        .padding(.horizontal, 20)
+    }
+}
+
+/// The added audio, with its remove and sync buttons (below the audio list).
+private struct ExtAudioEntry: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject var ext: ExtAudio
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let n = ext.name {
+                TrackItem(selected: true, label: n) { }
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        model.showTracks = false
+                        model.syncTarget = .audio
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "slider.horizontal.3").font(.system(size: 15, weight: .semibold))
+                            Text("Audio sync").font(.system(size: 17))
+                            Spacer(minLength: 8)
+                            Text(fmtOffset(ext.offsetMs)).font(.system(size: 15).monospacedDigit()).foregroundStyle(panelDim)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Button { ext.clear(deleteCopy: true) } label: {
+                        Text("Remove added audio").font(.system(size: 15)).foregroundStyle(panelAcc)
+                            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
+            } else {
+                Text("An added audio file plays instead of the video's own sound, and its sync can be adjusted.")
+                    .font(.system(size: 12)).foregroundStyle(panelDim)
+                    .padding(.horizontal, 20).padding(.top, 8)
             }
         }
     }
@@ -623,6 +588,149 @@ private struct StepPill: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 3)
+    }
+}
+
+// MARK: - floating sync panel and skip-intro panel
+
+enum SyncTarget { case audio, subtitle }
+
+private struct FloatPill: View {
+    let label: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(label).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(Capsule().fill(Color.white.opacity(0.2)))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Sync controls that float on the right edge, centred, so the picture stays visible while lining things up.
+struct SyncFloat: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject var sub: SubState
+    @ObservedObject var ext: ExtAudio
+    let target: SyncTarget
+    let container: CGSize
+
+    var body: some View {
+        let isSub: Bool = target == .subtitle
+        let extSub: Bool = sub.ext != nil && sub.extOn
+        let value: Int64 = isSub ? (extSub ? sub.offsetMs : sub.embOffsetMs) : ext.offsetMs
+        VStack(spacing: 10) {
+            HStack {
+                Text(isSub ? "Subtitle sync" : "Audio sync").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                Spacer()
+                Button { model.syncTarget = nil; model.hudBump += 1 } label: {
+                    Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
+                        .frame(width: 44, height: 44).contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            Text(fmtOffset(value)).font(.system(size: 22, weight: .semibold).monospacedDigit()).foregroundStyle(.white)
+                .frame(maxWidth: .infinity).padding(.vertical, 8)
+                .background(Color.white.opacity(0.13)).clipShape(RoundedRectangle(cornerRadius: 8))
+            HStack(spacing: 8) { FloatPill(label: "−1s") { step(-1000, isSub, extSub) }; FloatPill(label: "+1s") { step(1000, isSub, extSub) } }
+            HStack(spacing: 8) { FloatPill(label: "−0.1") { step(-100, isSub, extSub) }; FloatPill(label: "+0.1") { step(100, isSub, extSub) } }
+            HStack(spacing: 8) { FloatPill(label: "−0.01") { step(-10, isSub, extSub) }; FloatPill(label: "+0.01") { step(10, isSub, extSub) } }
+            if value != 0 {
+                Button { reset(isSub, extSub) } label: {
+                    Text("Reset").font(.system(size: 14)).foregroundStyle(panelAcc).frame(minHeight: 36)
+                }
+                .buttonStyle(.plain)
+            }
+            if isSub && extSub {
+                Text(String(format: "Speed %.1f%%", sub.speed * 100)).font(.system(size: 14)).foregroundStyle(panelDim).padding(.top, 2)
+                HStack(spacing: 6) {
+                    FloatPill(label: "−1%") { sub.speed = min(max(sub.speed - 0.01, 0.8), 1.25) }
+                    FloatPill(label: "−0.1") { sub.speed = min(max(sub.speed - 0.001, 0.8), 1.25) }
+                    FloatPill(label: "+0.1") { sub.speed = min(max(sub.speed + 0.001, 0.8), 1.25) }
+                    FloatPill(label: "+1%") { sub.speed = min(max(sub.speed + 0.01, 0.8), 1.25) }
+                }
+            }
+            if isSub && !extSub {
+                Text("The video's own subtitles can only be delayed. Open a subtitle file to move them earlier.")
+                    .font(.system(size: 11)).foregroundStyle(panelDim).multilineTextAlignment(.leading)
+            }
+            if !isSub {
+                Text("Plus plays the added audio later, minus earlier.").font(.system(size: 11)).foregroundStyle(panelDim)
+            }
+        }
+        .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 4)
+        .frame(width: 270)
+        .background(Color(hex: 0x111114).opacity(0.94))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 18, y: 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        .padding(.trailing, 20)
+    }
+
+    private func step(_ d: Int64, _ isSub: Bool, _ extSub: Bool) {
+        if !isSub { ext.offsetMs += d }
+        else if extSub { sub.offsetMs += d }
+        else { sub.embOffsetMs = max(sub.embOffsetMs + d, 0) }
+    }
+
+    private func reset(_ isSub: Bool, _ extSub: Bool) {
+        if !isSub { ext.offsetMs = 0 }
+        else if extSub { sub.offsetMs = 0 }
+        else { sub.embOffsetMs = 0 }
+    }
+}
+
+/// Skip-intro settings (opened from the button next to CC).
+struct IntroPanel: View {
+    @ObservedObject var model: PlayerModel
+    let container: CGSize
+
+    var body: some View {
+        let w: CGFloat = min(container.width * 0.92, 460)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Skip intro").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                    Spacer()
+                    Button { model.showIntro = false; model.hudBump += 1 } label: {
+                        Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
+                            .frame(width: 44, height: 44).contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let s = model.introStart, let e = model.introEnd {
+                    Text("Button shows from \(fmtClock(s)) to \(fmtClock(e))").font(.system(size: 14)).foregroundStyle(panelDim)
+                } else if let s = model.introStart {
+                    Text("Starts at \(fmtClock(s)). Play to where it ends, then tap “Intro ends here”.").font(.system(size: 14)).foregroundStyle(panelDim)
+                } else {
+                    Text("Play to where the intro begins and tap “Intro starts here”. It’s remembered for every episode of the show.")
+                        .font(.system(size: 14)).foregroundStyle(panelDim)
+                }
+                Toggle(isOn: Binding(get: { IntroOnline.enabled }, set: { IntroOnline.enabled = $0 })) {
+                    Text("Find intros online automatically").font(.system(size: 15)).foregroundStyle(.white)
+                }
+                .tint(panelAcc)
+                HStack(spacing: 8) {
+                    IntroPill(label: "Intro starts here", enabled: true) { model.markIntroStart() }
+                    IntroPill(label: "Intro ends here", enabled: model.introStart != nil) { model.markIntroEnd() }
+                    if model.introStart != nil {
+                        IntroPill(label: "Clear", enabled: true) { model.clearIntro() }
+                    }
+                }
+            }
+            .padding(.horizontal, 20).padding(.bottom, 18).padding(.top, 4)
+        }
+        .frame(width: w)
+        .frame(maxHeight: min(container.height * 0.8, 420))
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Color(hex: 0x111114))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 24, y: 8)
+        .contentShape(Rectangle())
+        .onTapGesture { }
     }
 }
 

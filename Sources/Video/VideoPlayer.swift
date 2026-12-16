@@ -1571,6 +1571,11 @@ final class PlayerGestureView: UIView {
     private var wasPlaying = false
     private var lastSeekAt: Double = 0
 
+    // hold the left / right half to keep seeking (the position moves, the speed doesn't change)
+    private var holdGen = 0
+    private var holdStart: Double = 0
+    private let holdAfter: Double = 0.45
+
     private let slop: CGFloat = 10
     private let capPad: CGFloat = 28
     private let pipDist: CGFloat = 72
@@ -1585,6 +1590,18 @@ final class PlayerGestureView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for t in touches { active.append(t) }
         if !started, let first = active.first { begin(first) }
+        if active.count >= 2 && started {
+            // a second finger means a pinch: settle the hold seek first
+            holdGen += 1
+            if axis == 7, let m = model {
+                scrubbing = false
+                m.seekExact(seekTarget)
+                m.scrub = nil
+                if wasPlaying { m.resumePlayback() }
+                m.releaseOverlay()
+                axis = 3
+            }
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1594,7 +1611,7 @@ final class PlayerGestureView: UIView {
         let w: CGFloat = max(bounds.width, 1)
         let h: CGFloat = max(bounds.height, 1)
         if active.count >= 2 { pinch(m, w, h); return }
-        if axis == 3 || axis == 5 { return }          // one finger left after a pinch: ignore
+        if axis == 3 || axis == 5 || axis == 7 { return }          // one finger left after a pinch, or holding to seek: ignore
         guard let ch = active.first else { return }
         let p: CGPoint = ch.location(in: self)
         let pp: CGPoint = ch.previousLocation(in: self)
@@ -1636,6 +1653,51 @@ final class PlayerGestureView: UIView {
         dy = 0
         downTime = t.timestamp * 1000
         lastTime = downTime
+        armHold()
+    }
+
+    private func armHold() {
+        holdGen += 1
+        let g: Int = holdGen
+        DispatchQueue.main.asyncAfter(deadline: .now() + holdAfter) { [weak self] in
+            guard let self = self, self.holdGen == g else { return }
+            self.beginHold(g)
+        }
+    }
+
+    private func beginHold(_ g: Int) {
+        guard started, axis == 0, active.count == 1, !capHit, let m = model, !m.locked else { return }
+        axis = 7
+        lastTap = 0
+        lastTapZone = -1
+        seekStart = m.currentMs()
+        seekTarget = seekStart
+        wasPlaying = m.wantsPlay
+        scrubbing = true
+        m.pausePlayback()
+        m.hud = true
+        m.hudBump += 1
+        holdStart = CACurrentMediaTime()
+        holdTick(g)
+    }
+
+    private func holdTick(_ g: Int) {
+        guard holdGen == g, axis == 7, let m = model else { return }
+        let t: Double = CACurrentMediaTime() - holdStart
+        let rate: Double = min(15_000 + 10_000 * t, 80_000)           // milliseconds of video per second, speeding up
+        let dir: Double = leftSide ? -1 : 1
+        let total: Int64 = m.durationNow()
+        let top: Int64 = total > 0 ? max(total - 500, 0) : Int64.max
+        seekTarget = min(max(seekTarget + Int64(dir * rate * 0.06), 0), top)
+        m.seekScrub(seekTarget)
+        m.pos = seekTarget
+        if total > 0 { m.scrub = Double(seekTarget) / Double(total) }
+        m.hudBump += 1
+        let diff: Int64 = (seekTarget - seekStart) / 1000
+        let sign: String = diff >= 0 ? "+" : "−"
+        m.setOverlay(dir > 0 ? "forward.fill" : "backward.fill",
+                     "\(sign)\(fmtDuration(abs(diff) * 1000))   \(fmtDuration(seekTarget))", hold: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.holdTick(g) }
     }
 
     private func clampD(_ v: Double, _ lo: Double, _ hi: Double) -> Double { return min(max(v, lo), hi) }
@@ -1768,16 +1830,17 @@ final class PlayerGestureView: UIView {
 
     private func finish(lifted: Bool) {
         started = false
+        holdGen += 1
         guard let m = model else { return }
         if scrubbing {
             // finger up (or a second finger arrived): settle on the exact frame under the finger and carry on
             scrubbing = false
-            if axis == 1 { m.seekExact(seekTarget) }
+            if axis == 1 || axis == 7 { m.seekExact(seekTarget) }
             m.scrub = nil
             if wasPlaying { m.resumePlayback() }
         }
         switch axis {
-        case 1, 3, 6:
+        case 1, 3, 6, 7:
             m.releaseOverlay()
         case 4, 5:
             m.saveCaption()
@@ -2046,6 +2109,7 @@ private struct PlayerSubSync: View {
 struct PlayerHUD: View {
     @ObservedObject var model: PlayerModel
     let safe: EdgeInsets
+    let size: CGSize
     let onBack: () -> Void
 
     var body: some View {
@@ -2138,6 +2202,7 @@ struct PlayerHUD: View {
     private var bottomBar: some View {
         let shownMs: Int64 = model.scrub != nil ? Int64((model.scrub ?? 0) * Double(model.dur)) : model.pos
         let progress: Double = model.scrub ?? (model.dur > 0 ? min(max(Double(model.pos) / Double(model.dur), 0), 1) : 0)
+        let peek: Bool = !model.suggestResult.items.isEmpty && !model.showNext
         return VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Text(fmtDuration(shownMs)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.white)
@@ -2186,11 +2251,16 @@ struct PlayerHUD: View {
                     .buttonStyle(.plain)
                 }
             }
+            if peek {
+                // just the top of the Watch Next tray under the controls; tap it or swipe it up to open it
+                PlayerWatchNextPeek(model: model, container: size)
+                    .padding(.top, 6)
+                    .padding(.horizontal, -16)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
-        .padding(.bottom, 4)
-        .padding(.bottom, safe.bottom)
+        .padding(.bottom, peek ? 0 : 4 + safe.bottom)
         .background(
             LinearGradient(colors: [Color.clear, Color.black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
                 .allowsHitTesting(false)
@@ -2238,7 +2308,9 @@ struct VideoPlayerScreen: View {
                 if model.showTracks && !model.inPip {
                     Color.black.opacity(0.35).contentShape(Rectangle())
                         .onTapGesture { model.showTracks = false; model.hudBump += 1 }
+                        .transition(.opacity)
                     TrackPanel(model: model, sub: model.sub, container: geo.size)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
                 if model.showIntro && !model.inPip {
                     Color.black.opacity(0.35).contentShape(Rectangle())
@@ -2264,6 +2336,7 @@ struct VideoPlayerScreen: View {
                 PlayerSubSync(sub: model.sub, model: model)
             }
             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: model.showNext)
+            .animation(.spring(response: 0.42, dampingFraction: 0.86), value: model.showTracks)
             .animation(.easeInOut(duration: 0.32), value: model.syncTarget != nil)
             .coordinateSpace(name: "pl")
             .frame(width: geo.size.width, height: geo.size.height)
@@ -2379,7 +2452,7 @@ struct VideoPlayerScreen: View {
                 }
                 .animation(.easeInOut(duration: 0.2), value: model.hud)
             }
-            PlayerHUD(model: model, safe: geo.safeAreaInsets, onBack: { leave() })
+            PlayerHUD(model: model, safe: geo.safeAreaInsets, size: geo.size, onBack: { leave() })
                 .opacity(model.hud ? 1 : 0)
                 .allowsHitTesting(model.hud)
                 .animation(.easeInOut(duration: 0.25), value: model.hud)

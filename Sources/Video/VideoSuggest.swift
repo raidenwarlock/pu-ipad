@@ -382,6 +382,52 @@ struct PlayerWatchNext: View {
     }
 }
 
+/// A sliver of the Watch Next tray at the bottom of the screen while the controls are showing.
+struct PlayerWatchNextPeek: View {
+    @ObservedObject var model: PlayerModel
+    let container: CGSize
+    @State private var drag: CGFloat = 0
+
+    var body: some View {
+        let landscape: Bool = container.width > container.height
+        let cardW: CGFloat = landscape ? 220 : 180
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "safari").font(.system(size: 15))
+                Text("Watch Next").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Image(systemName: "chevron.up").font(.system(size: 13, weight: .bold)).opacity(0.7)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 22)
+            HStack(alignment: .top, spacing: 14) {
+                ForEach(model.suggestResult.items.prefix(8)) { s in
+                    WatchNextCard(s: s, width: cardW, peekOnly: true)
+                }
+            }
+            .padding(.horizontal, 20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 30, alignment: .top)
+            .clipped()
+        }
+        .frame(height: 64, alignment: .top)
+        .contentShape(Rectangle())
+        .offset(y: drag)
+        .onTapGesture { model.showNext = true; model.hudBump += 1 }
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { v in drag = min(0, max(v.translation.height, -40)) }
+                .onEnded { v in
+                    if v.translation.height < -24 || v.predictedEndTranslation.height < -120 {
+                        model.showNext = true
+                        model.hudBump += 1
+                    }
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { drag = 0 }
+                }
+        )
+    }
+}
+
 /// The circle that fills up over the next video; when it is full that video starts. Tapping the card cancels it.
 private struct AutoFillRing: View {
     @State private var f: CGFloat = 0
@@ -403,6 +449,7 @@ private struct WatchNextCard: View {
     let s: VideoSuggestion
     let width: CGFloat
     var filling: Bool = false
+    var peekOnly: Bool = false
     @State private var img: UIImage? = nil
 
     var body: some View {
@@ -425,10 +472,14 @@ private struct WatchNextCard: View {
             }
             .frame(width: width, height: width * 9 / 16)
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            if !peekOnly {
             Text(s.video.displayTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
                 .frame(width: width, alignment: .leading)
+            }
+            if !peekOnly {
             Text(filling ? "Starting… tap to cancel" : subtitle).font(.system(size: 12)).foregroundStyle(Color.white.opacity(filling ? 0.9 : 0.65)).lineLimit(1)
                 .frame(width: width, alignment: .leading)
+            }
         }
         .task(id: s.id) {
             let key = "lib:" + s.video.rel

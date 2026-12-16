@@ -258,7 +258,7 @@ enum NetFetch {
 // MARK: - the model behind the Network page
 
 @MainActor
-final class NetModel: ObservableObject {
+final class NetStreamModel: ObservableObject {
     @Published var streams: [NetStream] = NetStore.load()
     @Published var busy = false
     @Published var error: String? = nil
@@ -360,7 +360,7 @@ struct NetworkPage: View {
     @Binding var open: NetStream?
     let onPlay: ([PlayItem], Int) -> Void
     let toast: (String) -> Void
-    @StateObject private var m = NetModel()
+    @StateObject private var m = NetStreamModel()
     @State private var urlText = ""
     @State private var nameText = ""
     @State private var renaming: NetStream? = nil
@@ -522,7 +522,7 @@ struct NetworkPage: View {
 
 struct NetChannelList: View {
     let stream: NetStream
-    @ObservedObject var m: NetModel
+    @ObservedObject var m: NetStreamModel
     let onPlay: ([PlayItem], Int) -> Void
     let toast: (String) -> Void
     @State private var channels: [NetChannel] = []

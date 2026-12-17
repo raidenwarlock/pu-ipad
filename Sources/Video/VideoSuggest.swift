@@ -99,6 +99,21 @@ enum VideoSuggest {
         return x == y || x.hasPrefix(y) || y.hasPrefix(x)
     }
 
+    /// Letters and digits only, so "The.Boys", "the boys" and "The Boys" are one show.
+    private static func showNorm(_ s: String) -> String {
+        return String(s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map { Character($0) })
+    }
+
+    /// Stricter than sameShow: used to pull episodes in from OTHER folders, so only the same show name (or a long shared start) counts.
+    private static func sameShowStrict(_ a: String, _ b: String) -> Bool {
+        let x = showNorm(a), y = showNorm(b)
+        if x.isEmpty || y.isEmpty { return false }
+        if x == y { return true }
+        let short: String = x.count <= y.count ? x : y
+        let long: String = x.count <= y.count ? y : x
+        return short.count >= 8 && long.hasPrefix(short)
+    }
+
     private static func median(_ a: [Int64]) -> Int64 {
         guard !a.isEmpty else { return 0 }
         let s = a.sorted()
@@ -221,8 +236,21 @@ enum VideoSuggest {
                 }
             }
             cand = cand.filter { !looksPersonal($0) }
+
+            // episodes of the same show that sit in OTHER folders (another season folder, a different download folder,
+            // another linked folder): found by the show name + a real season/episode number in their file name
+            if let key = curMarker?.show, key.count >= 2 {
+                let have = Set(cand.map { $0.rel })
+                var others: [Video] = []
+                for v in library where !have.contains(v.rel) {
+                    guard let e = VideoNaming.episode(v.title), !e.show.isEmpty, sameShowStrict(e.show, key), !looksPersonal(v) else { continue }
+                    others.append(v)
+                    if others.count >= 250 { break }
+                }
+                cand += others
+            }
         }
-        cand = await fillDurations(Array(cand.prefix(300)))
+        cand = await fillDurations(Array(cand.prefix(450)))
         cand = cand.filter { $0.durationMs >= hardFloorMs }
 
         let curDur = current.durationMs

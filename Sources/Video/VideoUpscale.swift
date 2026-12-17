@@ -530,6 +530,7 @@ final class AIScaler {
     enum Size {
         case free
         case fixed(Int, Int)
+        case choices([(Int, Int)])
         case range(ClosedRange<Int>, ClosedRange<Int>)
     }
 
@@ -567,9 +568,9 @@ final class AIScaler {
                 let hr: NSRange = sc.pixelsHighRange
                 sz = .range(wr.location...(wr.location + max(wr.length, 0)), hr.location...(hr.location + max(hr.length, 0)))
             case .enumerated:
-                if let best = sc.enumeratedImageSizes.max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }) {
-                    sz = .fixed(best.pixelsWide, best.pixelsHigh)
-                }
+                let list: [(Int, Int)] = sc.enumeratedImageSizes.map { ($0.pixelsWide, $0.pixelsHigh) }
+                if list.count == 1 { sz = .fixed(list[0].0, list[0].1) }
+                else if list.count > 1 { sz = .choices(list) }
             default:
                 if c.pixelsWide > 0 && c.pixelsHigh > 0 { sz = .fixed(c.pixelsWide, c.pixelsHigh) }
             }
@@ -581,6 +582,7 @@ final class AIScaler {
         switch size {
         case .free: return "any size"
         case .fixed(let w, let h): return "\(w)×\(h) pieces"
+        case .choices(let l): return l.map { "\($0.0)×\($0.1)" }.joined(separator: ", ")
         case .range: return "flexible size"
         }
     }
@@ -590,6 +592,11 @@ final class AIScaler {
         switch size {
         case .free: return (up8(vw), up8(vh))
         case .fixed(let w, let h): return (w, h)
+        case .choices(let list):
+            // the smallest size that holds the whole frame (no cutting into pieces); otherwise the biggest, in pieces
+            let fits: [(Int, Int)] = list.filter { $0.0 >= vw && $0.1 >= vh }
+            if let f = fits.min(by: { $0.0 * $0.1 < $1.0 * $1.1 }) { return f }
+            return list.max(by: { $0.0 * $0.1 < $1.0 * $1.1 }) ?? (vw, vh)
         case .range(let wr, let hr):
             return (min(max(up8(vw), wr.lowerBound), wr.upperBound), min(max(up8(vh), hr.lowerBound), hr.upperBound))
         }

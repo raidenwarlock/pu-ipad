@@ -21,12 +21,21 @@ final class OnlineEQ {
 
     /// Called by the player whenever the equalizer settings change (see MusicPlayer.applyEffects).
     func set(levels: [Float], bass: Int, virt: Int) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         self.levels = (0..<5).map { $0 < levels.count ? max(-12, min(12, levels[$0])) : 0 }
         self.bass = Float(bass) / 100 * 12
         self.width = 1 + Float(virt) / 100 * 0.8
         version += 1
+        let item = pendingItem, asset = pendingAsset
+        let need = !isFlat && item != nil && !attached.contains(item!)
+        lock.unlock()
+        if need, let item, let asset { DispatchQueue.main.async { self.install(item, asset) } }
     }
+
+    private weak var pendingItem: AVPlayerItem?
+    private var pendingAsset: AVAsset?
+    private let attached = NSHashTable<AVPlayerItem>.weakObjects()
+    private var isFlat: Bool { levels.allSatisfy { abs($0) < 0.01 } && abs(bass) < 0.01 && abs(width - 1) < 0.001 }
 
     fileprivate func snapshot() -> (levels: [Float], bass: Float, width: Float, version: Int)? {
         guard lock.try() else { return nil }                  // the audio thread never waits: it keeps the last settings for one more block
@@ -34,8 +43,21 @@ final class OnlineEQ {
         return (levels, bass, width, version)
     }
 
-    /// Puts the equalizer on a player item. Needs the item's audio track, which is loaded in the background; until then the song plays unchanged.
+    /// Puts the equalizer on a player item, but only while the equalizer is really in use: a flat equalizer leaves the player alone (a tap that
+    /// is switched on a moment after the song started can make the player hiccup). Switching it on later attaches it to the song playing then.
     func attach(to item: AVPlayerItem, asset: AVAsset) {
+        lock.lock()
+        pendingItem = item; pendingAsset = asset
+        let flat = isFlat
+        lock.unlock()
+        if !flat { install(item, asset) }
+    }
+
+    private func install(_ item: AVPlayerItem, _ asset: AVAsset) {
+        lock.lock()
+        if attached.contains(item) { lock.unlock(); return }
+        attached.add(item)
+        lock.unlock()
         Task {
             guard let tracks = try? await asset.loadTracks(withMediaType: .audio), let track = tracks.first else { return }
             guard let tap = Self.makeTap() else { return }

@@ -704,6 +704,10 @@ final class OnlinePlayer: ObservableObject {
     @Published var errorNote: String?
     /// Adverts skipped inside a website's player (before, in the middle of, or after a song) since the queue was started.
     @Published private(set) var adsSkipped = 0
+    /// A few words about how the current website song is being played (shown small in Now playing, handy when something misbehaves).
+    @Published private(set) var trace = ""
+    private var startupUntil = Date.distantPast
+    private var startupResumes = 0
     @Published private(set) var duration: Double = 0
     @Published var shuffle = false
     @Published var repeatMode = 0                  // 0 off, 1 all, 2 one
@@ -747,6 +751,13 @@ final class OnlinePlayer: ObservableObject {
             let s = p.timeControlStatus
             Task { @MainActor in
                 guard let self, !self.webMode else { return }
+                // the system paused a website song in its first seconds (not the user): start it again
+                if s == .paused, self.wantPlay, self.active, Date() < self.startupUntil, self.startupResumes < 8, self.player.currentItem != nil {
+                    self.startupResumes += 1
+                    self.note("paused by the system, restarted")
+                    self.activateSession(); self.player.play()
+                    return
+                }
                 self.playing = s != .paused
                 self.loading = s == .waitingToPlayAtSpecifiedRate
                 self.updateNowPlaying()
@@ -764,7 +775,10 @@ final class OnlinePlayer: ObservableObject {
             let opts = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map { AVAudioSession.InterruptionOptions(rawValue: $0) }
             Task { @MainActor in
                 guard let self, self.active else { return }
-                if type == .began { self.pause() }
+                if type == .began {
+                    if self.wantPlay, !self.webMode, Date() < self.startupUntil { self.note("interruption ignored"); self.activateSession(); self.player.play() }
+                    else { self.pause() }
+                }
                 else if type == .ended, opts?.contains(.shouldResume) == true { self.resume() }
             }
         }
@@ -868,6 +882,7 @@ final class OnlinePlayer: ObservableObject {
         duration = song.duration
         wantPlay = true
         guardTask?.cancel()
+        startupUntil = .distantPast; startupResumes = 0; trace = ""
         if WebEngine.isWebSong(song) { startWeb(i, song); return }
         leaveWeb()
         webToken = UUID()
@@ -925,19 +940,28 @@ final class OnlinePlayer: ObservableObject {
         Task { @MainActor in
             let played = await WebEngine.play(song, native: native)
             guard self.webToken == token, self.webMode else { return }
-            if let p = played, !p.src.isEmpty, SecureStream.allowed(p.src), let u = URL(string: p.src) {
+            var found = played?.src ?? ""
+            if native, played != nil, found.isEmpty, let sn = await WebEngine.sniffedMedia() {       // the page's player shows a blob: address: use the one it fetched
+                guard self.webToken == token, self.webMode else { return }
+                found = sn
+            }
+            if played != nil, !found.isEmpty, SecureStream.allowed(found), let u = URL(string: found) {
                 // The page only showed where the audio is. The app plays it with its own player, which keeps going when the screen is off.
                 let ref = WebRef.parse(song.stream).url
                 self.leaveWeb(keepPage: true)
-                let headers = await WebEngine.audioHeaders(src: p.src, referer: ref)
+                self.note("app player")
+                let headers = await WebEngine.audioHeaders(src: found, referer: ref)
                 guard self.webToken == token, self.queue.indices.contains(i), self.queue[i].id == song.id else { return }
                 self.nativeWebId = song.id
                 self.loading = true
                 self.attach(song, u, headers: headers)
             } else if played != nil {
+                self.note("page player")
+                WebEngine.releaseQuiet()
+                WebEngine.audioOnlyNow()
                 self.loading = false
                 self.cmdAt = Date()
-                if self.wantPlay { self.playing = true } else { WebEngine.command("pause"); self.playing = false }
+                if self.wantPlay { self.playing = true; WebEngine.command("play") } else { WebEngine.command("pause"); self.playing = false }
                 self.startWebTimer()
                 self.updateNowPlaying()
             } else {
@@ -1004,22 +1028,26 @@ final class OnlinePlayer: ObservableObject {
     private func protectOutput(_ id: String) {
         guardTask?.cancel()
         guardTask = Task { @MainActor in
-            for n in 1...16 {
+            for _ in 1...24 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if Task.isCancelled { return }
                 guard self.active, !self.webMode, self.wantPlay, self.current?.id == id else { return }
                 self.activateSession()
-                if n == 3 || n == 6 {
-                    if self.player.currentItem?.status == .readyToPlay { self.player.pause(); self.player.play() }
-                } else if self.player.timeControlStatus == .paused { self.player.play() }
+                if self.player.timeControlStatus == .paused, self.player.currentItem != nil { self.note("restarted"); self.player.play() }
             }
         }
+    }
+
+    private func note(_ s: String) {
+        trace = trace.isEmpty ? s : trace + " · " + s
+        if trace.count > 150 { trace = String(trace.suffix(150)) }
     }
 
     /// Screen lock or minimise while a website's own page is playing: keep the audio session on and tell the page to keep playing.
     private func backgroundKick() {
         guard active, wantPlay, webMode else { return }
         activateSession()
+        WebEngine.audioOnlyNow()
         var bg = UIBackgroundTaskIdentifier.invalid
         bg = UIApplication.shared.beginBackgroundTask { UIApplication.shared.endBackgroundTask(bg); bg = .invalid }
         Task { @MainActor in
@@ -1056,7 +1084,7 @@ final class OnlinePlayer: ObservableObject {
         player.replaceCurrentItem(with: item)
         player.play()
         OnlineEQ.shared.attach(to: item, asset: asset)            // the app's equalizer, bass and 3D on streamed songs too
-        if headers != nil { protectOutput(song.id) }
+        if headers != nil { startupUntil = Date().addingTimeInterval(12); startupResumes = 0; protectOutput(song.id) }
         settings?.pushRecent(song)
         artwork = nil
         updateNowPlaying()
@@ -1064,6 +1092,7 @@ final class OnlinePlayer: ObservableObject {
     }
 
     private func fail(_ song: OnlineSong) {
+        startupUntil = .distantPast
         failures += 1
         if failures < min(queue.count, 4), index + 1 < queue.count { load(index + 1); return }
         failures = 0
@@ -1088,6 +1117,7 @@ final class OnlinePlayer: ObservableObject {
 
     func pause() {
         wantPlay = false
+        startupUntil = .distantPast
         if webMode {
             cmdAt = Date()
             WebEngine.command("pause"); playing = false
@@ -1141,6 +1171,7 @@ final class OnlinePlayer: ObservableObject {
         leaveWeb()
         WebEngine.stopPlayer()
         guardTask?.cancel()
+        startupUntil = .distantPast; trace = ""
         webToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)

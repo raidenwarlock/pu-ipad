@@ -4,7 +4,7 @@ import Foundation
 /// site, starts the page's own player and reports what that player is doing, and mutes + skips adverts). It is injected into every
 /// page of the hidden browsers (see WebEngine). Everything it offers is exposed as `window.__pu`.
 enum WebScript {
-    static let source: String = #"""
+    private static let base: String = #"""
 /*
  * pu_web.js: the script the app injects into your website's pages (in the hidden browser).
  * It can (1) find the songs on a page, (2) type a search into the site, (3) start playing and report
@@ -827,4 +827,69 @@ enum WebScript {
 })();
 
 """#
+
+    /// Added on iPad only (the shared script above stays the same as on Android): while the app only looks for the audio address, the hidden
+    /// page must not be heard (it would grab the shared audio output, and the app's own player then loses it), and the page's media
+    /// requests are noted so an address behind a blob: player can still be found.
+    private static let ios: String = #"""
+;(function () {
+  if (window.__puIos) return; window.__puIos = 1;
+  var found = window.__puSniff = [];
+  function note(u) {
+    try {
+      u = new URL(String(u), location.href).href;
+      if (/^https:/i.test(u) && /\.(m3u8|mp4|m4a|mp3|aac|webm|ogg|opus|flac)(\?|#|$)/i.test(u)) { found.push(u); if (found.length > 40) found.shift(); }
+    } catch (e) {}
+  }
+  try {
+    var ox = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (m, u) { note(u); return ox.apply(this, arguments); };
+    var of = window.fetch;
+    if (of) window.fetch = function (i) { try { note(typeof i === 'string' ? i : (i && i.url) || ''); } catch (e) {} return of.apply(this, arguments); };
+  } catch (e) {}
+  try {
+    var d = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+    if (d && d.set && d.get) Object.defineProperty(HTMLMediaElement.prototype, 'muted', {
+      configurable: true, enumerable: d.enumerable,
+      get: function () { return d.get.call(this); },
+      set: function (v) { d.set.call(this, window.__puQuiet ? true : v); }
+    });
+    var cur = HTMLMediaElement.prototype.play;
+    var np = function () { if (window.__puQuiet) { try { this.muted = true; } catch (e) {} } return cur.apply(this, arguments); };
+    np.__pu = true; np.__puq = true;
+    HTMLMediaElement.prototype.play = np;
+    ['loadstart', 'play', 'playing', 'canplay'].forEach(function (t) {
+      document.addEventListener(t, function (e) {
+        if (window.__puQuiet && e.target && /^(AUDIO|VIDEO)$/.test(e.target.tagName)) { try { e.target.muted = true; } catch (x) {} }
+      }, true);
+    });
+  } catch (e) {}
+  try {
+    var pu = window.__pu;
+    if (pu && pu.startPlay && !pu.startPlay.__puq) {
+      var osp = pu.startPlay;
+      pu.startPlay = function (cfg, opt) { window.__puQuiet = !!(opt && opt.r); return osp.apply(this, arguments); };
+      pu.startPlay.__puq = true;
+    }
+    if (pu) pu.release = function () { window.__puQuiet = false; };
+  } catch (e) {}
+  // A <video> with a picture is paused by iOS when the app is minimised or the iPad is locked, an <audio> (or a video whose picture is
+  // switched off) keeps playing. The hidden page never shows its picture anyway, so switch the picture off.
+  function audioOnly(m) {
+    try { var vt = m && m.videoTracks; if (vt) for (var i = 0; i < vt.length; i++) if (vt[i].selected) vt[i].selected = false; } catch (e) {}
+  }
+  try {
+    ['loadedmetadata', 'loadeddata', 'play', 'playing'].forEach(function (t) {
+      document.addEventListener(t, function (e) { if (e.target && e.target.tagName === 'VIDEO') audioOnly(e.target); }, true);
+    });
+    var pu2 = window.__pu;
+    if (pu2) pu2.audioOnly = function () {
+      var all = [].slice.call(document.querySelectorAll('video')).concat(pu2.tracked || []);
+      for (var i = 0; i < all.length; i++) audioOnly(all[i]);
+    };
+  } catch (e) {}
+})();
+"""#
+
+    static let source: String = base + "\n" + ios
 }

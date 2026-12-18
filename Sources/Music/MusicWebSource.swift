@@ -471,6 +471,27 @@ enum WebEngine {
 
     static func reinject() { playS?.inject() }
 
+    /// Switches off the picture of the page's videos so iOS treats them as audio (it pauses videos with a picture when the app is minimised).
+    static func audioOnlyNow() {
+        playS?.web.evaluateJavaScript("window.__pu&&__pu.audioOnly&&__pu.audioOnly()", completionHandler: nil)
+    }
+
+    /// The page may be heard again (it plays the song itself).
+    static func releaseQuiet() {
+        playS?.web.evaluateJavaScript("window.__pu&&__pu.release&&__pu.release()", completionHandler: nil)
+    }
+
+    /// The audio address the page asked for when its player shows a blob: address: the last HLS playlist, else the last audio / video file.
+    static func sniffedMedia() async -> String? {
+        guard let s = playS, let raw = await s.evalString("JSON.stringify(window.__puSniff||[])"),
+              let data = raw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return nil }
+        let ok = arr.filter { u in
+            guard SecureStream.allowed(u), let h = URL(string: u)?.host else { return false }
+            return !AdFilter.blockedHost(h)
+        }
+        return ok.last(where: { $0.lowercased().contains(".m3u8") }) ?? ok.last
+    }
+
     /// Silences the page and sends the hidden browser to a blank page.
     static func stopPlayer(keepPage: Bool = false) {
         playGen += 1

@@ -248,6 +248,10 @@ struct OnlineNowPlayingView: View {
                 Text("\(online.adsSkipped) ad\(online.adsSkipped == 1 ? "" : "s") skipped").font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4))
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
             }
+            if !online.trace.isEmpty {
+                Text(online.trace).font(.system(size: 11)).foregroundStyle(Color(hex: 0x8C92A0)).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
+            }
 
             coverPager(s, land: land)
                 .padding(.vertical, 8)

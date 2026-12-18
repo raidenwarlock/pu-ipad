@@ -65,10 +65,10 @@ final class OnlineEQ {
                 Unmanaged<Context>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
                     .process(bufferList, Int(framesOut.pointee))
             })
-        var out: MTAudioProcessingTap?
+        var out: Unmanaged<MTAudioProcessingTap>?
         let st = MTAudioProcessingTapCreate(kCFAllocatorDefault, &cb, kMTAudioProcessingTapCreationFlag_PostEffects, &out)
-        if st != noErr || out == nil { Unmanaged<Context>.fromOpaque(raw).release(); return nil }
-        return out
+        guard st == noErr, let made = out else { Unmanaged<Context>.fromOpaque(raw).release(); return nil }
+        return made.takeRetainedValue()
     }
 
     // MARK: the filter, run on the audio thread

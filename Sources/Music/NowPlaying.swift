@@ -242,6 +242,10 @@ struct OnlineNowPlayingView: View {
                 if online.loading { ProgressView().tint(.white).padding(.trailing, 8) }
             }
             .foregroundStyle(.white)
+            if online.adsSkipped > 0 {
+                Text("\(online.adsSkipped) ad\(online.adsSkipped == 1 ? "" : "s") skipped").font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4))
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
+            }
 
             coverPager(s, land: land)
                 .padding(.vertical, 8)

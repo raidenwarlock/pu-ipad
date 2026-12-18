@@ -26,7 +26,7 @@ struct OnlineSong: Identifiable, Hashable, Codable {
 /// Where online songs are searched. Audius (full songs) and iTunes (30 s previews) are built in;
 /// more can be added in Music → Settings → Online sources.
 struct OnlineSource: Identifiable, Hashable {
-    enum Kind { case audius, itunes, archive, ccmixter, jamendo, template, host }
+    enum Kind { case audius, itunes, archive, ccmixter, jamendo, template, host, web }
     let id: String
     let name: String
     let kind: Kind
@@ -38,6 +38,9 @@ struct OnlineSource: Identifiable, Hashable {
     static let ccmixter = OnlineSource(id: "ccmixter", name: "ccMixter", kind: .ccmixter, url: "")
     static let jamendo = OnlineSource(id: "jamendo", name: "Jamendo", kind: .jamendo, url: "")
 
+    /// A website of your own, searched and played through the hidden browser (see MusicWebSource.swift).
+    static func web(_ site: WebSite) -> OnlineSource { OnlineSource(id: "web:" + site.id, name: site.name, kind: .web, url: site.home) }
+
     static func make(_ u: String) -> OnlineSource {
         let isTemplate = u.contains("{q}") || u.contains("{query}")
         let probe = u.replacingOccurrences(of: "{query}", with: "x").replacingOccurrences(of: "{q}", with: "x")
@@ -46,7 +49,7 @@ struct OnlineSource: Identifiable, Hashable {
     }
 
     static func all(_ urls: [String]) -> [OnlineSource] {
-        var out: [OnlineSource] = []
+        var out: [OnlineSource] = OnlinePrefs.webSites.map { web($0) }          // your own websites come first
         if OnlinePrefs.enabled("audius") { out.append(audius) }
         if OnlinePrefs.enabled("archive") { out.append(archive) }
         if OnlinePrefs.enabled("ccmixter") { out.append(ccmixter) }
@@ -82,6 +85,24 @@ enum OnlinePrefs {
     static var adBlock: Bool {
         get { UserDefaults.standard.object(forKey: "music_adblock") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "music_adblock") }
+    }
+
+    /// Websites added as sources (searched and played through the hidden browser).
+    static var webSites: [WebSite] {
+        get {
+            guard let d = UserDefaults.standard.data(forKey: "music_web_sites"), let l = try? JSONDecoder().decode([WebSite].self, from: d) else { return [] }
+            return l
+        }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "music_web_sites") }
+    }
+    static func addWebSite(_ w: WebSite) { webSites = webSites.filter { $0.id != w.id } + [w] }
+    static func removeWebSite(_ id: String) { webSites = webSites.filter { $0.id != id } }
+
+    /// Website songs: true = the app only reads the audio address from the page and plays it itself (keeps going with the screen off, and the
+    /// lock screen controls work as for any song); false = the website's own page plays them. If the app cannot play an address it falls back to the page.
+    static var webNative: Bool {
+        get { UserDefaults.standard.object(forKey: "music_web_native") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "music_web_native") }
     }
 }
 
@@ -162,8 +183,31 @@ enum AdFilter {
     private static let badHosts = ["doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.", "adsrvr.org", "adnxs.com",
                                    "moatads.com", "scorecardresearch.com", "spotxchange.com", "adswizz.com", "advertising.com", "pubmatic.com",
                                    "rubiconproject.com", "criteo.", "taboola.", "outbrain.", "smaato.", "inmobi.", "applovin.", "unityads.",
-                                   "admob.", "adcolony.", "adform.net", "tritondigital.com/ads", "ads.", "adserver."]
+                                   "admob.", "adcolony.", "adform.net", "tritondigital.com/ads", "ads.", "adserver.",
+                                   "imasdk.", "pubads.", "2mdn.net", "serving-sys.com", "fwmrm.net", "freewheel.", "springserve.", "adsafeprotected.com",
+                                   "amazon-adsystem.com", "openx.net", "casalemedia.com", "innovid.com", "tubemogul.com", "teads.tv", "bidswitch.net",
+                                   "smartadserver.", "yieldmo.com", "triplelift.com", "sharethrough.com", "lijit.com"]
     private static let flagKeys = ["ad", "is_ad", "isAd", "advertisement", "is_advertisement", "sponsored", "is_sponsored", "promoted", "is_promoted"]
+
+    /// The same lists, for the hidden browser's own request blocking (see WebEngine).
+    static var networkHosts: [String] { badHosts.filter { $0 != "ads." } }
+    static let pathWords = ["ads", "ad", "adserver", "adservice", "adserving", "advert", "adverts", "advertisement", "advertising", "pagead",
+                            "preroll", "pre-roll", "midroll", "mid-roll", "postroll", "post-roll", "adbreak", "ad-break", "ad_break"]
+    static let queryKeys = ["adid", "ad_id", "adunit", "ad_unit", "adtype", "ad_type", "adbreak", "ad_break", "adformat", "ad_slot"]
+
+    private static func rx(_ p: String) -> NSRegularExpression { try! NSRegularExpression(pattern: p, options: [.caseInsensitive]) }
+    private static func has(_ r: NSRegularExpression, _ s: String) -> Bool { r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
+
+    /// Paths and parameters that only adverts use (matched per path segment, so "uploads/" is fine).
+    private static let adPath = rx(#"(^|/)(ads?|adserver|adservice|adserving|advert|adverts|advertisement|advertising|pagead|preroll|pre-roll|midroll|mid-roll|postroll|post-roll|adbreak|ad-break|ad_break)(/|\.|-|_|$)"#)
+    private static let adQuery = rx(#"(^|&)(adid|ad_id|adunit|ad_unit|adtype|ad_type|adbreak|ad_break|adformat|ad_slot)="#)
+    /// "Ad", "Sponsored", "Advertisement" … standing as its own word anywhere in a title: "[Ad] Song", "Song (Sponsored)", "Intro - Ad". "Ad Astra" is not caught.
+    private static let adMarker = rx(#"(^|[\s\[({|:\-–—])(ad|ads|advert|advertisement|sponsored|promoted)\s*([\])}|:\-–—]|$)"#)
+
+    /// A request of a page: an advert when its path or parameters are an ad call, even if it comes from the site itself.
+    static func adRequest(path: String?, query: String?) -> Bool {
+        (path.map { has(adPath, $0) } ?? false) || (query.map { has(adQuery, $0) } ?? false)
+    }
 
     static func rawFlag(_ d: [String: Any]) -> Bool {
         for k in flagKeys {
@@ -176,20 +220,30 @@ enum AdFilter {
         return false
     }
 
+    /// A host that belongs to an ad network. ("ads." only counts at the start of a name part, so "uploads.example.com" is fine.)
+    static func blockedHost(_ h: String) -> Bool {
+        let host = h.lowercased()
+        return badHosts.contains { b in b == "ads." ? (host.hasPrefix("ads.") || host.contains(".ads.")) : host.contains(b) }
+    }
+
     static func isAd(_ s: OnlineSong) -> Bool {
         guard OnlinePrefs.adBlock else { return false }
         let title = s.title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let artist = s.artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        // an advert marker ANYWHERE in the title or artist (not only at the start), also for your own website
+        if has(adMarker, title) || has(adMarker, artist) { return true }
+        if s.id.hasPrefix("web:") { return false }                      // the rest of the checks do not apply to your own website
         for p in ["ad:", "ad -", "[ad]", "(ad)", "advertisement", "advert ", "sponsored", "promoted", "commercial break", "ad break"] where title.hasPrefix(p) { return true }
         if ["ad", "ads", "advert", "advertisement"].contains(title) { return true }
         if ["advertisement", "advertising", "sponsored", "ads", "advert"].contains(artist) { return true }
         if let u = URL(string: s.stream) {
             let host = (u.host ?? "").lowercased()
-            if badHosts.contains(where: { host.contains($0) }) { return true }
+            if blockedHost(host) { return true }
             let path = u.path.lowercased()
             if path.contains("/ads/") || path.contains("/adserver/") || path.contains("/advert") { return true }
             let q = (u.query ?? "").lowercased()
             if q.contains("adid=") || q.contains("ad_id=") || q.contains("adunit=") { return true }
+            if adRequest(path: u.path, query: u.query) { return true }
         }
         if s.duration > 0, s.duration < 45, !s.isPreview {
             for w in ["promo", "trailer", "commercial", "sponsor"] where title.contains(w) { return true }
@@ -228,17 +282,18 @@ actor AudiusHosts {
 
 enum OnlineSearch {
     /// Searches the given sources at once and mixes the answers so one source doesn't bury the others.
-    static func merged(_ chosen: [OnlineSource], _ t: String) async -> (songs: [OnlineSong], hidden: Int) {
+    /// With `natural` the order is the best of each source first (the Online tab then puts the final order on it with `Relevance.rank`).
+    static func merged(_ chosen: [OnlineSource], _ t: String, natural: Bool = false) async -> (songs: [OnlineSong], hidden: Int) {
         var lists = Array(repeating: [OnlineSong](), count: chosen.count)
         await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
-            for (i, s) in chosen.enumerated() { g.addTask { (i, await OnlineSearch.search(s, t)) } }
+            for (i, s) in chosen.enumerated() { g.addTask { (i, await OnlineSearch.searchAny(s, t)) } }
             for await (i, r) in g { lists[i] = r }
         }
         var out: [OnlineSong] = []
         var seen = Set<String>()
         var n = 0
         var hidden = 0
-        while out.count < 80, lists.contains(where: { n < $0.count }) {
+        while out.count < (natural ? 120 : 80), lists.contains(where: { n < $0.count }) {
             for l in lists where n < l.count {
                 if AdFilter.isAd(l[n]) { hidden += 1; continue }
                 if !SecureStream.allowed(l[n].stream) { continue }
@@ -252,6 +307,7 @@ enum OnlineSearch {
             }
             n += 1
         }
+        if natural { return (out, hidden) }
         // clips that survived (no full copy anywhere) go to the end
         return (out.filter { !$0.isPreview } + out.filter { $0.isPreview }, hidden)
     }
@@ -277,6 +333,7 @@ enum OnlineSearch {
         var q = s.isPreview ? 0.0 : 1000.0
         q += min(s.duration, 900)
         if s.artwork != nil { q += 5 }
+        if s.id.hasPrefix("web:") { q += 50 }                         // your own website wins when the same song is found elsewhere
         switch s.source {
         case "Audius", "Jamendo": q += 3
         case "Internet Archive": q += 1
@@ -309,7 +366,7 @@ enum OnlineSearch {
 
     /// Looks for a full-length copy of a 30 second preview in the other sources.
     static func fullVersion(of song: OnlineSong, custom: [String]) async -> OnlineSong? {
-        let sources = OnlineSource.all(custom).filter { $0.kind != .itunes }
+        let sources = OnlineSource.all(custom).filter { $0.kind != .itunes && $0.kind != .web }
         if sources.isEmpty { return nil }
         let q = "\(song.title) \(song.artist)".trimmingCharacters(in: .whitespaces)
         let wantTitle = tokens(song.title), wantArtist = tokens(song.artist)
@@ -329,8 +386,17 @@ enum OnlineSearch {
         return best?.1
     }
 
+    /// Like `search`, but also knows websites (those need the hidden browser).
+    static func searchAny(_ s: OnlineSource, _ q: String) async -> [OnlineSong] {
+        guard s.kind == .web else { return await search(s, q) }
+        guard let site = OnlinePrefs.webSites.first(where: { "web:" + $0.id == s.id }) else { return [] }
+        return await WebEngine.search(site, q)
+    }
+
     static func search(_ s: OnlineSource, _ q: String) async -> [OnlineSong] {
         switch s.kind {
+        case .web:
+            return []                       // see searchAny
         case .audius:
             var r = await audius(base: await AudiusHosts.shared.host(), q: q, name: s.name)
             if r.isEmpty {                      // that node may be down: ask for another one and try once more
@@ -437,6 +503,10 @@ enum OnlineSearch {
 
     static func tracks(of c: OnlineCollection) async -> [OnlineSong] {
         if c.kind == .album { return await LangSearch.albumTracks(c.rawId) }
+        if c.id.hasPrefix("webpl:") {                                   // a playlist of one of your websites
+            guard let site = OnlinePrefs.webSites.first(where: { $0.id == c.rawId }) else { return [] }
+            return await WebEngine.playlistTracks(site, c.base)
+        }
         let path = c.kind == .playlist ? "/v1/playlists/\(c.rawId)/tracks" : "/v1/users/\(c.rawId)/tracks"
         var comps = URLComponents(string: c.base + path)
         var items = [URLQueryItem(name: "app_name", value: "PU_IPAD")]
@@ -632,6 +702,8 @@ final class OnlinePlayer: ObservableObject {
     /// True from the moment an online song is started until the offline player (or Quit) takes over.
     @Published private(set) var active = false
     @Published var errorNote: String?
+    /// Adverts skipped inside a website's player (before, in the middle of, or after a song) since the queue was started.
+    @Published private(set) var adsSkipped = 0
     @Published private(set) var duration: Double = 0
     @Published var shuffle = false
     @Published var repeatMode = 0                  // 0 off, 1 all, 2 one
@@ -649,6 +721,19 @@ final class OnlinePlayer: ObservableObject {
     private var artwork: MPMediaItemArtwork?
     private var failures = 0
     private var preflight = UUID()
+    // a song that plays inside a website's page (see MusicWebSource.swift) instead of in our own AVPlayer
+    private var webMode = false
+    private var webToken = UUID()
+    private var webTimer: Timer?
+    private var webPolling = false
+    private var webNulls = 0
+    private var lastAds = 0
+    private var endedHandled = false
+    private var cmdAt = Date.distantPast
+    private var wantPlay = true
+    private var nowTick = 0
+    private var nativeWebId: String?              // a website song that the app plays itself: if AVPlayer cannot, the page plays it
+    private var pageOnly = Set<String>()
 
     var current: OnlineSong? { queue.indices.contains(index) ? queue[index] : nil }
 
@@ -659,7 +744,7 @@ final class OnlinePlayer: ObservableObject {
         rateObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             let s = p.timeControlStatus
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.webMode else { return }
                 self.playing = s != .paused
                 self.loading = s == .waitingToPlayAtSpecifiedRate
                 self.updateNowPlaying()
@@ -693,7 +778,7 @@ final class OnlinePlayer: ObservableObject {
     func bind(local: MusicPlayer, settings: MusicSettings) { self.local = local; self.settings = settings }
 
     private func tick(_ t: CMTime) {
-        guard active else { return }
+        guard active, !webMode else { return }
         let s = t.seconds
         clock.position = s.isFinite ? max(s, 0) : 0
         let d = player.currentItem?.duration.seconds ?? 0
@@ -708,6 +793,7 @@ final class OnlinePlayer: ObservableObject {
         queue = list
         unshuffled = []
         failures = 0
+        adsSkipped = 0
         load(start)
         if shuffle { shuffleQueue() }
     }
@@ -772,6 +858,9 @@ final class OnlinePlayer: ObservableObject {
         let song = queue[i]
         clock.position = 0
         duration = song.duration
+        if WebEngine.isWebSong(song) { startWeb(i, song); return }
+        leaveWeb()
+        webToken = UUID()
         guard let url = URL(string: song.stream) else { fail(song); return }
         guard SecureStream.allowed(url) else {
             errorNote = "Blocked “\(song.title)”: its link isn't a safe HTTPS address."
@@ -781,9 +870,7 @@ final class OnlinePlayer: ObservableObject {
         local?.pause()
         active = true
         loading = true
-        let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playback, mode: .default)
-        try? s.setActive(true)
+        activateSession()
         // look at the link first (where it really goes, and that it is audio), then start playing
         let token = UUID()
         preflight = token
@@ -799,14 +886,120 @@ final class OnlinePlayer: ObservableObject {
         }
     }
 
-    private func attach(_ song: OnlineSong, _ url: URL) {
-        let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) PU-Music"])
+    private func activateSession() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .default)
+        try? s.setActive(true)
+    }
+
+    // MARK: songs played by a website's own player
+
+    private func startWeb(_ i: Int, _ song: OnlineSong) {
+        guard SecureStream.allowed(song.stream) else { errorNote = "Blocked “\(song.title)”: its link isn't a safe HTTPS address."; fail(song); return }
+        local?.pause()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        itemObs = nil
+        preflight = UUID()
+        webTimer?.invalidate(); webTimer = nil
+        webMode = true; endedHandled = false; webNulls = 0; lastAds = 0; wantPlay = true; nativeWebId = nil
+        active = true; loading = true; playing = false
+        activateSession()
+        settings?.pushRecent(song)
+        artwork = nil
+        updateNowPlaying()
+        loadArtwork(song)
+        let token = UUID()
+        webToken = token
+        let native = OnlinePrefs.webNative && !pageOnly.contains(song.id)
+        Task { @MainActor in
+            let played = await WebEngine.play(song, native: native)
+            guard self.webToken == token, self.webMode else { return }
+            if let p = played, !p.src.isEmpty, SecureStream.allowed(p.src), let u = URL(string: p.src) {
+                // The page only showed where the audio is. The app plays it with its own player, which keeps going when the screen is off.
+                let ref = WebRef.parse(song.stream).url
+                self.leaveWeb()
+                let headers = await WebEngine.audioHeaders(src: p.src, referer: ref)
+                guard self.webToken == token, self.queue.indices.contains(i), self.queue[i].id == song.id else { return }
+                self.nativeWebId = song.id
+                self.loading = true
+                self.attach(song, u, headers: headers)
+            } else if played != nil {
+                self.loading = false
+                self.cmdAt = Date()
+                if self.wantPlay { self.playing = true } else { WebEngine.command("pause"); self.playing = false }
+                self.startWebTimer()
+                self.updateNowPlaying()
+            } else {
+                if self.errorNote == nil { self.errorNote = "Couldn't play “\(song.title)” from \(song.source).\n\(WebEngine.lastPlayDiag)" }
+                self.fail(song)
+            }
+        }
+    }
+
+    private func startWebTimer() {
+        webTimer?.invalidate()
+        let my = webToken
+        let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.webMode, self.webToken == my, !self.webPolling else { return }
+                self.webPolling = true
+                let st = await WebEngine.poll()
+                self.webPolling = false
+                self.onWebState(my, st)
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        webTimer = t
+    }
+
+    private func onWebState(_ my: UUID, _ st: WebEngine.State?) {
+        guard my == webToken, webMode, active, !loading else { return }
+        guard let st else {
+            webNulls += 1
+            if webNulls == 8 { WebEngine.reinject() }
+            if webNulls > 50 { webNulls = 0; if let c = current { errorNote = "The website's player stopped."; fail(c) } }
+            return
+        }
+        webNulls = 0
+        if st.ads > lastAds { adsSkipped += st.ads - lastAds; lastAds = st.ads }
+        // An advert is running (the page script is muting and skipping it). Its time, its length and its end are not the song's:
+        // do not show them and above all do not take its end for the end of the song.
+        if st.ad { return }
+        let d = Double(st.dur) / 1000
+        if st.dur > 0, abs(d - duration) > 0.5 { duration = d }
+        clock.position = Double(st.pos) / 1000
+        // right after our own play / pause command the page may still report the old state: don't flip back and forth
+        if Date().timeIntervalSince(cmdAt) > 1.5, st.playing != playing { playing = st.playing; updateNowPlaying() }
+        nowTick += 1
+        if nowTick % 6 == 0 { updateNowPlaying() }                 // the browser also writes to the lock screen: keep ours on top
+        if st.ended && !endedHandled { endedHandled = true; ended() }
+    }
+
+    private func leaveWeb() {
+        guard webMode else { return }
+        webMode = false
+        webTimer?.invalidate(); webTimer = nil
+        WebEngine.stopPlayer()
+    }
+
+    private func attach(_ song: OnlineSong, _ url: URL, headers: [String: String]? = nil) {
+        var opts: [String: Any] = [AVURLAssetHTTPUserAgentKey: WebEngine.userAgent]
+        if let headers { opts["AVURLAssetHTTPHeaderFieldsKey"] = headers }
+        let asset = AVURLAsset(url: url, options: opts)
         let item = AVPlayerItem(asset: asset)
         itemObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             let st = it.status
             Task { @MainActor in
                 guard let self, self.player.currentItem === it else { return }
-                if st == .failed { self.fail(song) }
+                if st == .failed {
+                    // a website's address the app could not play itself: let the website's own page play it instead
+                    if self.nativeWebId == song.id, self.queue.indices.contains(self.index), self.queue[self.index].id == song.id {
+                        self.nativeWebId = nil
+                        self.pageOnly.insert(song.id)
+                        self.startWeb(self.index, song)
+                    } else { self.fail(song) }
+                }
                 else if st == .readyToPlay { self.failures = 0; self.updateNowPlaying() }
             }
         }
@@ -822,27 +1015,63 @@ final class OnlinePlayer: ObservableObject {
         failures += 1
         if failures < min(queue.count, 4), index + 1 < queue.count { load(index + 1); return }
         failures = 0
+        leaveWeb()
         player.pause()
         loading = false
-        errorNote = "Couldn't play “\(song.title)”. The link may be down or not an audio stream."
+        playing = false
+        if errorNote == nil { errorNote = "Couldn't play “\(song.title)”. The link may be down or not an audio stream." }
     }
 
     private func ended() {
-        if repeatMode == 2 { player.seek(to: .zero); player.play(); return }
+        if repeatMode == 2 {
+            if webMode { endedHandled = false; WebEngine.command("seek", 0); WebEngine.command("play") }
+            else { player.seek(to: .zero); player.play() }
+            return
+        }
         if index + 1 < queue.count { load(index + 1) }
         else if repeatMode == 1, !queue.isEmpty { load(0) }
+        else if webMode { playing = false; clock.position = 0; WebEngine.command("pause"); WebEngine.command("seek", 0); updateNowPlaying() }
         else { player.seek(to: .zero); player.pause(); updateNowPlaying() }
     }
 
-    func pause() { player.pause() }
-    func resume() { if active { player.play() } }
+    func pause() {
+        if webMode {
+            wantPlay = false
+            cmdAt = Date()
+            WebEngine.command("pause"); playing = false
+            updateNowPlaying()
+            return
+        }
+        player.pause()
+    }
+    func resume() {
+        guard active else { return }
+        if webMode {
+            wantPlay = true
+            if loading { return }                                   // starts by itself when the page is ready
+            endedHandled = false
+            cmdAt = Date()
+            WebEngine.command("play"); playing = true
+            startWebTimer()
+            updateNowPlaying()
+            return
+        }
+        player.play()
+    }
     func toggle() { playing ? pause() : resume() }
     func next() { if index + 1 < queue.count { load(index + 1) } else if !queue.isEmpty { load(0) } }
     func prev() {
-        if player.currentTime().seconds > 3 { seek(to: 0); return }
+        if clock.position > 3 { seek(to: 0); return }
         if index > 0 { load(index - 1) } else { seek(to: 0) }
     }
     func seek(to s: Double) {
+        if webMode {
+            let t = max(0, duration > 0 ? min(s, duration) : s)
+            WebEngine.command("seek", t * 1000)
+            clock.position = t; endedHandled = false
+            updateNowPlaying()
+            return
+        }
         player.seek(to: CMTime(seconds: max(0, s), preferredTimescale: 600)) { [weak self] _ in Task { @MainActor in self?.updateNowPlaying() } }
     }
 
@@ -857,9 +1086,12 @@ final class OnlinePlayer: ObservableObject {
 
     func stop() {
         guard active else { return }
+        leaveWeb()
+        webToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)
         itemObs = nil
+        adsSkipped = 0
         queue = []; unshuffled = []; index = 0; playing = false; loading = false; active = false
         clock.position = 0; duration = 0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -884,13 +1116,13 @@ final class OnlinePlayer: ObservableObject {
 
     private func updateNowPlaying() {
         guard active, let s = current else { return }
-        let t = player.currentTime().seconds
+        let t = webMode ? clock.position : player.currentTime().seconds
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: s.title, MPMediaItemPropertyArtist: s.artist, MPMediaItemPropertyAlbumTitle: s.source,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: t.isFinite ? t : 0,
             MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
         ]
-        let d = player.currentItem?.duration.seconds ?? 0
+        let d = webMode ? duration : (player.currentItem?.duration.seconds ?? 0)
         if d.isFinite && d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d } else if s.duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = s.duration }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -982,12 +1214,13 @@ struct MorePage: View {
     @AppStorage("music_preset_jamendo") private var pJam = false
     @AppStorage("music_preset_itunes") private var pItunes = true
     @AppStorage("music_jamendo_id") private var jamId = ""
+    @AppStorage("music_web_sites") private var webData = Data()
 
     private var searching: Bool { !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         let sources = OnlineSource.all(st.onlineSources)
-        let _ = (pAudius, pArchive, pCC, pJam, pItunes, jamId)
+        let _ = (pAudius, pArchive, pCC, pJam, pItunes, jamId, webData)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.5))
@@ -1044,8 +1277,18 @@ struct MorePage: View {
         }
         .onChange(of: q) { _, v in schedule(v) }
         .sheet(item: $openColl) { c in OnlineCollectionSheet(coll: c).environmentObject(st).environmentObject(online).environmentObject(ui) }
-        .onAppear { (q, results, searched, filter) = ui.onlineCache; lastQuery = searched ? q.trimmingCharacters(in: .whitespacesAndNewlines) : "" }
-        .onDisappear { task?.cancel(); loading = false; ui.onlineCache = (q, results, searched && !results.isEmpty, filter) }
+        .onAppear {
+            (q, results, searched, filter) = ui.onlineCache
+            let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastQuery = searched ? t : ""
+            if !t.isEmpty {
+                // coming back to a search: show it again at once (a search still on its way is not cancelled by leaving the page)
+                let key = OnlineSearchCache.key(t, filter, OnlineSource.all(st.onlineSources).filter { filter == "all" || $0.id == filter })
+                if let hit = OnlineSearchCache.get(key) { results = hit.results; collections = hit.collections; hiddenAds = hit.hidden; searched = true; lastQuery = t; loading = false }
+                else if !searched { run(keepKeyboard: true) }
+            }
+        }
+        .onDisappear { ui.onlineCache = (q, results, searched && !results.isEmpty, filter) }
     }
 
     private func chip(_ id: String, _ title: String) -> some View {
@@ -1154,27 +1397,48 @@ struct MorePage: View {
         guard !t.isEmpty else { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
         if !keepKeyboard { focused = false }
         lastQuery = t
-        loading = true; searched = true
+        searched = true
         let chosen = OnlineSource.all(st.onlineSources).filter { filter == "all" || $0.id == filter }
+        let key = OnlineSearchCache.key(t, filter, chosen)
+        // seen before: show it again, no search
+        if let hit = OnlineSearchCache.get(key) { results = hit.results; collections = hit.collections; hiddenAds = hit.hidden; loading = false; return }
+        loading = true
+        // your websites are slower (a hidden browser opens them), so the other sources are shown first and yours are added when they answer
+        let webs = chosen.filter { $0.kind == .web }
+        let rest = chosen.filter { $0.kind != .web }
         let wantCollections = filter == "all" || filter == "audius"
         let intent = LangSearch.intent(t)
         let wantApple = intent != nil && (filter == "all" || filter == "itunes") && OnlinePrefs.enabled("itunes")
+        // "tamil love songs" asks for what is popular in a language: only the other words ("love") are matched against titles
+        let scoreQuery = intent?.extra ?? t
         task = Task { @MainActor in
+            async let webRes = OnlineSearch.merged(webs, t, natural: true)
             async let extra: [OnlineCollection] = wantCollections ? OnlineSearch.collections(intent.map { "\($0.language) \($0.extra)".trimmingCharacters(in: .whitespaces) } ?? t) : []
             async let langSongs: [OnlineSong] = wantApple ? LangSearch.songs(intent!) : []
             async let langAlbums: [OnlineCollection] = wantApple ? LangSearch.albums(intent!) : []
-            let merged = await OnlineSearch.merged(chosen, t)
+            let merged = await OnlineSearch.merged(rest, t, natural: true)
             let cols = await extra
             let ls = await langSongs
             let albums = await langAlbums
             if Task.isCancelled { return }
-            var songs = ls
             let have = Set(ls.map { $0.id })
-            songs += merged.songs.filter { !have.contains($0.id) }
-            results = songs
+            let base = ls + merged.songs.filter { !have.contains($0.id) }
+            let boosted = Set(ls.map { $0.id })
+            let baseCols = albums + cols
+            // every source in ONE list, the best answer to what was typed on top
+            results = Relevance.rank(base, scoreQuery, boosted: boosted)
             hiddenAds = merged.hidden
-            collections = albums + cols
+            collections = baseCols
+            if !webs.isEmpty {
+                let w = await webRes
+                if Task.isCancelled { return }
+                let all = w.songs + base.filter { b in !w.songs.contains { OnlineSearch.sameSong($0, b) } }
+                results = Relevance.rank(all, scoreQuery, boosted: boosted)
+                collections = WebEngine.lastCollections.isEmpty ? baseCols : WebEngine.lastCollections + baseCols      // your playlists first
+                hiddenAds = merged.hidden + w.hidden
+            }
             loading = false
+            OnlineSearchCache.put(key, results, collections, hiddenAds)
         }
     }
 }
@@ -1286,6 +1550,7 @@ struct OnlineSourcesSheet: View {
     @State private var testNote: String?
     @State private var testing = false
     @State private var rev = 0
+    @State private var addSite = false
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var valid: Bool { trimmed.lowercased().hasPrefix("https://") }
@@ -1314,7 +1579,27 @@ struct OnlineSourcesSheet: View {
                 }
                 Section("Filters") {
                     Toggle("Block ads in results", isOn: Binding(get: { OnlinePrefs.adBlock }, set: { OnlinePrefs.adBlock = $0; rev += 1 }))
-                    Text("Hides advert and sponsored clips and anything served from an ad network.").font(.caption).foregroundStyle(.secondary)
+                    Text("Hides advert and sponsored clips and anything served from an ad network. On your websites it also mutes and skips adverts that the page's player plays before, in the middle of, or after a song, and the hidden browser refuses ad requests itself.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Your websites") {
+                    Text("A website is opened in a hidden browser: the app searches it, lists what it finds here and plays songs through the site's own player.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(OnlinePrefs.webSites) { w in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(w.name)
+                            Text(w.home).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    .onDelete { idx in
+                        let l = OnlinePrefs.webSites
+                        for i in idx where l.indices.contains(i) { OnlinePrefs.removeWebSite(l[i].id) }
+                        rev += 1
+                    }
+                    Button("+ Add a website") { addSite = true }
+                    Toggle("Play with the app's own player", isOn: Binding(get: { OnlinePrefs.webNative }, set: { OnlinePrefs.webNative = $0; rev += 1 }))
+                    Text("On: the app reads the audio address from your page and plays it itself, so it keeps going with the screen off and the lock screen controls work like for any song. If it cannot play an address, your page plays the song instead. Off: your page always plays the song (kept alive in the background by the browser).")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Your sources") {
                     if st.onlineSources.isEmpty { Text("None yet.").foregroundStyle(.secondary) }
@@ -1334,6 +1619,7 @@ struct OnlineSourcesSheet: View {
             }
             .navigationTitle("Online sources").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
+            .sheet(isPresented: $addSite, onDismiss: { rev += 1 }) { WebSiteSheet() }
         }
     }
 
@@ -1344,6 +1630,85 @@ struct OnlineSourcesSheet: View {
             let r = await OnlineSearch.search(src, "love")
             testing = false
             testNote = r.isEmpty ? "No playable songs came back for “love”. Check the link." : "Found \(r.count) songs, e.g. “\(r[0].title)”."
+        }
+    }
+}
+
+
+/// Settings → Online sources → Add a website: the address, and (only if the guess is wrong) how to read its pages.
+struct WebSiteSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var home = "https://"
+    @State private var search = ""
+    @State private var more = false
+    @State private var item = ""
+    @State private var title = ""
+    @State private var artist = ""
+    @State private var art = ""
+    @State private var link = ""
+    @State private var play = ""
+    @State private var word = "back in black"
+    @State private var note: String?
+    @State private var testing = false
+
+    private var site: WebSite {
+        let h = home.trimmingCharacters(in: .whitespacesAndNewlines)
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return WebSite(name: n.isEmpty ? (URL(string: h)?.host ?? h) : n, home: h, searchUrl: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                       item: item.trimmingCharacters(in: .whitespacesAndNewlines), title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                       artist: artist.trimmingCharacters(in: .whitespacesAndNewlines), art: art.trimmingCharacters(in: .whitespacesAndNewlines),
+                       link: link.trimmingCharacters(in: .whitespacesAndNewlines), play: play.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    private var valid: Bool { let h = home.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); return h.hasPrefix("https://") && SecureStream.allowed(h) && !site.host.isEmpty }
+
+    private func field(_ hint: String, _ text: Binding<String>) -> some View {
+        TextField(hint, text: text).textInputAutocapitalization(.never).autocorrectionDisabled().font(.footnote)
+            .onChange(of: text.wrappedValue) { _, _ in note = nil }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    field("Name (optional)", $name)
+                    field("https://mysite.com", $home).keyboardType(.URL)
+                    field("Search page, e.g. https://mysite.com/search?q={q}  (optional)", $search).keyboardType(.URL)
+                    Text("Without a search page the app types into the site's own search box.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section {
+                    Button(more ? "Hide reading options" : "Reading options (only if results are wrong)") { more.toggle() }
+                    if more {
+                        Text("CSS selectors. The app guesses these when they are empty.").font(.caption).foregroundStyle(.secondary)
+                        field("One result, e.g. .song-card", $item)
+                        field("Title inside a result", $title)
+                        field("Artist inside a result", $artist)
+                        field("Cover inside a result", $art)
+                        field("Link to the song page", $link)
+                        field("Play button on the song page", $play)
+                    }
+                }
+                Section("Test") {
+                    field("Word to test with", $word)
+                    Button(testing ? "Testing…" : "Test search") {
+                        testing = true; note = nil
+                        let s = site, w = word.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { @MainActor in
+                            let r = await WebEngine.search(s, w.isEmpty ? "a" : w)
+                            testing = false
+                            note = r.isEmpty ? "No songs came back for “\(w)”.\n\nWhat the app saw:\n" + WebEngine.lastDiag : "Found \(r.count) songs, e.g. “\(r[0].title)”."
+                        }
+                    }.disabled(!valid || testing)
+                    if testing { ProgressView() }
+                    if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                    if !valid && home.count > 8 { Text("Needs a public https:// address.").font(.caption).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("Add a website").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Add") { OnlinePrefs.addWebSite(site); dismiss() }.disabled(!valid) }
+            }
         }
     }
 }

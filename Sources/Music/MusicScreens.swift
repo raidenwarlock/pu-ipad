@@ -594,7 +594,7 @@ struct InfinitySearch: View {
         task?.cancel()
         if t.isEmpty { results = []; searched = false; loading = false; return }
         loading = true
-        let sources = OnlineSource.all(st.onlineSources)
+        let sources = OnlineSource.all(st.onlineSources).filter { $0.kind != .web }         // a hidden browser is too slow for search-as-you-type here
         task = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 350_000_000)
             if Task.isCancelled { return }

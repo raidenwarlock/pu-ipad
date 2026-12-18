@@ -1,0 +1,830 @@
+import Foundation
+
+/// The page-side script of website sources (the same file the Android app injects: it finds songs on a page, types a search into the
+/// site, starts the page's own player and reports what that player is doing, and mutes + skips adverts). It is injected into every
+/// page of the hidden browsers (see WebEngine). Everything it offers is exposed as `window.__pu`.
+enum WebScript {
+    static let source: String = #"""
+/*
+ * pu_web.js: the script the app injects into your website's pages (in the hidden browser).
+ * It can (1) find the songs on a page, (2) type a search into the site, (3) start playing and report
+ * back what the page's <audio>/<video> is doing. Everything is exposed as window.__pu.
+ *
+ * Your site can make this much more reliable by defining window.puMusic (see WEBSITE_INTEGRATION.md),
+ * but it also works on plain pages by guessing.
+ */
+(function () {
+  if (window.__pu && window.__pu.v === 1) return;
+  var pu = { v: 1, job: null, tracked: [], els: [], cur: null, endedAt: 0 };
+  window.__pu = pu;
+  pu.want = false;      // true while the app wants music to be playing
+  pu.cmdAt = 0;
+
+  // ------------------------------------------------------------ keep the page believing it is on screen
+  // Many sites pause their player when the tab is hidden, loses focus or the video scrolls out of view. The hidden browser is
+  // never "on screen", so those checks are answered "yes, visible" and the events that announce the opposite are swallowed.
+  try {
+    var def = function (o, k, v) { try { Object.defineProperty(o, k, { get: function () { return v; }, configurable: true }); } catch (e) {} };
+    def(document, 'hidden', false); def(document, 'visibilityState', 'visible');
+    def(document, 'webkitHidden', false); def(document, 'webkitVisibilityState', 'visible');
+    try { document.hasFocus = function () { return true; }; } catch (e) {}
+    var BLOCK = { visibilitychange: 1, webkitvisibilitychange: 1, blur: 1, pagehide: 1, freeze: 1 };
+    var oa = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function (t, l, o) {
+      if (BLOCK[t] && (this === document || this === window)) return;
+      return oa.call(this, t, l, o);
+    };
+    Object.keys(BLOCK).forEach(function (t) {
+      oa.call(window, t, function (e) { e.stopImmediatePropagation(); }, true);
+      oa.call(document, t, function (e) { e.stopImmediatePropagation(); }, true);
+    });
+    var IO = window.IntersectionObserver;
+    if (IO) {
+      window.IntersectionObserver = function (cb) {
+        var self = this;
+        this.observe = function (el) {
+          setTimeout(function () {
+            try {
+              var r = el.getBoundingClientRect();
+              cb([{ target: el, isIntersecting: true, intersectionRatio: 1, time: Date.now(), boundingClientRect: r, intersectionRect: r, rootBounds: null }], self);
+            } catch (e) {}
+          }, 0);
+        };
+        this.unobserve = function () {}; this.disconnect = function () {}; this.takeRecords = function () { return []; };
+      };
+    }
+  } catch (e) {}
+
+  // ------------------------------------------------------------ helpers
+  var AUDIO_EXT = /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac|weba|mpga)(\?|#|$)/i;
+  var EXPLICIT_AUDIO_ATTRS = ['data-audio', 'data-audio-src', 'data-audio-url', 'data-mp3', 'data-stream', 'data-stream-url', 'data-preview'];
+  var GENERIC_AUDIO_ATTRS = ['data-src', 'data-url', 'data-file', 'data-track', 'data-href', 'data-source'];
+  var PLAY_SEL = '[data-pu-play],button[aria-label*="play" i],[role=button][aria-label*="play" i],button[title*="play" i],a[title*="play" i],' +
+    '[class*="play-btn"],[class*="playBtn"],[class*="play_btn"],[class*="btn-play"],[class*="play-button"],[class*="PlayButton"],[class*="playButton"],.play,#play,[id*="play" i]';
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function abs(u) { try { return new URL(u, location.href).href; } catch (e) { return ''; } }
+  function httpUrl(u) { if (!u) return ''; var a = abs(u); return /^https?:/i.test(a) ? a : ''; }
+  function txt(el) { return el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : ''; }
+  function attr(el, n) { return el && el.getAttribute ? (el.getAttribute(n) || '') : ''; }
+  function q1(root, sel) { if (!sel) return null; try { return root.querySelector(sel); } catch (e) { return null; } }
+  function qa(root, sel) { try { return Array.prototype.slice.call(root.querySelectorAll(sel)); } catch (e) { return []; } }
+  function norm(s) { return String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''); }
+  function visible(el) {
+    try { return !!(el.offsetWidth || el.offsetHeight || (el.getClientRects && el.getClientRects().length)); } catch (e) { return true; }
+  }
+  function firstVisible(list) {
+    for (var i = 0; i < list.length; i++) if (visible(list[i])) return list[i];
+    return list[0] || null;
+  }
+  function fileTitle(u) {
+    try {
+      var p = new URL(u).pathname.split('/').pop() || '';
+      return decodeURIComponent(p).replace(/\.[a-z0-9]{2,4}$/i, '').replace(/[_\-]+/g, ' ').trim();
+    } catch (e) { return ''; }
+  }
+  function imgUrl(el, root) {
+    var v = '';
+    if (el) {
+      if (el.tagName === 'IMG') v = el.currentSrc || attr(el, 'src') || attr(el, 'data-src') || attr(el, 'data-lazy-src') || attr(el, 'data-original');
+      else {
+        try {
+          var bg = getComputedStyle(el).backgroundImage || '';
+          var m = /url\(["']?([^"')]+)["']?\)/.exec(bg);
+          if (m) v = m[1];
+        } catch (e) {}
+      }
+    }
+    if (!v && root) v = attr(root, 'data-art') || attr(root, 'data-cover') || attr(root, 'data-image') || attr(root, 'data-thumb');
+    return httpUrl(v);
+  }
+
+  // ------------------------------------------------------------ adverts
+  // (a) Search results: a card that is an advert (an "Ad" / "Sponsored" badge, an ad slot, a promoted result) is never listed.
+  var AD_WORD = /^(ad|ads|advert|advertisement|sponsored|promoted|sponsored by .{1,40}|promoted by .{1,40}|anzeige|publicit[e\u00e9]|publicidad)$/i;
+  var AD_TOKEN = /(^|[\s_\-:])(ad|ads|advert|advertisement|adslot|adunit|adsbygoogle|sponsored|promoted|promo-card)($|[\s_\-:])/i;
+  function clsOf(n) { var c = n.className; return (c && c.baseVal !== undefined ? c.baseVal : c) || ''; }
+  function isAdEl(el) {
+    try {
+      var n = el, d = 0;
+      while (n && n.nodeType === 1 && d < 3 && !/^(MAIN|BODY|HTML)$/.test(n.tagName)) {
+        var tag = (n.tagName || '').toLowerCase();
+        if (/(^|-)ad(-|$)|^ytd-(promoted|display-ad)|adslot|ad-slot/.test(tag)) return true;
+        if (AD_TOKEN.test(clsOf(n)) || AD_TOKEN.test(n.id || '')) return true;
+        if (n.hasAttribute && (n.hasAttribute('data-ad') || n.hasAttribute('data-ad-slot') || n.hasAttribute('data-is-ad') || n.hasAttribute('data-ad-id') || attr(n, 'data-sponsored') === 'true')) return true;
+        if (AD_WORD.test(attr(n, 'aria-label').trim())) return true;
+        n = n.parentElement; d++;
+      }
+      // a small badge inside the card that only says "Ad" / "Sponsored"
+      var badges = qa(el, 'span,div,p,b,i,small,label,yt-formatted-string,badge-shape,ytd-badge-supported-renderer');
+      for (var i = 0; i < badges.length && i < 80; i++) {
+        var b = badges[i];
+        if (b.children && b.children.length > 1) continue;
+        var t = txt(b);
+        if (t.length > 0 && t.length <= 40 && AD_WORD.test(t)) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // (b) While a song plays: an advert can come before the song, in the middle of it, or after it. All three are handled by the same guard below.
+  var AD_HOSTS = /(doubleclick|googlesyndication|googleadservices|imasdk|pubads|adservice|adsrvr|adnxs|moatads|spotxchange|adswizz|advertising\.com|pubmatic|rubiconproject|criteo|taboola|outbrain|smaato|inmobi|applovin|unityads|admob|adcolony|adform|2mdn|serving-sys|fwmrm|freewheel|springserve|adsafeprotected|amazon-adsystem|openx\.net|casalemedia|innovid|tubemogul|scorecardresearch)\./i;
+  var AD_PATH = /(^|\/)(ads?|adserver|adservice|adserving|advert|adverts|advertisement|advertising|pagead|preroll|pre-roll|midroll|mid-roll|postroll|post-roll|adbreak|ad-break|ad_break)(\/|\.|-|_|$)/i;
+  var AD_QUERY = /[?&](adid|ad_id|adunit|ad_unit|adtype|ad_type|adbreak|ad_break|adformat|ad_slot)=/i;
+  function adUrl(u) {
+    if (!u || /^(blob|data):/i.test(u)) return false;
+    try {
+      var p = new URL(u, location.href);
+      if (AD_HOSTS.test(p.host + '.') || /(^|\.)(ads?|adserver)\d*\./i.test(p.host)) return true;
+      return AD_PATH.test(p.pathname) || AD_QUERY.test(p.search);
+    } catch (e) { return false; }
+  }
+  // classes players put on themselves ONLY while an advert plays (exact class names, so "upload-playing" never matches)
+  var AD_FLAG_SEL = '.ad-showing,.ad-interrupting,.vjs-ad-playing,.vjs-ad-loading,.jw-flag-ads,.jw-flag-ads-vpaid,.jw-flag-ads-googleima,.ytp-ad-player-overlay,.videoAdUi';
+  var AD_CLASS_RE = /(^|[\s_\-])(is[-_]?)?(ad|ads|advert|advertisement)[-_]?(playing|showing|interrupting|break)($|[\s_\-])/i;
+  var SKIP_SEL = '.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.videoAdUiSkipButton,.jw-skip,.skip-ad,.skip-ad-button,[class~="skipAd"],button[aria-label*="skip ad" i]';
+
+  function skipButton() {
+    var list = qa(document, SKIP_SEL), i;
+    for (i = 0; i < list.length; i++) if (visible(list[i])) return list[i];
+    // a button that only says "Skip ad": the page-wide scan is done at most once a second
+    if (Date.now() - (pu.skipScanAt || 0) < 1000) return null;
+    pu.skipScanAt = Date.now();
+    var c = qa(document, 'button,[role=button]');
+    for (i = 0; i < c.length && i < 400; i++) { var t = txt(c[i]); if (t.length < 30 && /^skip( the)? ads?\b/i.test(t) && visible(c[i])) return c[i]; }
+    return null;
+  }
+  // does the page itself say an advert is playing right now?
+  function pageAdFlag() {
+    try {
+      if (document.querySelector(AD_FLAG_SEL)) return true;
+      if (AD_CLASS_RE.test(clsOf(document.documentElement)) || (document.body && AD_CLASS_RE.test(clsOf(document.body)))) return true;
+      var m = pu.cur || pu.songEl, n = m, d = 0;
+      while (n && n.nodeType === 1 && d < 8) { if (AD_CLASS_RE.test(clsOf(n))) return true; n = n.parentElement; d++; }
+      if (skipButton()) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  // ------------------------------------------------------------ media tracking (also catches new Audio() that is never in the page)
+  pu.track = function (m) {
+    if (pu.tracked.indexOf(m) < 0) pu.tracked.push(m);
+  };
+  try {
+    var op = HTMLMediaElement.prototype.play;
+    if (!op.__pu) {
+      var np = function () { try { pu.track(this); } catch (e) {} return op.apply(this, arguments); };
+      np.__pu = true;
+      HTMLMediaElement.prototype.play = np;
+    }
+  } catch (e) {}
+  try {
+    document.addEventListener('ended', function (e) {
+      if (e.target && e.target.tagName && /^(AUDIO|VIDEO)$/.test(e.target.tagName)) pu.endedAt = Date.now();
+    }, true);
+  } catch (e) {}
+
+  function unmute(m) { try { m.muted = false; if (m.volume === 0) m.volume = 1; } catch (e) {} }
+
+  function area(m) { try { var r = m.getBoundingClientRect(); return r.width * r.height; } catch (e) { return 0; } }
+  function score(m) {
+    var sc = 0;
+    if (!m.paused && !m.ended) sc += 4;
+    if (!m.muted) sc += 3;
+    if (area(m) > 40000) sc += 2;
+    if (m.loop || m.hasAttribute('loop')) sc -= 6;
+    if (m.muted && m.hasAttribute('autoplay') && area(m) < 40000) sc -= 3;     // a hover preview
+    if (m === pu.cur) sc += 2;                                                  // stay with the one we chose
+    if (m === pu.songEl) sc += 3;                                               // ... and above all with the song
+    if (m === pu.adEl) sc -= 20;                                                // never the advert
+    try { if (pu.armed && adUrl(m.currentSrc || m.src)) sc -= 20; } catch (e) {}
+    return sc;
+  }
+  // the page's main player: of all <audio>/<video> that have a source, the one that is playing, has sound and is biggest
+  function media() {
+    var all = pu.tracked.concat(qa(document, 'audio,video')), best = null, bs = -99;
+    for (var i = 0; i < all.length; i++) {
+      var m = all[i];
+      if (!m || !(m.currentSrc || m.src) || all.indexOf(m) !== i) continue;
+      var sc = score(m);
+      if (sc > bs) { bs = sc; best = m; }
+    }
+    return best;
+  }
+
+  // ------------------------------------------------------------ the ad guard
+  pu.armed = false; pu.ad = false; pu.ads = 0; pu.off = false;
+  pu.songEl = null; pu.songSrc = ''; pu.songDur = 0; pu.adEl = null; pu.saved = []; pu.ffTimes = [];
+
+  function allMedia() {
+    var all = pu.tracked.concat(qa(document, 'audio,video')), out = [];
+    for (var i = 0; i < all.length; i++) {
+      var m = all[i];
+      if (m && (m.currentSrc || m.src) && out.indexOf(m) < 0) out.push(m);
+    }
+    return out;
+  }
+  function endAd() {
+    pu.ad = false; pu.adEl = null;
+    pu.saved.forEach(function (s) {
+      try { s.el.playbackRate = s.rate; } catch (e) {}
+      if (s.el === pu.songEl) { try { s.el.muted = pu.want ? false : s.muted; if (s.vol > 0) s.el.volume = s.vol; } catch (e) {} }
+    });
+    pu.saved = [];
+    // the page paused the song for the advert and did not start it again: start it
+    var so = pu.songEl;
+    if (pu.want && so && so.paused && !so.ended) { try { var p = so.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {} }
+  }
+  function saved(el) { for (var i = 0; i < pu.saved.length; i++) if (pu.saved[i].el === el) return pu.saved[i]; return null; }
+
+  pu.guard = function () {
+    if (!pu.armed || pu.off) return;
+    var flag = pageAdFlag(), list = allMedia(), cands = [], i;
+    for (i = 0; i < list.length; i++) {
+      var x = list[i], src = x.currentSrc || x.src || '', du = x.duration, why = '';
+      if (flag && (!x.paused || x === pu.adEl)) why = 'page';                                                       // the player says "advert" and this is what plays
+      else if (src && adUrl(src) && !(isFinite(du) && du > 180)) why = 'url';                                       // the sound comes from an ad address
+      else if (pu.songDur > 100 && pu.songSrc && src && src !== pu.songSrc && isFinite(du) && du > 0 && du < 75 && du < pu.songDur * 0.5) why = 'short';   // a short clip took the song's place
+      if (!why) continue;
+      // The song's own player is only touched when it really switched to something else (another address, or another length).
+      // A flag that is wrong must never make the app skip the real song.
+      if (x === pu.songEl && why === 'page') {
+        var changed = (src !== pu.songSrc) || (pu.songDur > 0 && isFinite(du) && Math.abs(du - pu.songDur) > Math.max(3, pu.songDur * 0.05));
+        if (!changed) continue;
+      }
+      cands.push(x);
+    }
+    var sb = flag ? skipButton() : null;
+    if (sb) { try { sb.click(); } catch (e) {} }
+    if (!cands.length) {
+      if (pu.ad) endAd();
+      // learn the song's length once the page knows it
+      var so = pu.songEl;
+      if (so && !pu.songDur && (so.currentSrc || so.src) === pu.songSrc && isFinite(so.duration) && so.duration > 0) pu.songDur = so.duration;
+      return;
+    }
+    if (!pu.ad) { pu.ad = true; pu.ads++; }
+    for (i = 0; i < cands.length; i++) {
+      var c = cands[i], d = c.duration;
+      if (!saved(c)) pu.saved.push({ el: c, rate: (c.playbackRate > 0 && c.playbackRate <= 4) ? c.playbackRate : 1, muted: c.muted, vol: c.volume });
+      try { c.muted = true; } catch (e) {}
+      pu.adEl = c;
+      if (isFinite(d) && d > 0 && d <= 600) {
+        try { c.playbackRate = 16; } catch (e) {}
+        var now = Date.now();
+        if (c.currentTime < d - 0.3 && now - (c.__puFf || 0) > 1200) {
+          c.__puFf = now;
+          pu.ffTimes = pu.ffTimes.filter(function (v) { return now - v < 20000; });
+          pu.ffTimes.push(now);
+          // safety: if this keeps happening the guard is probably wrong about this page. Stop guarding it and let the page play untouched.
+          if (pu.ffTimes.length >= 5) { pu.off = true; endAd(); return; }
+          try { c.currentTime = Math.max(0, d - 0.1); } catch (e) {}
+        }
+      }
+    }
+  };
+  setInterval(function () { try { pu.guard(); } catch (e) {} }, 250);
+
+  // ------------------------------------------------------------ finding songs on a page
+  function audioIn(el) {
+    var i, v, list;
+    for (i = 0; i < EXPLICIT_AUDIO_ATTRS.length; i++) {
+      v = attr(el, EXPLICIT_AUDIO_ATTRS[i]);
+      if (v) return httpUrl(v);
+    }
+    for (i = 0; i < GENERIC_AUDIO_ATTRS.length; i++) {
+      v = attr(el, GENERIC_AUDIO_ATTRS[i]);
+      if (v && AUDIO_EXT.test(v)) return httpUrl(v);
+    }
+    list = qa(el, '[' + EXPLICIT_AUDIO_ATTRS.join('],[') + ']');
+    for (i = 0; i < list.length; i++) for (var j = 0; j < EXPLICIT_AUDIO_ATTRS.length; j++) {
+      v = attr(list[i], EXPLICIT_AUDIO_ATTRS[j]);
+      if (v) return httpUrl(v);
+    }
+    list = qa(el, 'audio[src],audio source[src],source[type^="audio"][src]');
+    for (i = 0; i < list.length; i++) if (list[i].getAttribute('src')) return httpUrl(list[i].getAttribute('src'));
+    list = qa(el, 'a[href]');
+    for (i = 0; i < list.length; i++) if (AUDIO_EXT.test(list[i].getAttribute('href') || '')) return httpUrl(list[i].getAttribute('href'));
+    list = qa(el, '[' + GENERIC_AUDIO_ATTRS.join('],[') + ']');
+    for (i = 0; i < list.length; i++) for (var k = 0; k < GENERIC_AUDIO_ATTRS.length; k++) {
+      v = attr(list[i], GENERIC_AUDIO_ATTRS[k]);
+      if (v && AUDIO_EXT.test(v)) return httpUrl(v);
+    }
+    return '';
+  }
+
+  function fromEl(el, cfg) {
+    var title = cfg.title ? txt(q1(el, cfg.title)) : '';
+    if (!title) title = attr(el, 'data-title') || attr(el, 'data-name');
+    if (!title) title = txt(q1(el, '[data-title],h1,h2,h3,h4,h5,[itemprop=name],[class*="title" i],[class*="name" i]'));
+    var a = cfg.link ? q1(el, cfg.link) : null;
+    if (!a) a = (el.matches && el.matches('a[href]')) ? el : q1(el, 'a[href]');
+    if (!title && a) title = attr(a, 'aria-label') || attr(a, 'title') || txt(a);
+    if (!title) title = txt(el).slice(0, 80);
+    var artist = cfg.artist ? txt(q1(el, cfg.artist)) : '';
+    if (!artist) artist = attr(el, 'data-artist') || txt(q1(el, '[data-artist],[itemprop=byArtist],[class*="artist" i],[class*="author" i],[class*="singer" i]'));
+    var img = cfg.art ? q1(el, cfg.art) : q1(el, 'img');
+    var page = attr(el, 'data-pu-page') || attr(el, 'data-href') || (a ? a.getAttribute('href') : '') || '';
+    return {
+      title: title.slice(0, 200), artist: artist.slice(0, 200), art: imgUrl(img, el),
+      page: AUDIO_EXT.test(page) ? '' : httpUrl(page), audio: audioIn(el),
+      id: attr(el, 'data-pu-id') || attr(el, 'data-id') || ''
+    };
+  }
+
+  function walkLd(node, out) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(function (n) { walkLd(n, out); }); return; }
+    var t = node['@type'];
+    var types = Array.isArray(t) ? t : [t];
+    if (types.indexOf('MusicRecording') >= 0 && node.name) {
+      var by = node.byArtist;
+      var artist = Array.isArray(by) ? (by[0] && by[0].name) : (by && (by.name || by));
+      var au = node.audio;
+      var audio = typeof au === 'string' ? au : (au && (au.contentUrl || au.url)) || node.contentUrl || '';
+      var img = Array.isArray(node.image) ? node.image[0] : node.image;
+      if (img && typeof img === 'object') img = img.url;
+      out.push({ title: String(node.name), artist: typeof artist === 'string' ? artist : '', art: httpUrl(img), page: httpUrl(node.url), audio: httpUrl(audio), id: '' });
+    }
+    for (var k in node) if (k !== '@type' && typeof node[k] === 'object') walkLd(node[k], out);
+  }
+
+  function fromLd() {
+    var out = [];
+    qa(document, 'script[type="application/ld+json"]').forEach(function (s) {
+      try { walkLd(JSON.parse(s.textContent), out); } catch (e) {}
+    });
+    return { items: out, els: out.map(function () { return null; }) };
+  }
+
+  function fromAudioFallback() {
+    var items = [], els = [], seen = {};
+    qa(document, 'a[href]').forEach(function (a) {
+      var h = a.getAttribute('href') || '';
+      if (!AUDIO_EXT.test(h)) return;
+      var u = httpUrl(h);
+      if (!u || seen[u]) return;
+      seen[u] = 1;
+      items.push({ title: (attr(a, 'title') || txt(a) || fileTitle(u)).slice(0, 200), artist: '', art: '', page: '', audio: u, id: '' });
+      els.push(a);
+    });
+    qa(document, 'audio[src],audio source[src]').forEach(function (m) {
+      var u = httpUrl(m.getAttribute('src'));
+      if (!u || seen[u]) return;
+      seen[u] = 1;
+      var host = m.closest ? (m.closest('[class*="track" i],[class*="song" i],li,article') || m) : m;
+      items.push({ title: (attr(host, 'title') || txt(q1(host, 'h1,h2,h3,h4,[class*="title" i]')) || fileTitle(u)).slice(0, 200), artist: '', art: '', page: '', audio: u, id: '' });
+      els.push(host);
+    });
+    return { items: items, els: els };
+  }
+
+  var TRACK_PATH = /\/(track|tracks|song|songs|music|listen|play|audio|watch)\/[^\/?#]+/i;
+  function fromTrackLinks() {
+    var items = [], els = [], seen = {};
+    qa(document, 'a[href]').forEach(function (a) {
+      if (items.length >= 50) return;
+      var u = httpUrl(a.getAttribute('href'));
+      if (!u || seen[u]) return;
+      var p; try { p = new URL(u); } catch (e) { return; }
+      if (p.host !== location.host || !TRACK_PATH.test(p.pathname)) return;
+      var img = q1(a, 'img');
+      var title = attr(a, 'aria-label') || attr(a, 'title') || txt(a) || (img && attr(img, 'alt')) || '';
+      if (!title || title.length > 120) return;
+      seen[u] = 1;
+      items.push({ title: title, artist: '', art: imgUrl(img, null), page: u, audio: '', id: '' });
+      els.push(a);
+    });
+    return { items: items, els: els };
+  }
+
+  function inChrome(el) { return !!(el.closest && el.closest('header,nav,footer,aside,[role=navigation],[role=banner],[role=contentinfo]')); }
+
+  function watchKey(a) {
+    var h = a.getAttribute('href') || '';
+    if (!/\/watch\b|[?&]v=/i.test(h) || AUDIO_EXT.test(h)) return '';
+    var u; try { u = new URL(h, location.href); } catch (e) { return ''; }
+    if (u.host !== location.host) return '';
+    return u.searchParams.get('v') || (u.pathname + u.search);
+  }
+  // YouTube-style results: every card links to a watch page; the card is the biggest box around the link that holds only that one video
+  function cardOf(a, kf) {
+    kf = kf || watchKey;
+    var p = a, n = 0;
+    while (p.parentElement && n < 7 && !/^(MAIN|BODY|HTML)$/.test(p.parentElement.tagName)) {
+      var keys = {}, c = 0;
+      qa(p.parentElement, 'a[href]').forEach(function (x) { var k = kf(x); if (k && !keys[k]) { keys[k] = 1; c++; } });
+      if (c > 1) break;
+      p = p.parentElement; n++;
+    }
+    return p;
+  }
+  function seconds(t) {
+    var m = /(?:^|[^\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?!\d)/.exec(t || '');
+    return m ? (+(m[1] || 0)) * 3600 + (+m[2]) * 60 + (+m[3]) : 0;
+  }
+  function fromWatchLinks() {
+    var items = [], els = [], seen = {};
+    qa(document, 'a[href]').forEach(function (a) {
+      var key = watchKey(a);
+      if (!key || seen[key] || items.length >= 50 || inChrome(a)) return;
+      var card = cardOf(a);
+      var anchors = qa(card, 'a[href]').filter(function (x) { return watchKey(x) === key; });
+      var title = txt(q1(card, '#video-title,[id*="title" i],[class*="title" i]'));
+      if (!title) title = txt(q1(card, 'h1,h2,h3,h4,h5'));
+      for (var i = 0; !title && i < anchors.length; i++) title = attr(anchors[i], 'title') || txt(anchors[i]) || attr(anchors[i], 'aria-label');
+      title = title.replace(/\s+/g, ' ').trim();
+      if (!title || title.length > 160 || /^mix\s*[-\u2013:]\s/i.test(title)) return;       // "Mix - ..." are made-up playlists
+      seen[key] = 1;
+      var imgs = qa(card, 'img').filter(function (im) { return !/avatar|profile|channel|logo/i.test((im.className || '') + (im.id || '') + attr(im, 'alt')); });
+      var img = imgs[0] || null;
+      var chan = txt(q1(card, '[class*="channel" i],[class*="artist" i],[class*="author" i],[class*="owner" i],[class*="uploader" i]'));
+      items.push({ title: title, artist: chan.slice(0, 120), art: imgUrl(img, card), page: httpUrl(anchors[0].getAttribute('href')), audio: '',
+                   id: '', dur: seconds(txt(card)) });
+      els.push(card);
+    });
+    return { items: items, els: els };
+  }
+
+  // playlists: links to a playlist page (not to a single video that merely belongs to one)
+  function listKey(a) {
+    var h = a.getAttribute('href') || '';
+    var u; try { u = new URL(h, location.href); } catch (e) { return ''; }
+    if (u.host !== location.host || /\/watch\b/i.test(u.pathname)) return '';
+    if (/\/playlists?\b/i.test(u.pathname) || u.searchParams.get('list')) return u.searchParams.get('list') || (u.pathname + u.search);
+    return '';
+  }
+  function extractLists() {
+    var out = [], seen = {};
+    qa(document, 'a[href]').forEach(function (a) {
+      var key = listKey(a);
+      if (!key || seen[key] || out.length >= 12 || inChrome(a)) return;
+      var card = cardOf(a, listKey);
+      if (pu.abOn !== false && isAdEl(card)) return;
+      var title = txt(q1(card, '#video-title,[id*="title" i],[class*="title" i]')) || txt(q1(card, 'h1,h2,h3,h4,h5')) || attr(a, 'title') || txt(a);
+      title = title.replace(/\s+/g, ' ').trim();
+      if (!title || title.length > 120) return;
+      seen[key] = 1;
+      var img = qa(card, 'img').filter(function (im) { return !/avatar|profile|channel|logo/i.test((im.className || '') + (im.id || '') + attr(im, 'alt')); })[0] || null;
+      var cm = /(\d+)\s*(videos?|songs?|tracks?)/i.exec(txt(card));
+      out.push({ title: title, page: httpUrl(a.getAttribute('href')), art: imgUrl(img, card), count: cm ? cm[1] + ' ' + cm[2].toLowerCase() : '' });
+    });
+    return out;
+  }
+  pu.extractLists = extractLists;
+
+  // Google-style results: a heading (usually a link) per result, with a snippet under it
+  function fromHeadings() {
+    var items = [], els = [], seen = {};
+    qa(document, 'h1,h2,h3,h4').forEach(function (h) {
+      if (items.length >= 50 || inChrome(h)) return;
+      var title = txt(h);
+      if (!title || title.length > 150) return;
+      var box = h.closest('article,li,[class*="result" i],[class*="card" i],[class*="item" i],[class*="song" i],[class*="track" i]') || h.parentElement;
+      var a = h.closest('a[href]') || q1(h, 'a[href]') || (box && q1(box, 'a[href]'));
+      if (!a) return;
+      var u = httpUrl(a.getAttribute('href'));
+      var key = u || title;
+      if (seen[key] || (u && u === location.href)) return;
+      var p; try { p = new URL(u); } catch (e) { return; }
+      if (p.host !== location.host) return;
+      seen[key] = 1;
+      items.push({ title: title, artist: box ? txt(q1(box, '[class*="artist" i],[class*="author" i],[class*="singer" i],cite')) : '', art: imgUrl(box ? q1(box, 'img') : null, null),
+                   page: AUDIO_EXT.test(u) ? '' : u, audio: AUDIO_EXT.test(u) ? u : (box ? audioIn(box) : ''), id: '' });
+      els.push(box || a);
+    });
+    return { items: items, els: els };
+  }
+
+  // last resort: every link of this site in the page body (not the menu / footer), with readable text
+  function fromBodyLinks() {
+    var items = [], els = [], seen = {};
+    qa(document, 'a[href]').forEach(function (a) {
+      if (items.length >= 40 || inChrome(a)) return;
+      var u = httpUrl(a.getAttribute('href'));
+      if (!u || seen[u] || u === location.href) return;
+      var p; try { p = new URL(u); } catch (e) { return; }
+      if (p.host !== location.host || p.pathname === '/' || /^(#|javascript)/i.test(a.getAttribute('href'))) return;
+      var img = q1(a, 'img');
+      var title = attr(a, 'aria-label') || attr(a, 'title') || txt(a) || (img && attr(img, 'alt')) || '';
+      if (title.length < 2 || title.length > 100) return;
+      seen[u] = 1;
+      items.push({ title: title, artist: '', art: imgUrl(img, null), page: AUDIO_EXT.test(u) ? '' : u, audio: AUDIO_EXT.test(u) ? u : '', id: '' });
+      els.push(a);
+    });
+    return { items: items, els: els };
+  }
+
+  function extract(cfg) {
+    cfg = cfg || {};
+    var els = [], items = [];
+    var marked = qa(document, '[data-pu-song]');
+    if (marked.length) els = marked;
+    else if (cfg.item) els = qa(document, cfg.item);
+    if (els.length) {
+      var keep = [], aligned = [];
+      els.forEach(function (el) { var it = fromEl(el, cfg); if (it.title) { keep.push(it); aligned.push(el); } });
+      items = keep; els = aligned;
+    } else {
+      var r = fromLd();
+      if (!r.items.length) r = fromWatchLinks();
+      if (!r.items.length) r = fromAudioFallback();
+      if (!r.items.length) r = fromTrackLinks();
+      if (!r.items.length) r = fromHeadings();
+      if (!r.items.length) r = fromBodyLinks();
+      items = r.items; els = r.els;
+    }
+    // adverts are not songs
+    pu.abOn = !(cfg && cfg.ab === false);
+    if (pu.abOn && !marked.length) {
+      var kI = [], kE = [];
+      for (var z = 0; z < items.length; z++) if (!(els[z] && isAdEl(els[z]))) { kI.push(items[z]); kE.push(els[z]); }
+      items = kI; els = kE;
+    }
+    // remove duplicates, cap the list
+    var seen = {}, oi = [], oe = [];
+    for (var i = 0; i < items.length && oi.length < 60; i++) {
+      if (/^mix\s*[-\u2013:]\s/i.test(items[i].title)) continue;
+      var key = items[i].page || items[i].audio || items[i].id || norm(items[i].title + items[i].artist);
+      if (seen[key]) continue;
+      seen[key] = 1; oi.push(items[i]); oe.push(els[i]);
+    }
+    pu.els = oe;
+    return oi;
+  }
+  pu.extract = extract;
+
+  function sig(items) { return items.map(function (i) { return i.page || i.audio || i.id || i.title; }).join('|'); }
+
+  // ------------------------------------------------------------ searching
+  var SEARCH_INPUTS = [
+    'input[type=search]', 'input[name=q]', 'input[name=s]', 'input[name=search]', 'input[name=query]', 'input[name=keyword]',
+    'input[name=term]', 'input[placeholder*="search" i]', 'input[aria-label*="search" i]', 'input[id*="search" i]', 'input[class*="search" i]',
+    '[role=searchbox]', '[role=search] input', 'form[role=search] input', 'input[type=text]', 'input:not([type])', 'form input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button])'
+  ];
+  var SEARCH_TOGGLES = 'button[aria-label*="search" i],a[aria-label*="search" i],[class*="search-toggle" i],[class*="search-icon" i],[class*="searchBtn" i],[class*="search-btn" i],[id*="search-toggle" i]';
+
+  function findSearchBox(cfg) {
+    if (cfg && cfg.searchBox) { var c = q1(document, cfg.searchBox); if (c) return c; }
+    for (var i = 0; i < SEARCH_INPUTS.length; i++) {
+      var list = qa(document, SEARCH_INPUTS[i]).filter(function (e) { return !e.disabled && e.type !== 'hidden'; });
+      if (list.length) return firstVisible(list);
+    }
+    return null;
+  }
+
+  // a search icon (magnifier button) that reveals the box
+  function findToggle() {
+    var t = firstVisible(qa(document, SEARCH_TOGGLES));
+    if (t) return t;
+    var c = qa(document, 'button,a,[role=button],[onclick],div,span,i,svg').filter(function (e) {
+      var s = ((e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className) || '') + ' ' + (e.id || '') + ' ' + attr(e, 'aria-label') + ' ' + attr(e, 'title') + ' ' + attr(e, 'data-testid');
+      return /search|magnif|lupe/i.test(s) && !/input|field|box/i.test(e.tagName) && visible(e);
+    });
+    if (!c.length) return null;
+    var e = c[0];
+    return (e.closest && e.closest('button,a,[role=button]')) || e;
+  }
+  function clickSubmit(el) {
+    var form = el.form || (el.closest && el.closest('form'));
+    var btn = form ? q1(form, 'button[type=submit],input[type=submit],button:not([type])') : null;
+    var p = el.parentElement;
+    for (var i = 0; !btn && p && i < 3; i++, p = p.parentElement) {
+      btn = qa(p, 'button,[role=button],input[type=button]').filter(function (b) { return b !== el && !b.contains(el) && /search|go|find|magnif/i.test(attr(b, 'aria-label') + ' ' + attr(b, 'title') + ' ' + (b.className || '') + ' ' + txt(b)); })[0] || null;
+    }
+    if (btn) { try { btn.click(); } catch (e) {} }
+  }
+
+  async function fillSearch(text, cfg) {
+    var el = findSearchBox(cfg);
+    if (!el || !visible(el)) {
+      var t = findToggle();
+      if (t) { try { t.click(); } catch (e) {} await sleep(450); el = findSearchBox(cfg) || el; }
+    }
+    if (!el) return false;
+    try { el.focus(); } catch (e) {}
+    var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set && el.tagName) desc.set.call(el, text); else el.value = text;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+      el.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+    });
+    var form = el.form || (el.closest && el.closest('form'));
+    if (form) { try { if (form.requestSubmit) form.requestSubmit(); else form.submit(); } catch (e) {} }
+    clickSubmit(el);
+    return true;
+  }
+
+  async function waitItems(cfg, before, timeout) {
+    var end = Date.now() + timeout, last = '', stable = 0, items = [];
+    while (Date.now() < end) {
+      items = extract(cfg);
+      var s = sig(items);
+      if (items.length && s !== before) {
+        if (s === last) { if (++stable >= 2) return items; } else { stable = 0; last = s; }
+      } else { stable = 0; last = s; }
+      await sleep(250);
+    }
+    items = extract(cfg);
+    return (items.length && sig(items) !== before) ? items : (before === '' ? items : []);
+  }
+
+  pu.startSearch = function (text, cfg, urlBased) {
+    var job = { s: 'running' };
+    pu.job = job;
+    (async function () {
+      try {
+        if (window.puMusic && typeof window.puMusic.search === 'function') {
+          var raw = await window.puMusic.search(text);
+          var items = (raw || []).map(function (r) {
+            return { title: String(r.title || r.name || ''), artist: String(r.artist || ''), art: httpUrl(r.art || r.image || r.cover),
+                     page: httpUrl(r.url || r.page), audio: httpUrl(r.audio || r.stream), id: r.id == null ? '' : String(r.id) };
+          }).filter(function (r) { return r.title; });
+          job.items = items; job.lists = []; job.url = location.href; job.s = 'done';
+          return;
+        }
+        var before = '';
+        if (!urlBased) {
+          before = sig(extract(cfg));
+          var ok = await fillSearch(text, cfg);
+          if (!ok) { job.s = 'fail'; job.err = 'no search box'; return; }
+          await sleep(300);
+        }
+        job.items = await waitItems(cfg, before, 9000);
+        job.lists = extractLists(); job.url = location.href;
+        job.s = 'done';
+      } catch (e) { job.s = 'fail'; job.err = String(e); }
+    })();
+    return 'ok';
+  };
+
+  pu.startExtract = function (cfg) {
+    var job = { s: 'running' };
+    pu.job = job;
+    waitItems(cfg, '', 9000).then(function (items) { job.items = items; job.lists = extractLists(); job.url = location.href; job.s = 'done'; })
+      .catch(function (e) { job.s = 'fail'; job.err = String(e); });
+    return 'ok';
+  };
+
+  pu.diag = function () {
+    return JSON.stringify({
+      url: location.href, title: document.title, searchBox: !!findSearchBox(), toggle: !!findToggle(),
+      links: qa(document, 'a[href]').length, headings: qa(document, 'h1,h2,h3,h4').length, audio: qa(document, 'audio').length,
+      found: extract({}).length, text: ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 140)
+    });
+  };
+
+  pu.playDiag = function () {
+    var seen = [], list = [];
+    qa(document, 'audio,video').concat(pu.tracked).forEach(function (m) { if (seen.indexOf(m) < 0) { seen.push(m); } });
+    seen.forEach(function (m) {
+      var src = m.currentSrc || m.src || '', h = '';
+      try { h = new URL(src, location.href).host || src.slice(0, 12); } catch (e) { h = src.slice(0, 12); }
+      list.push(m.tagName.toLowerCase() + '(' + (m.paused ? 'paused' : 'playing') + (m.muted ? ',muted' : '') + ',vol' + m.volume + ',ready' + m.readyState + (m.error ? ',err' + m.error.code : '') + ',' + (h || 'no src') + ')');
+    });
+    var fr = qa(document, 'iframe').map(function (f) { try { return new URL(f.src, location.href).host; } catch (e) { return 'iframe'; } });
+    return JSON.stringify({ url: location.href, media: list, iframes: fr, buttons: qa(document, 'button,[role=button]').length, title: document.title });
+  };
+
+  pu.jobState = function () { return JSON.stringify(pu.job || { s: 'idle' }); };
+
+  // ------------------------------------------------------------ playing
+  function clickEl(el) {
+    if (!el) return false;
+    try { if (el.scrollIntoView) el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try { el.click(); return true; } catch (e) { return false; }
+  }
+  function playish(el) {
+    var s = ((el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className) || '') + ' ' + (el.id || '') + ' ' + attr(el, 'aria-label') + ' ' + attr(el, 'title');
+    return !/playlist|pause|replay|stop/i.test(s);
+  }
+  function clickPlay(root, cfg) {
+    var sels = [];
+    if (cfg && cfg.play) sels.push(cfg.play);
+    sels.push(PLAY_SEL);
+    if (!(cfg && cfg.__any === false)) sels.push('[class*="player" i] button,[id*="player" i] button,[class*="audio" i] button,[class*="controls" i] button,[class*="player" i] [role=button],[class*="cover" i],[class*="thumb" i] a,[class*="thumbnail" i]');
+    for (var i = 0; i < sels.length; i++) {
+      var list = qa(root, sels[i]);
+      for (var j = 0; j < list.length; j++) if (playish(list[j])) return clickEl(list[j]);
+    }
+    return false;
+  }
+
+  function isPlaying(m) { return !!m && !m.paused && !m.ended && m.currentTime > 0 && m.readyState >= 2; }
+
+  pu.startPlay = function (cfg, opt) {
+    var job = { s: 'running' };
+    pu.job = job;
+    opt = opt || {};
+    pu.armed = opt.ab !== false;                      // "Block ads" switch of the app
+    pu.songEl = null; pu.songSrc = ''; pu.songDur = 0; pu.off = false;
+    (async function () {
+      try {
+        // 1. your own site's hook: puMusic.play(id)
+        if (opt.i && window.puMusic && typeof window.puMusic.play === 'function') {
+          await window.puMusic.play(opt.i);
+        } else if (opt.t) {
+          // 2. the song has no page of its own: search again and click it
+          if (!opt.u) {
+            var okBox = await fillSearch(opt.q || opt.t, cfg);
+            if (!okBox) { job.s = 'fail'; job.err = 'no search box'; return; }
+            await sleep(300);
+          }
+          var items = await waitItems(cfg, '', 9000);
+          var want = norm(opt.t), idx = -1;
+          for (var i = 0; i < items.length; i++) if (norm(items[i].title) === want) { idx = i; break; }
+          if (idx < 0) for (var j = 0; j < items.length; j++) if (norm(items[j].title).indexOf(want) >= 0 || want.indexOf(norm(items[j].title)) >= 0) { idx = j; break; }
+          if (idx < 0) { job.s = 'fail'; job.err = 'song not found again'; return; }
+          var el = pu.els[idx];
+          if (el) { if (!clickPlay(el, cfg)) clickEl(el); }
+        }
+        // 3. wait for a media element, starting it if the page didn't
+        var t0 = Date.now(), hard = t0 + 26000, end = t0 + 14000, clicked = 0, rejects = 0;
+        while (Date.now() < end) {
+          try { pu.guard(); } catch (e) {}
+          // an advert before the song: it is being skipped, give it time instead of calling it "the song"
+          if (pu.armed && pu.ad) { end = Math.min(hard, Math.max(end, Date.now() + 6000)); await sleep(200); continue; }
+          var m = media();
+          if (m) {
+            pu.cur = m;
+            // "resolve" mode: the app only wants the address of the audio and plays it itself (so it keeps playing with the screen off)
+            var src = m.currentSrc || m.src || '';
+            if (opt.r && /^https:/i.test(src)) {
+              try { m.muted = true; m.pause(); } catch (e) {}
+              pu.want = false; job.src = src; job.s = 'done';
+              return;
+            }
+            unmute(m);
+            if (isPlaying(m)) {
+              pu.want = true; pu.cmdAt = Date.now();
+              pu.songEl = m; pu.songSrc = m.currentSrc || m.src || ''; pu.songDur = (isFinite(m.duration) && m.duration > 0) ? m.duration : 0;
+              job.s = 'done'; return;
+            }
+            if (m.paused || m.ended) {
+              try { var pr = m.play(); if (pr && pr.catch) pr.catch(function () { rejects++; }); } catch (e) { rejects++; }
+            }
+            if (rejects >= 2 && !opt.g) {
+              // the page wants a real touch before it plays: ask the app to tap the player
+              var r = m.getBoundingClientRect ? m.getBoundingClientRect() : { width: 0, height: 0, left: 0, top: 0 };
+              job.s = 'gesture';
+              job.x = r.width > 20 ? r.left + r.width / 2 : window.innerWidth / 2;
+              job.y = r.height > 20 ? r.top + r.height / 2 : window.innerHeight / 3;
+              return;
+            }
+          } else {
+            var since = Date.now() - t0;
+            if (clicked === 0 && since > 1200) { clicked = 1; clickPlay(document, cfg); }
+            else if (clicked === 1 && since > 5000) { clicked = 2; clickPlay(document, cfg); }
+            else if (since > 8000 && opt.a) { job.s = 'fallback'; return; }
+          }
+          await sleep(300);
+        }
+        job.s = (opt.a && !media()) ? 'fallback' : 'fail';
+        job.err = 'nothing started playing';
+      } catch (e) { job.s = 'fail'; job.err = String(e); }
+    })();
+    return 'ok';
+  };
+
+  pu.state = function () {
+    try { pu.guard(); } catch (e) {}
+    var m = media();
+    if (m) pu.cur = m; else m = pu.cur;
+    if (!m) return JSON.stringify({ has: false });
+    // some pages mute / turn down their player a moment after it starts: keep it audible while the app wants music
+    if (pu.want) { try { if (m.muted) m.muted = false; if (m.volume === 0 && !pu.duck) m.volume = 1; } catch (e) {} }
+    var d = m.duration;
+    return JSON.stringify({
+      has: true,
+      playing: !m.paused && !m.ended,
+      pos: Math.round((m.currentTime || 0) * 1000),
+      dur: (isFinite(d) && d > 0) ? Math.round(d * 1000) : 0,
+      ended: !!m.ended && !pu.ad && (!pu.songEl || m === pu.songEl),
+      buf: !m.paused && m.readyState < 3,
+      err: !!m.error,
+      ad: !!pu.ad, ads: pu.ads
+    });
+  };
+
+  pu.cmd = function (name, arg) {
+    var m = media() || pu.cur;
+    if (name === 'pause') pu.want = false;
+    if (name === 'play') { pu.want = true; pu.cmdAt = Date.now(); }
+    if (name === 'pause') pu.cmdAt = Date.now();
+    try {
+      if (name === 'pause') {
+        if (window.puMusic && typeof window.puMusic.pause === 'function') window.puMusic.pause();
+        qa(document, 'audio,video').concat(pu.tracked).forEach(function (x) { try { x.pause(); } catch (e) {} });
+      } else if (!m) return 'nomedia';
+      else if (name === 'play') { unmute(m); var p = m.play(); if (p && p.catch) p.catch(function () {}); }
+      else if (name === 'seek') m.currentTime = (arg || 0) / 1000;
+      else if (name === 'vol') { pu.duck = arg < 1; m.volume = Math.max(0, Math.min(1, arg)); }
+    } catch (e) { return String(e); }
+    return 'ok';
+  };
+})();
+
+"""#
+}

@@ -1,0 +1,745 @@
+import SwiftUI
+import WebKit
+import UIKit
+
+// ======================================================================================================
+// Website sources: your own website used as a music source through a hidden browser (a WKWebView that is
+// never shown). Searching opens the site in it and reads the results; playing opens the song's page in it
+// and lets the page's own player make the sound (or, with "Play with the app's own player", the app only
+// reads the audio address from the page and plays it itself). The page-side script is WebScript.swift.
+// ======================================================================================================
+
+// MARK: - model
+
+/// A website added as a source. Only `name` and `home` are required; the rest tunes how its pages are read.
+struct WebSite: Codable, Hashable, Identifiable {
+    var name: String
+    var home: String
+    var searchUrl = ""        // e.g. https://mysite.com/search?q={q}. Empty: the engine types into the site's own search box
+    var item = ""             // CSS selector of one result card (optional, otherwise guessed)
+    var title = ""
+    var artist = ""
+    var art = ""
+    var link = ""
+    var play = ""
+
+    /// A short stable id made from the address (FNV-1a), so the same site always has the same id.
+    var id: String { "w" + WebText.fnv(WebSite.trimEnd(home.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())) }
+    var host: String { (URL(string: home.trimmingCharacters(in: .whitespacesAndNewlines))?.host ?? "").lowercased() }
+
+    fileprivate static func trimEnd(_ s: String) -> String { var t = s; while t.hasSuffix("/") { t.removeLast() }; return t }
+
+    func searchLink(_ q: String) -> String? {
+        guard searchUrl.contains("{q}") || searchUrl.contains("{query}") else { return nil }
+        let e = WebText.encode(q)
+        return searchUrl.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "{query}", with: e).replacingOccurrences(of: "{q}", with: e)
+    }
+
+    /// How the page script should read this site's pages.
+    func cfg() -> String {
+        WebText.json(["item": item, "title": title, "artist": artist, "art": art, "link": link, "play": play, "ab": OnlinePrefs.adBlock])
+    }
+}
+
+enum WebText {
+    private static let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    static func encode(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: safe) ?? s }
+    /// A short stable hash (FNV-1a) as hex.
+    static func fnv(_ s: String) -> String {
+        var h: UInt32 = 2166136261
+        for b in s.utf8 { h = (h ^ UInt32(b)) &* 16777619 }
+        return String(h, radix: 16)
+    }
+    static func decode(_ s: String) -> String { s.removingPercentEncoding ?? s }
+
+    /// A JavaScript string literal (quoted and escaped).
+    static func quote(_ s: String) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: s, options: [.fragmentsAllowed]), let t = String(data: d, encoding: .utf8) else { return "\"\"" }
+        return t
+    }
+
+    static func json(_ o: [String: Any]) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: o), let t = String(data: d, encoding: .utf8) else { return "{}" }
+        return t
+    }
+
+    static func parse(_ s: String?) -> [String: Any]? {
+        guard let s, let d = s.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+    }
+}
+
+/// What the `stream` of a website song holds: the page to open, plus (after "#pu:") hints for finding the song there.
+/// a = direct audio link (fallback), t = title and q = search word (to find the song again), i = the site's own id, u = 1 if `url` is a search page.
+struct WebRef {
+    var url: String
+    var audio: String? = nil
+    var title: String? = nil
+    var query: String? = nil
+    var id: String? = nil
+    var urlBased = false
+
+    static let tag = "#pu:"
+
+    func encode() -> String {
+        var p: [String] = []
+        func add(_ k: String, _ v: String?) { if let v, !v.isEmpty { p.append(k + "=" + WebText.encode(v)) } }
+        add("a", audio); add("t", title); add("q", query); add("i", id)
+        if urlBased { p.append("u=1") }
+        return p.isEmpty ? url : url + WebRef.tag + p.joined(separator: "&")
+    }
+
+    static func parse(_ stream: String) -> WebRef {
+        guard let r = stream.range(of: tag) else { return WebRef(url: stream) }
+        var m: [String: String] = [:]
+        for part in stream[r.upperBound...].split(separator: "&", omittingEmptySubsequences: true) {
+            let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if let k = kv.first, !k.isEmpty { m[String(k)] = WebText.decode(kv.count > 1 ? String(kv[1]) : "") }
+        }
+        return WebRef(url: String(stream[..<r.lowerBound]), audio: m["a"], title: m["t"], query: m["q"], id: m["i"], urlBased: m["u"] == "1")
+    }
+}
+
+// MARK: - the engine
+
+@MainActor
+enum WebEngine {
+    /// A song that is ready: `src` is the address of its audio when the page revealed one (then the app plays it itself), else "" (the page plays it).
+    struct Played { let src: String }
+
+    /// What the page's player is doing right now.
+    struct State {
+        let playing: Bool
+        let pos: Int          // ms
+        let dur: Int          // ms
+        let ended: Bool
+        let buffering: Bool
+        let err: Bool
+        let ad: Bool          // an advert is running right now (the page script mutes and skips it): its time, length and end are not the song's
+        let ads: Int          // how many adverts the page script has skipped on this page so far
+    }
+
+    /// The identity the pages are opened with. The audio request of "play with the app's own player" uses the same one.
+    static let userAgent = "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+    private static var searchS: Session?
+    private static var playS: Session?
+    private static var searchGen = 0
+    private static var playGen = 0
+    private static var rules: WKContentRuleList?
+    private static var watching = false
+
+    /// What the hidden browser saw the last time a search found nothing (shown by "Test search").
+    static var lastDiag = ""
+    /// Why the last song would not start: what kind of player the page has (shown in the error message).
+    static var lastPlayDiag = ""
+    /// Playlists found by the last search (the Online tab shows them next to artists and albums).
+    static var lastCollections: [OnlineCollection] = []
+
+    static func isWebSong(_ s: OnlineSong) -> Bool { s.id.hasPrefix("web:") }
+    static func siteFor(_ s: OnlineSong) -> WebSite? {
+        let parts = s.id.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count > 1 else { return nil }
+        return OnlinePrefs.webSites.first { $0.id == String(parts[1]) }
+    }
+
+    private static let audioFile = try! NSRegularExpression(pattern: #"\.(mp3|m4a|aac|ogg|oga|opus|wav|flac|weba|mpga)(\?|#|$)"#, options: [.caseInsensitive])
+    private static func isAudioFile(_ u: String) -> Bool { audioFile.firstMatch(in: u, range: NSRange(u.startIndex..., in: u)) != nil }
+
+    fileprivate static func sameSite(_ a: String, _ b: String) -> Bool {
+        let x = a.lowercased(), y = b.lowercased()
+        if x.isEmpty || y.isEmpty { return false }
+        if x == y || x.hasSuffix("." + y) || y.hasSuffix("." + x) { return true }
+        return x.split(separator: ".").suffix(2) == y.split(separator: ".").suffix(2)
+    }
+    private static func hostOf(_ u: String) -> String { URL(string: u)?.host ?? "" }
+
+    // ------------------------------------------------------------ the hidden browsers
+
+    private static func searcher() -> Session { if let s = searchS { mount(s); return s }; let s = Session(); searchS = s; mount(s); return s }
+    private static func player() -> Session { if let s = playS { mount(s); return s }; let s = Session(); playS = s; mount(s); return s }
+
+    /// The hidden pages sit behind the app's own screen, inside a window, so the browser still counts them as shown (some sites draw nothing otherwise).
+    private static func mount(_ s: Session) {
+        if !watching {
+            watching = true
+            NotificationCenter.default.addObserver(forName: UIScene.didDisconnectNotification, object: nil, queue: .main) { _ in
+                Task { @MainActor in listOfSessions().forEach { mount($0) } }
+            }
+        }
+        guard let w = hostWindow() else { return }
+        if s.web.superview === w { return }
+        s.web.removeFromSuperview()
+        s.web.frame = w.bounds
+        s.web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        w.insertSubview(s.web, at: 0)
+    }
+    private static func listOfSessions() -> [Session] { [searchS, playS].compactMap { $0 } }
+
+    private static func hostWindow() -> UIWindow? {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState != .unattached }.flatMap { $0.windows }
+        return windows.first(where: { $0.isKeyWindow }) ?? windows.first
+    }
+
+    /// The browser's web content process died: forget the pages, new ones are made on demand.
+    fileprivate static func dropAll() {
+        for s in listOfSessions() { s.web.removeFromSuperview() }
+        searchS = nil; playS = nil
+    }
+
+    /// Adverts and unsafe addresses are refused by the browser itself (a content rule list), so a page cannot even ask for them.
+    private static func refreshRules(_ s: Session) async {
+        if rules == nil {
+            rules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_v1", encodedContentRuleList: ruleJSON())
+        }
+        guard let rules else { return }
+        s.web.configuration.userContentController.remove(rules)
+        if OnlinePrefs.adBlock { s.web.configuration.userContentController.add(rules) }
+    }
+
+    private static func ruleJSON() -> String {
+        func rule(_ filter: String, types: [String]? = nil) -> [String: Any] {
+            var t: [String: Any] = ["url-filter": filter, "url-filter-is-case-sensitive": false]
+            if let types { t["resource-type"] = types }
+            return ["trigger": t, "action": ["type": "block"]]
+        }
+        func esc(_ s: String) -> String { s.replacingOccurrences(of: ".", with: "\\.").replacingOccurrences(of: "-", with: "\\-") }
+        var r: [[String: Any]] = []
+        // never plain http, never this iPad or the local network (the rule language has no "or", so one rule each)
+        r.append(rule("^http://"))
+        for h in ["localhost", "127\\.", "10\\.", "192\\.168\\.", "169\\.254\\.", "0\\.0\\.0\\.0", "\\["] { r.append(rule("^https?://" + h)) }
+        for h in [".local", ".localhost", ".internal", ".lan", ".home"] { r.append(rule("^https?://[^/]*" + esc(h) + "[/:]")) }
+        // ad networks: any request (not a page you open) to such a host
+        let sub = ["image", "style-sheet", "script", "font", "raw", "svg-document", "media", "popup"]
+        for h in AdFilter.networkHosts { r.append(rule("^https?://[^/]*" + esc(h), types: sub)) }
+        r.append(rule("^https?://ads\\.", types: sub))
+        r.append(rule("^https?://[^/]*\\.ads\\.", types: sub))
+        // ad calls even from the site itself: /ads/, /preroll.mp3, ?adid=…
+        for w in AdFilter.pathWords {
+            for sep in ["/", ".", "-", "_"] { r.append(rule("/" + esc(w) + esc(sep), types: sub)) }
+        }
+        for q in AdFilter.queryKeys { r.append(rule("[?&]" + q + "=", types: sub)) }
+        guard let d = try? JSONSerialization.data(withJSONObject: r), let t = String(data: d, encoding: .utf8) else { return "[]" }
+        return t
+    }
+
+    internal static func navAllowed(_ s: Session, _ url: URL, mainFrame: Bool) -> Bool {
+        if url.absoluteString == "about:blank" { return true }
+        guard url.scheme?.lowercased() == "https", let h = url.host, !h.isEmpty else { return false }
+        if SecureStream.privateHost(h) { return false }
+        if !mainFrame { return true }
+        return s.allowHost.isEmpty || sameSite(h, s.allowHost)
+    }
+
+    // ------------------------------------------------------------ searching
+
+    /// Opens the site in the hidden browser, searches it and returns the songs found. Takes at most ~25 s.
+    static func search(_ site: WebSite, _ q: String) async -> [OnlineSong] { await runSearch(site, q) }
+
+    private static func runSearch(_ site: WebSite, _ q: String) async -> [OnlineSong] {
+        guard SecureStream.allowed(site.home) else { return [] }
+        searchGen += 1
+        let gen = searchGen
+        lastCollections = []
+        let s = searcher()
+        await refreshRules(s)
+        s.allowHost = site.host
+        let direct = site.searchLink(q)
+        let start = direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SecureStream.allowed(start) else { return [] }
+        _ = await s.load(start, timeout: 15)
+        let cfg = site.cfg()
+        let query = WebText.quote(q)
+        var launched = false
+        var navAtLaunch = -1
+        let end = Date().addingTimeInterval(22)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if gen != searchGen || Task.isCancelled { return [] }
+            let st = await s.state()
+            switch st?["s"] as? String {
+            case nil, "nolib":
+                s.inject()
+            // "idle" = a page without a running job. A fresh page (or a job lost without a new page): start the search.
+            // A NEW page after we started (a search form reloaded the site): just read it.
+            case "idle":
+                if !launched || s.navCount == navAtLaunch { s.run("__pu.startSearch(\(query), \(cfg), \(direct != nil))") }
+                else { s.run("__pu.startExtract(\(cfg))") }
+                launched = true; navAtLaunch = s.navCount
+            case "done":
+                let l = songs(site, q, direct, st?["items"] as? [[String: Any]])
+                if gen == searchGen {
+                    lastCollections = collections(site, st?["lists"] as? [[String: Any]])
+                    if direct == nil { learnSearchUrl(site, q, st?["url"] as? String ?? "") }
+                }
+                if l.isEmpty && lastCollections.isEmpty { lastDiag = await s.diag() }
+                return l
+            case "fail":
+                lastDiag = "search failed: " + (st?["err"] as? String ?? "") + "\n" + (await s.diag())
+                return []
+            default: break
+            }
+        }
+        lastDiag = "timed out\n" + (await s.diag())
+        return []
+    }
+
+    /// After a typed search worked, remember the results page's address as the site's search page: later searches open it directly.
+    private static func learnSearchUrl(_ site: WebSite, _ q: String, _ url: String) {
+        if !site.searchUrl.isEmpty || q.count < 2 || url.isEmpty || !SecureStream.allowed(url) { return }
+        if !sameSite(hostOf(url), site.host) || WebSite.trimEnd(url) == WebSite.trimEnd(site.home.trimmingCharacters(in: .whitespacesAndNewlines)) { return }
+        let enc = WebText.encode(q)
+        let forms = [enc, enc.replacingOccurrences(of: "%20", with: "%20"), q.replacingOccurrences(of: " ", with: "+"), q]
+        for f in forms {
+            if let r = url.range(of: f, options: .caseInsensitive) {
+                var s2 = site
+                s2.searchUrl = String(url[..<r.lowerBound]) + "{q}" + String(url[r.upperBound...])
+                OnlinePrefs.addWebSite(s2)
+                return
+            }
+        }
+    }
+
+    private static func collections(_ site: WebSite, _ arr: [[String: Any]]?) -> [OnlineCollection] {
+        guard let arr else { return [] }
+        var out: [OnlineCollection] = []
+        for o in arr {
+            let title = (o["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let page = o["page"] as? String ?? ""
+            if title.isEmpty || !sameSite(hostOf(page), site.host) || !SecureStream.allowed(page) { continue }
+            let artRaw = o["art"] as? String ?? ""
+            let art: String? = (!artRaw.isEmpty && SecureStream.allowed(artRaw)) ? artRaw : nil
+            let count = o["count"] as? String ?? ""
+            out.append(OnlineCollection(id: "webpl:\(site.id):" + WebText.fnv(page),
+                                        kind: .playlist, title: title, subtitle: site.name + (count.isEmpty ? " · playlist" : " · \(count)"),
+                                        artwork: art, base: page, rawId: site.id))
+        }
+        return out
+    }
+
+    /// The songs of one of the site's playlists (its page is opened in the hidden browser and read like a results page).
+    static func playlistTracks(_ site: WebSite, _ url: String) async -> [OnlineSong] {
+        guard SecureStream.allowed(url) else { return [] }
+        searchGen += 1
+        let gen = searchGen
+        let s = searcher()
+        await refreshRules(s)
+        s.allowHost = site.host
+        _ = await s.load(url, timeout: 15)
+        let cfg = site.cfg()
+        let end = Date().addingTimeInterval(22)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if gen != searchGen || Task.isCancelled { return [] }
+            let st = await s.state()
+            switch st?["s"] as? String {
+            case nil, "nolib": s.inject()
+            case "idle": s.run("__pu.startExtract(\(cfg))")
+            case "done": return songs(site, "", nil, st?["items"] as? [[String: Any]])
+            case "fail": return []
+            default: break
+            }
+        }
+        return []
+    }
+
+    private static func songs(_ site: WebSite, _ q: String, _ direct: String?, _ arr: [[String: Any]]?) -> [OnlineSong] {
+        guard let arr else { return [] }
+        var out: [OnlineSong] = []
+        var seen = Set<String>()
+        for o in arr {
+            let title = (o["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty { continue }
+            let page = o["page"] as? String ?? ""
+            let audio = o["audio"] as? String ?? ""
+            let sid = o["id"] as? String ?? ""
+            let pageOk = !page.isEmpty && sameSite(hostOf(page), site.host) && SecureStream.allowed(page)
+            let audioOk = !audio.isEmpty && SecureStream.allowed(audio)
+            let ref: WebRef
+            if pageOk { ref = WebRef(url: page, audio: audioOk ? audio : nil, id: sid) }
+            else if audioOk { ref = WebRef(url: audio, id: sid) }
+            else { ref = WebRef(url: direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines), title: title, query: q, id: sid, urlBased: direct != nil) }
+            let stream = ref.encode()
+            let id = "web:\(site.id):" + WebText.fnv(stream)
+            if !seen.insert(id).inserted { continue }
+            let artRaw = o["art"] as? String ?? ""
+            let art: String? = (!artRaw.isEmpty && SecureStream.allowed(artRaw)) ? artRaw : nil
+            out.append(OnlineSong(id: id, title: title, artist: o["artist"] as? String ?? "", artwork: art, stream: stream, source: site.name,
+                                  duration: (o["dur"] as? NSNumber)?.doubleValue ?? 0))
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------ playing
+
+    /// Opens the song in the hidden browser and waits until the page's player is really playing.
+    static func play(_ song: OnlineSong, native: Bool) async -> Played? {
+        guard let site = siteFor(song) else { return nil }
+        let ref = WebRef.parse(song.stream)
+        guard SecureStream.allowed(ref.url) else { return nil }
+        if isAudioFile(ref.url) { return Played(src: ref.url) }          // already a direct audio link: no page needed
+        playGen += 1
+        let gen = playGen
+        let s = player()
+        await refreshRules(s)
+        s.allowHost = site.host
+        _ = await s.load(ref.url, timeout: 20)
+        let cfg = site.cfg()
+        var first = true
+        var gestured = false
+        var triedAudio = false
+        let end = Date().addingTimeInterval(34)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if gen != playGen || Task.isCancelled { return nil }
+            let st = await s.state()
+            switch st?["s"] as? String {
+            case nil, "nolib": s.inject()
+            case "idle":
+                s.run("__pu.startPlay(\(cfg), \(opts(ref, full: first, gesture: gestured, native: native)))")
+                first = false
+            case "done": return Played(src: st?["src"] as? String ?? "")
+            case "fail": lastPlayDiag = await s.playDiag(); return nil
+            // the page refuses to play without a real touch: tap its player once, then look again
+            case "gesture":
+                if gestured { lastPlayDiag = "the page needs a tap but still would not play. " + (await s.playDiag()); return nil }
+                gestured = true
+                s.run("__pu.job=null")
+                s.tap((st?["x"] as? NSNumber)?.doubleValue ?? 0, (st?["y"] as? NSNumber)?.doubleValue ?? 0)
+            case "fallback":
+                guard !triedAudio, let a = ref.audio else { lastPlayDiag = await s.playDiag(); return nil }
+                triedAudio = true; first = false
+                s.allowHost = hostOf(a)
+                _ = await s.load(a, timeout: 15)
+            default: break
+            }
+        }
+        lastPlayDiag = "timed out. " + (await s.playDiag())
+        return nil
+    }
+
+    /// Options for the page: on the first try everything we know, after a reload of the page only "find the player".
+    private static func opts(_ r: WebRef, full: Bool, gesture: Bool, native: Bool) -> String {
+        var o: [String: Any] = [:]
+        if gesture { o["g"] = true }
+        if native { o["r"] = true }          // ask the page for the audio address (the app then plays it itself)
+        o["ab"] = OnlinePrefs.adBlock                       // skip adverts before, inside and after the song
+        if full {
+            if let t = r.title { o["t"] = t }
+            if let q = r.query { o["q"] = q }
+            if let i = r.id, !i.isEmpty { o["i"] = i }
+            if r.urlBased { o["u"] = true }
+        }
+        if let a = r.audio { o["a"] = a }
+        return WebText.json(o)
+    }
+
+    /// Asks the page's player what it is doing. nil = no player found (yet).
+    static func poll() async -> State? {
+        guard let s = playS else { return nil }
+        guard let j = WebText.parse(await s.evalString("(window.__pu?__pu.state():null)")), (j["has"] as? Bool) == true else { return nil }
+        func n(_ k: String) -> Int { (j[k] as? NSNumber)?.intValue ?? 0 }
+        func b(_ k: String) -> Bool { (j[k] as? Bool) ?? false }
+        return State(playing: b("playing"), pos: n("pos"), dur: n("dur"), ended: b("ended"), buffering: b("buf"), err: b("err"), ad: b("ad"), ads: n("ads"))
+    }
+
+    /// "play", "pause", "seek" (arg = milliseconds) or "vol" (arg = 0..1).
+    static func command(_ name: String, _ arg: Double = 0) {
+        playS?.web.evaluateJavaScript("window.__pu&&__pu.cmd(\(WebText.quote(name)),\(arg))", completionHandler: nil)
+    }
+
+    static func reinject() { playS?.inject() }
+
+    /// Silences the page and sends the hidden browser to a blank page.
+    static func stopPlayer() {
+        playGen += 1
+        guard let s = playS else { return }
+        command("pause")
+        s.web.stopLoading()
+        if let u = URL(string: "about:blank") { s.web.load(URLRequest(url: u)) }
+    }
+
+    /// Headers for "play with the app's own player": the audio is asked for the way the site's own page would (same identity, referrer and cookies).
+    static func audioHeaders(src: String, referer: String) async -> [String: String] {
+        var h = ["User-Agent": userAgent, "Referer": referer]
+        if let host = URL(string: src)?.host {
+            let cookies = await withCheckedContinuation { (c: CheckedContinuation<[HTTPCookie], Never>) in
+                WKWebsiteDataStore.default().httpCookieStore.getAllCookies { c.resume(returning: $0) }
+            }.filter { ck in
+                let d = ck.domain.hasPrefix(".") ? String(ck.domain.dropFirst()) : ck.domain
+                return host == d || host.hasSuffix("." + d)
+            }
+            if !cookies.isEmpty { h["Cookie"] = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ") }
+        }
+        return h
+    }
+
+    // ------------------------------------------------------------ one hidden browser
+
+    @MainActor final class Session: NSObject, WKNavigationDelegate, WKUIDelegate {
+        let web: WKWebView
+        var allowHost = ""
+        var navCount = 0                          // pages that started loading so far
+        private var started = false               // has the page we are waiting for started loading yet?
+        private var waiter: CheckedContinuation<Bool, Never>?
+        private var waitToken: UUID?
+
+        override init() {
+            let c = WKWebViewConfiguration()
+            c.allowsInlineMediaPlayback = true
+            c.mediaTypesRequiringUserActionForPlayback = []            // the page may start its own player without a tap
+            c.websiteDataStore = .default()                            // your own site may keep a login
+            c.preferences.javaScriptCanOpenWindowsAutomatically = false
+            c.defaultWebpagePreferences.allowsContentJavaScript = true
+            c.userContentController.addUserScript(WKUserScript(source: WebScript.source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            web = WKWebView(frame: CGRect(x: 0, y: 0, width: 820, height: 1180), configuration: c)
+            super.init()
+            web.customUserAgent = WebEngine.userAgent
+            web.isUserInteractionEnabled = false                       // a finger must never reach the hidden page
+            web.isOpaque = false
+            web.alpha = 0.01                                           // in the window (so it counts as shown) but not to be seen
+            web.backgroundColor = .clear
+            web.scrollView.backgroundColor = .clear
+            web.isAccessibilityElement = false
+            web.accessibilityElementsHidden = true
+            web.navigationDelegate = self
+            web.uiDelegate = self
+        }
+
+        // navigation: https only, nothing into the local network, the main page stays on the site
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let u = navigationAction.request.url else { decisionHandler(.cancel); return }
+            if navigationAction.targetFrame == nil { decisionHandler(.cancel); return }            // a pop-up window
+            decisionHandler(WebEngine.navAllowed(self, u, mainFrame: navigationAction.targetFrame?.isMainFrame ?? true) ? .allow : .cancel)
+        }
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if navigationResponse.isForMainFrame, let t = navigationResponse.response.mimeType?.lowercased(),
+               t == "application/zip" || t == "application/x-msdownload" || t == "application/octet-stream" && !navigationResponse.canShowMIMEType {
+                decisionHandler(.cancel); return                                                  // no downloads
+            }
+            decisionHandler(.allow)
+        }
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { navCount += 1; started = true }
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { inject() }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            inject()
+            if webView.url?.absoluteString != "about:blank" && started { finish(true) }
+        }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(false) }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(false) }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { WebEngine.dropAll() }
+
+        // pop-ups, alerts and permission questions are all refused
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) { completionHandler() }
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) { completionHandler(false) }
+        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) { completionHandler(nil) }
+        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                     decisionHandler: @escaping (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
+
+        private func finish(_ ok: Bool) {
+            let c = waiter; waiter = nil; waitToken = nil
+            c?.resume(returning: ok)
+        }
+
+        /// Loads a page and waits (up to `timeout` seconds) until it has finished loading.
+        func load(_ url: String, timeout: TimeInterval) async -> Bool {
+            finish(false)
+            started = false
+            // the old page must neither keep playing nor leave a finished job behind that the new page would be mistaken for
+            web.evaluateJavaScript("window.__pu&&(__pu.job=null,__pu.cmd('pause'))", completionHandler: nil)
+            guard let u = URL(string: url) else { return false }
+            let token = UUID()
+            return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                waiter = c
+                waitToken = token
+                web.load(URLRequest(url: u))
+                DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    if let self, self.waitToken == token { self.finish(false) }
+                }
+            }
+        }
+
+        func run(_ js: String) { web.evaluateJavaScript(js, completionHandler: nil) }
+        func inject() { web.evaluateJavaScript(WebScript.source, completionHandler: nil) }
+
+        func evalString(_ js: String) async -> String? {
+            await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
+                web.evaluateJavaScript(js) { r, _ in c.resume(returning: r as? String) }
+            }
+        }
+
+        /// The page script's current job as JSON, or nil when the script is not in the page (yet).
+        func state() async -> [String: Any]? {
+            WebText.parse(await evalString("(window.__pu?__pu.jobState():'{\"s\":\"nolib\"}')"))
+        }
+
+        /// A short description of the page as the hidden browser sees it (for finding out why nothing was found).
+        func diag() async -> String {
+            guard let j = WebText.parse(await evalString("(window.__pu?__pu.diag():null)")) else { return "script not loaded in the page" }
+            return "page: \(j["url"] as? String ?? "")\ntitle: \(j["title"] as? String ?? "")\nsearch box found: \(j["searchBox"] as? Bool ?? false), search icon found: \(j["toggle"] as? Bool ?? false)\n" +
+                "links: \(j["links"] as? Int ?? 0), headings: \(j["headings"] as? Int ?? 0), songs read: \(j["found"] as? Int ?? 0)\ntext: \(j["text"] as? String ?? "")"
+        }
+
+        /// What kind of player the page has, in one line.
+        func playDiag() async -> String {
+            guard let j = WebText.parse(await evalString("(window.__pu?__pu.playDiag():null)")) else { return "the page's script did not load" }
+            let m = (j["media"] as? [String] ?? []).joined(separator: " ")
+            let f = (j["iframes"] as? [String] ?? []).joined(separator: ",")
+            return "page \(j["url"] as? String ?? "") | audio/video: \(m.isEmpty ? "none" : m) | iframes: \(f.isEmpty ? "none" : f) | buttons: \(j["buttons"] as? Int ?? 0)"
+        }
+
+        /// A tap on the hidden page (x, y in page pixels): some pages only start playing after one.
+        func tap(_ x: Double, _ y: Double) {
+            run("""
+            (function(x,y){var e=document.elementFromPoint(x,y);if(!e)return;
+            ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(t){
+              try{e.dispatchEvent(new MouseEvent(t,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window}));}catch(_){}});})(\(x),\(y))
+            """)
+        }
+    }
+}
+
+// MARK: - how well a song answers what was typed
+
+/// Used to put the best match on top no matter which source it came from (your websites, Audius, Internet Archive, ccMixter, Jamendo,
+/// iTunes, custom links): the same song gets the same score everywhere.
+enum Relevance {
+    private static let stop: Set<String> = ["the", "a", "an", "of", "in", "on", "to", "and", "feat", "ft", "by", "from", "for", "with", "is", "at", "el", "la"]
+    private static let variantWords: Set<String> = ["live", "remix", "acoustic", "instrumental", "cover", "karaoke", "slowed", "reverb", "sped", "demo", "mashup",
+                                                     "edit", "version", "tribute", "nightcore", "lofi", "8d"]
+
+    /// Lower case words without accents ("Beyoncé" and "beyonce" are the same word).
+    static func words(_ s: String) -> [String] {
+        s.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+
+    /// True when `a` and `b` are at most `max` edits apart (a typo or two).
+    private static func within(_ a: String, _ b: String, _ max: Int) -> Bool {
+        let x = Array(a), y = Array(b)
+        if abs(x.count - y.count) > max { return false }
+        var prev = Array(0...y.count)
+        if x.isEmpty { return prev[y.count] <= max }
+        for i in 1...x.count {
+            var cur = [Int](repeating: 0, count: y.count + 1)
+            cur[0] = i
+            var best = cur[0]
+            if y.count >= 1 {
+                for j in 1...y.count {
+                    cur[j] = Swift.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+                    if cur[j] < best { best = cur[j] }
+                }
+            }
+            if best > max { return false }
+            prev = cur
+        }
+        return prev[y.count] <= max
+    }
+
+    /// How well one typed word is found among `cands`: the same word, the start of a word (still typing), or a typo.
+    private static func match(_ q: String, _ cands: [String]) -> Double {
+        var best = 0.0
+        for c in cands {
+            let v: Double
+            if c == q { v = 1.0 }
+            else if q.count >= 2 && c.hasPrefix(q) { v = 0.9 }
+            else if q.count == 1 && c.hasPrefix(q) { v = 0.5 }
+            else if q.count >= 4 && c.count >= 4 && within(q, c, q.count >= 8 ? 2 : 1) { v = 0.7 }
+            else { v = 0 }
+            if v > best { best = v; if v >= 1 { break } }
+        }
+        return best
+    }
+
+    /// Share of the typed words that are found (small words like "the" or "of" count for less).
+    private static func coverage(_ q: [String], _ cands: [String]) -> Double {
+        if q.isEmpty || cands.isEmpty { return 0 }
+        var got = 0.0, all = 0.0
+        for t in q {
+            let w = stop.contains(t) ? 0.3 : 1.0
+            all += w; got += w * match(t, cands)
+        }
+        return all == 0 ? 0 : got / all
+    }
+
+    private static func variants(_ w: [String]) -> Set<String> { Set(w.filter { variantWords.contains($0) }) }
+
+    /// Higher = better answer to `query`. Roughly: exact title ≈ 100+, title starts with it ≈ 75+, all words found ≈ 60+, only some words < 20.
+    static func score(_ s: OnlineSong, _ query: String) -> Double {
+        let q = words(query)
+        if q.isEmpty { return 0 }
+        let qn = q.joined()
+        let t = words(s.title), a = words(s.artist)
+        let tn = t.joined(), an = a.joined()
+        var sc: Double
+        if tn == qn { sc = 100 }
+        else if !an.isEmpty && (tn + an == qn || an + tn == qn) { sc = 100 }              // "title artist" or "artist title"
+        else if tn.hasPrefix(qn) { sc = 75 }
+        else if tn.contains(qn) { sc = 60 }
+        else if !an.isEmpty && ((an + tn).contains(qn) || (tn + an).contains(qn)) { sc = 50 }
+        else { sc = 0 }
+        if !an.isEmpty {                                                                    // searching an artist by name
+            if an == qn { sc += 85 } else if an.hasPrefix(qn) { sc += 60 } else if an.contains(qn) { sc += 45 }
+        }
+        let covAll = coverage(q, t + a)
+        sc += 45 * covAll + 25 * coverage(q, t)
+        if covAll >= 0.99 { sc += 15 }                                                      // every typed word is there
+        if !a.isEmpty && coverage(q, a) >= 0.99 { sc += 12 }
+        sc -= Double(Swift.min(Swift.max(t.count - q.count, 0), 8))                         // a plain title beats one with lots of extra words
+        if !variants(t).subtracting(variants(q)).isEmpty { sc -= 18 }                       // live / remix / karaoke … when it was not asked for
+        if s.isPreview { sc -= 10 }                                                         // a 30 s clip loses against the same match as a full song
+        if covAll < 0.5 { sc -= 40 }                                                        // most of what was typed is not there at all
+        return sc
+    }
+
+    /// All songs of all sources in one list, best answer first. `songs` must be in their natural order (the best of each source first):
+    /// that order only breaks ties and keeps the sources mixed when several answers are equally good. Songs in `boosted`
+    /// (the popular songs of a language search) get a head start.
+    static func rank(_ songs: [OnlineSong], _ query: String, boosted: Set<String> = []) -> [OnlineSong] {
+        var seen = Set<String>()
+        var scored: [(Double, Int, OnlineSong)] = []
+        for s in songs where seen.insert(s.id).inserted {
+            let i = scored.count
+            var sc = score(s, query) + Swift.max(0, 6 - Double(i) * 0.12)
+            if s.id.hasPrefix("web:") { sc += 6 }                                           // your own website is a small favourite
+            if boosted.contains(s.id) { sc += 25 }
+            scored.append((sc, i, s))
+        }
+        return scored.sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }.map { $0.2 }
+    }
+}
+
+// MARK: - finished searches
+
+/// Finished searches, kept for as long as the app runs: coming back to the Online tab (from Now playing, a playlist …) or switching the
+/// source chip back and forth shows the same results again instead of searching again.
+enum OnlineSearchCache {
+    struct Snap { let results: [OnlineSong]; let collections: [OnlineCollection]; let hidden: Int; let at: Date }
+    private static let lock = NSLock()
+    private static var map: [String: Snap] = [:]
+    private static var order: [String] = []
+    private static let maxAge: TimeInterval = 20 * 60
+
+    static func key(_ q: String, _ filter: String, _ sources: [OnlineSource]) -> String {
+        q.lowercased() + "|" + filter + "|" + sources.map { $0.id }.joined(separator: ",") + "|" + String(OnlinePrefs.adBlock)
+    }
+
+    static func get(_ k: String) -> Snap? {
+        lock.lock(); defer { lock.unlock() }
+        guard let s = map[k] else { return nil }
+        if Date().timeIntervalSince(s.at) > maxAge { map[k] = nil; order.removeAll { $0 == k }; return nil }
+        return s
+    }
+
+    static func put(_ k: String, _ results: [OnlineSong], _ collections: [OnlineCollection], _ hidden: Int) {
+        if results.isEmpty && collections.isEmpty { return }          // an empty answer is more likely a bad connection than the truth
+        lock.lock(); defer { lock.unlock() }
+        order.removeAll { $0 == k }
+        map[k] = Snap(results: results, collections: collections, hidden: hidden, at: Date())
+        order.append(k)
+        while order.count > 16 { map[order.removeFirst()] = nil }
+    }
+}

@@ -239,13 +239,26 @@ enum WebEngine {
 
     private static func runSearch(_ site: WebSite, _ q: String) async -> [OnlineSong] {
         guard SecureStream.allowed(site.home) else { return [] }
+        let first = await attempt(site, q, useSearchUrl: true)
+        if !first.isEmpty || lastCollections.count > 0 || site.searchUrl.isEmpty { return first }
+        // Nothing came back through the saved search page. It may have been learned wrongly or the site changed: type into the site's own
+        // search box instead, and if that finds songs forget the saved page (a good one is learned again from this search).
+        let again = await attempt(site, q, useSearchUrl: false)
+        if !again.isEmpty {
+            var fixed = site; fixed.searchUrl = ""
+            OnlinePrefs.addWebSite(fixed)
+        }
+        return again
+    }
+
+    private static func attempt(_ site: WebSite, _ q: String, useSearchUrl: Bool) async -> [OnlineSong] {
         searchGen += 1
         let gen = searchGen
         lastCollections = []
         let s = searcher()
         await refreshRules(s)
         s.allowHost = site.host
-        let direct = site.searchLink(q)
+        let direct = useSearchUrl ? site.searchLink(q) : nil
         let start = direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SecureStream.allowed(start) else { return [] }
         _ = await s.load(start, timeout: 15)
@@ -287,14 +300,21 @@ enum WebEngine {
 
     /// After a typed search worked, remember the results page's address as the site's search page: later searches open it directly.
     private static func learnSearchUrl(_ site: WebSite, _ q: String, _ url: String) {
-        if !site.searchUrl.isEmpty || q.count < 2 || url.isEmpty || !SecureStream.allowed(url) { return }
+        if !site.searchUrl.isEmpty || q.count < 3 || url.isEmpty || !SecureStream.allowed(url) { return }
         if !sameSite(hostOf(url), site.host) || WebSite.trimEnd(url) == WebSite.trimEnd(site.home.trimmingCharacters(in: .whitespacesAndNewlines)) { return }
+        // the typed words must sit in the part of the address that carries them: after "?" or "#", else in the last path piece, and the LAST such place
+        // ("ar" must not be taken from "se[ar]ch")
+        let cut = url.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? url.lastIndex(of: "/").map { url.index(after: $0) } ?? url.startIndex
+        let tail = url[cut...]
         let enc = WebText.encode(q)
-        let forms = [enc, enc.replacingOccurrences(of: "%20", with: "%20"), q.replacingOccurrences(of: " ", with: "+"), q]
-        for f in forms {
-            if let r = url.range(of: f, options: .caseInsensitive) {
+        let forms = [enc, q.replacingOccurrences(of: " ", with: "+"), q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q, q]
+        for f in forms where !f.isEmpty {
+            if let r = tail.range(of: f, options: [.caseInsensitive, .backwards]) {
                 var s2 = site
                 s2.searchUrl = String(url[..<r.lowerBound]) + "{q}" + String(url[r.upperBound...])
+                // it must reproduce the page we are on, or it is not the search page
+                func norm(_ u: String) -> String { WebSite.trimEnd((u.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? u).lowercased()) }
+                if s2.searchLink(q).map({ norm($0) == norm(url) }) != true { continue }
                 OnlinePrefs.addWebSite(s2)
                 return
             }
@@ -452,10 +472,11 @@ enum WebEngine {
     static func reinject() { playS?.inject() }
 
     /// Silences the page and sends the hidden browser to a blank page.
-    static func stopPlayer() {
+    static func stopPlayer(keepPage: Bool = false) {
         playGen += 1
         guard let s = playS else { return }
         command("pause")
+        if keepPage { return }          // the app plays the song itself now: leave the page alone, tearing it down can switch the shared audio output off
         s.web.stopLoading()
         if let u = URL(string: "about:blank") { s.web.load(URLRequest(url: u)) }
     }

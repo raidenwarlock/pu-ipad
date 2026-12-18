@@ -231,7 +231,9 @@ struct OnlineNowPlayingView: View {
     private func content(_ s: OnlineSong) -> some View {
         let dur = max(online.duration > 0 ? online.duration * 1000 : s.duration * 1000, 1)
         let pos = seeking ? seekVal : clock.position * 1000
-        let proxy = s.asSong
+        // the real length reported by the player (a website's song has none in its list entry) makes the lyrics match better
+        var proxy = s.asSong
+        if online.duration > 0 { proxy.duration = online.duration }
         return GeometryReader { root in
         let land = root.size.width > root.size.height
         VStack(spacing: 0) {
@@ -288,7 +290,7 @@ struct OnlineNowPlayingView: View {
         }
         .onAppear { page = online.index; lyricDelay = Lyrics.delay(for: proxy.id) }
         .onChange(of: s.id) { _, _ in lyricDelay = Lyrics.delay(for: proxy.id); lyricsReload += 1 }
-        .task(id: "\(s.id)-\(showLyrics)-\(lyricsReload)-\(st.lyricSources.count)") {
+        .task(id: "\(s.id)-\(showLyrics)-\(lyricsReload)-\(st.lyricSources.count)-\(online.duration > 0)") {
             guard showLyrics else { return }
             lyrics = .loading
             let src = st.lyricSources

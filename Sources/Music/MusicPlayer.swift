@@ -111,6 +111,7 @@ final class MusicPlayer: ObservableObject {
         for i in 0..<5 { eq.bands[i].gain = max(-12, min(12, eqLevels[i])) }
         eq.bands[5].gain = Float(bass) / 100 * 12
         reverb.wetDryMix = Float(virt) / 100 * 35
+        OnlineEQ.shared.set(levels: eqLevels, bass: bass, virt: virt)       // streamed songs use the same settings
     }
 
     func setPreset(_ i: Int) {

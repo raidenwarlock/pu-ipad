@@ -734,6 +734,8 @@ final class OnlinePlayer: ObservableObject {
     private var nowTick = 0
     private var nativeWebId: String?              // a website song that the app plays itself: if AVPlayer cannot, the page plays it
     private var pageOnly = Set<String>()
+    private var guardTask: Task<Void, Never>?
+    private var bgObservers: [NSObjectProtocol] = []
 
     var current: OnlineSong? { queue.indices.contains(index) ? queue[index] : nil }
 
@@ -765,6 +767,12 @@ final class OnlinePlayer: ObservableObject {
                 if type == .began { self.pause() }
                 else if type == .ended, opts?.contains(.shouldResume) == true { self.resume() }
             }
+        }
+        // the screen is locked / the app is minimised: a website's page may pause itself then, so tell it to go on
+        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            bgObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.backgroundKick() }
+            })
         }
         nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
             let why = (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
@@ -858,6 +866,8 @@ final class OnlinePlayer: ObservableObject {
         let song = queue[i]
         clock.position = 0
         duration = song.duration
+        wantPlay = true
+        guardTask?.cancel()
         if WebEngine.isWebSong(song) { startWeb(i, song); return }
         leaveWeb()
         webToken = UUID()
@@ -918,7 +928,7 @@ final class OnlinePlayer: ObservableObject {
             if let p = played, !p.src.isEmpty, SecureStream.allowed(p.src), let u = URL(string: p.src) {
                 // The page only showed where the audio is. The app plays it with its own player, which keeps going when the screen is off.
                 let ref = WebRef.parse(song.stream).url
-                self.leaveWeb()
+                self.leaveWeb(keepPage: true)
                 let headers = await WebEngine.audioHeaders(src: p.src, referer: ref)
                 guard self.webToken == token, self.queue.indices.contains(i), self.queue[i].id == song.id else { return }
                 self.nativeWebId = song.id
@@ -969,6 +979,11 @@ final class OnlinePlayer: ObservableObject {
         let d = Double(st.dur) / 1000
         if st.dur > 0, abs(d - duration) > 0.5 { duration = d }
         clock.position = Double(st.pos) / 1000
+        // the page stopped by itself while we want music and the app is in the background (a page may do that when it is "hidden"): go on
+        if wantPlay, !st.playing, !st.ended, Date().timeIntervalSince(cmdAt) > 2, UIApplication.shared.applicationState != .active {
+            cmdAt = Date(); activateSession(); WebEngine.command("play")
+            return
+        }
         // right after our own play / pause command the page may still report the old state: don't flip back and forth
         if Date().timeIntervalSince(cmdAt) > 1.5, st.playing != playing { playing = st.playing; updateNowPlaying() }
         nowTick += 1
@@ -976,11 +991,46 @@ final class OnlinePlayer: ObservableObject {
         if st.ended && !endedHandled { endedHandled = true; ended() }
     }
 
-    private func leaveWeb() {
+    private func leaveWeb(keepPage: Bool = false) {
         guard webMode else { return }
         webMode = false
         webTimer?.invalidate(); webTimer = nil
-        WebEngine.stopPlayer()
+        WebEngine.stopPlayer(keepPage: keepPage)
+    }
+
+    /// For a few seconds after the app took over a website's song: the page's player has just stopped, and the system may switch the shared
+    /// audio output off with it (you hear the song for a second, then nothing while the time keeps running). Switch it on again, and once
+    /// restart the player the way pressing pause and play would.
+    private func protectOutput(_ id: String) {
+        guardTask?.cancel()
+        guardTask = Task { @MainActor in
+            for n in 1...16 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
+                guard self.active, !self.webMode, self.wantPlay, self.current?.id == id else { return }
+                self.activateSession()
+                if n == 3 || n == 6 {
+                    if self.player.currentItem?.status == .readyToPlay { self.player.pause(); self.player.play() }
+                } else if self.player.timeControlStatus == .paused { self.player.play() }
+            }
+        }
+    }
+
+    /// Screen lock or minimise while a website's own page is playing: keep the audio session on and tell the page to keep playing.
+    private func backgroundKick() {
+        guard active, wantPlay, webMode else { return }
+        activateSession()
+        var bg = UIBackgroundTaskIdentifier.invalid
+        bg = UIApplication.shared.beginBackgroundTask { UIApplication.shared.endBackgroundTask(bg); bg = .invalid }
+        Task { @MainActor in
+            for ms in [100, 400, 900, 1800, 3000, 5000] {
+                try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                guard self.webMode, self.wantPlay else { break }
+                self.activateSession()
+                WebEngine.command("play")
+            }
+            if bg != .invalid { UIApplication.shared.endBackgroundTask(bg); bg = .invalid }
+        }
     }
 
     private func attach(_ song: OnlineSong, _ url: URL, headers: [String: String]? = nil) {
@@ -1005,6 +1055,8 @@ final class OnlinePlayer: ObservableObject {
         }
         player.replaceCurrentItem(with: item)
         player.play()
+        OnlineEQ.shared.attach(to: item, asset: asset)            // the app's equalizer, bass and 3D on streamed songs too
+        if headers != nil { protectOutput(song.id) }
         settings?.pushRecent(song)
         artwork = nil
         updateNowPlaying()
@@ -1035,8 +1087,8 @@ final class OnlinePlayer: ObservableObject {
     }
 
     func pause() {
+        wantPlay = false
         if webMode {
-            wantPlay = false
             cmdAt = Date()
             WebEngine.command("pause"); playing = false
             updateNowPlaying()
@@ -1046,8 +1098,8 @@ final class OnlinePlayer: ObservableObject {
     }
     func resume() {
         guard active else { return }
+        wantPlay = true
         if webMode {
-            wantPlay = true
             if loading { return }                                   // starts by itself when the page is ready
             endedHandled = false
             cmdAt = Date()
@@ -1087,6 +1139,8 @@ final class OnlinePlayer: ObservableObject {
     func stop() {
         guard active else { return }
         leaveWeb()
+        WebEngine.stopPlayer()
+        guardTask?.cancel()
         webToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1551,6 +1605,7 @@ struct OnlineSourcesSheet: View {
     @State private var testing = false
     @State private var rev = 0
     @State private var addSite = false
+    @State private var editSite: WebSite?
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var valid: Bool { trimmed.lowercased().hasPrefix("https://") }
@@ -1586,9 +1641,12 @@ struct OnlineSourcesSheet: View {
                     Text("A website is opened in a hidden browser: the app searches it, lists what it finds here and plays songs through the site's own player.")
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach(OnlinePrefs.webSites) { w in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(w.name)
-                            Text(w.home).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Button { editSite = w } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(w.name).foregroundStyle(.primary)
+                                Text(w.home).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                            }
                         }
                     }
                     .onDelete { idx in
@@ -1620,6 +1678,7 @@ struct OnlineSourcesSheet: View {
             .navigationTitle("Online sources").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
             .sheet(isPresented: $addSite, onDismiss: { rev += 1 }) { WebSiteSheet() }
+            .sheet(item: $editSite, onDismiss: { rev += 1 }) { WebSiteSheet(editing: $0) }
         }
     }
 
@@ -1638,16 +1697,31 @@ struct OnlineSourcesSheet: View {
 /// Settings → Online sources → Add a website: the address, and (only if the guess is wrong) how to read its pages.
 struct WebSiteSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
-    @State private var home = "https://"
-    @State private var search = ""
-    @State private var more = false
-    @State private var item = ""
-    @State private var title = ""
-    @State private var artist = ""
-    @State private var art = ""
-    @State private var link = ""
-    @State private var play = ""
+    private let editing: WebSite?
+    @State private var name: String
+    @State private var home: String
+    @State private var search: String
+    @State private var more: Bool
+    @State private var item: String
+    @State private var title: String
+    @State private var artist: String
+    @State private var art: String
+    @State private var link: String
+    @State private var play: String
+
+    init(editing e: WebSite? = nil) {
+        editing = e
+        _name = State(initialValue: e?.name ?? "")
+        _home = State(initialValue: e?.home ?? "https://")
+        _search = State(initialValue: e?.searchUrl ?? "")
+        _item = State(initialValue: e?.item ?? "")
+        _title = State(initialValue: e?.title ?? "")
+        _artist = State(initialValue: e?.artist ?? "")
+        _art = State(initialValue: e?.art ?? "")
+        _link = State(initialValue: e?.link ?? "")
+        _play = State(initialValue: e?.play ?? "")
+        _more = State(initialValue: !(e?.item.isEmpty ?? true) || !(e?.title.isEmpty ?? true) || !(e?.link.isEmpty ?? true) || !(e?.play.isEmpty ?? true))
+    }
     @State private var word = "back in black"
     @State private var note: String?
     @State private var testing = false
@@ -1674,7 +1748,9 @@ struct WebSiteSheet: View {
                     field("Name (optional)", $name)
                     field("https://mysite.com", $home).keyboardType(.URL)
                     field("Search page, e.g. https://mysite.com/search?q={q}  (optional)", $search).keyboardType(.URL)
-                    Text("Without a search page the app types into the site's own search box.").font(.caption).foregroundStyle(.secondary)
+                    Text("Without a search page the app types into the site's own search box, and remembers the page it lands on. If searches stop finding anything, clear the search page above.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !search.isEmpty { Button("Clear the search page") { search = "" } }
                 }
                 Section {
                     Button(more ? "Hide reading options" : "Reading options (only if results are wrong)") { more.toggle() }
@@ -1704,10 +1780,15 @@ struct WebSiteSheet: View {
                     if !valid && home.count > 8 { Text("Needs a public https:// address.").font(.caption).foregroundStyle(.red) }
                 }
             }
-            .navigationTitle("Add a website").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(editing == nil ? "Add a website" : "Edit website").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Add") { OnlinePrefs.addWebSite(site); dismiss() }.disabled(!valid) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(editing == nil ? "Add" : "Save") {
+                        if let e = editing, e.id != site.id { OnlinePrefs.removeWebSite(e.id) }
+                        OnlinePrefs.addWebSite(site); dismiss()
+                    }.disabled(!valid)
+                }
             }
         }
     }

@@ -126,7 +126,6 @@ enum WebEngine {
     private static var playS: Session?
     private static var searchGen = 0
     private static var playGen = 0
-    private static var rules: WKContentRuleList?
     private static var watching = false
 
     /// What the hidden browser saw the last time a search found nothing (shown by "Test search").
@@ -188,38 +187,50 @@ enum WebEngine {
         searchS = nil; playS = nil
     }
 
-    /// Adverts and unsafe addresses are refused by the browser itself (a content rule list), so a page cannot even ask for them.
+    /// Unsafe addresses are refused in both browsers. Adverts are refused only in the PLAYING browser: blocking the searching browser
+    /// can leave a site's own page empty (its scripts and data calls look like adverts), so no results were found.
+    private static var safeRules: WKContentRuleList?
+    private static var adRules: WKContentRuleList?
+
     private static func refreshRules(_ s: Session) async {
-        if rules == nil {
-            rules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_v1", encodedContentRuleList: ruleJSON())
+        if safeRules == nil {
+            safeRules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_safe_v2", encodedContentRuleList: ruleJSON(ads: false))
         }
-        guard let rules else { return }
-        s.web.configuration.userContentController.remove(rules)
-        if OnlinePrefs.adBlock { s.web.configuration.userContentController.add(rules) }
+        if adRules == nil {
+            adRules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_ads_v2", encodedContentRuleList: ruleJSON(ads: true))
+        }
+        let ucc = s.web.configuration.userContentController
+        ucc.removeAllContentRuleLists()
+        if let safeRules { ucc.add(safeRules) }
+        if OnlinePrefs.adBlock, s === playS, let adRules { ucc.add(adRules) }
     }
 
-    private static func ruleJSON() -> String {
-        func rule(_ filter: String, types: [String]? = nil) -> [String: Any] {
+    private static func ruleJSON(ads: Bool) -> String {
+        func rule(_ filter: String, types: [String]? = nil, thirdParty: Bool = false) -> [String: Any] {
             var t: [String: Any] = ["url-filter": filter, "url-filter-is-case-sensitive": false]
             if let types { t["resource-type"] = types }
+            if thirdParty { t["load-type"] = ["third-party"] }
             return ["trigger": t, "action": ["type": "block"]]
         }
         func esc(_ s: String) -> String { s.replacingOccurrences(of: ".", with: "\\.").replacingOccurrences(of: "-", with: "\\-") }
         var r: [[String: Any]] = []
-        // never plain http, never this iPad or the local network (the rule language has no "or", so one rule each)
-        r.append(rule("^http://"))
-        for h in ["localhost", "127\\.", "10\\.", "192\\.168\\.", "169\\.254\\.", "0\\.0\\.0\\.0", "\\["] { r.append(rule("^https?://" + h)) }
-        for h in [".local", ".localhost", ".internal", ".lan", ".home"] { r.append(rule("^https?://[^/]*" + esc(h) + "[/:]")) }
-        // ad networks: any request (not a page you open) to such a host
-        let sub = ["image", "style-sheet", "script", "font", "raw", "svg-document", "media", "popup"]
-        for h in AdFilter.networkHosts { r.append(rule("^https?://[^/]*" + esc(h), types: sub)) }
-        r.append(rule("^https?://ads\\.", types: sub))
-        r.append(rule("^https?://[^/]*\\.ads\\.", types: sub))
-        // ad calls even from the site itself: /ads/, /preroll.mp3, ?adid=…
-        for w in AdFilter.pathWords {
-            for sep in ["/", ".", "-", "_"] { r.append(rule("/" + esc(w) + esc(sep), types: sub)) }
+        if !ads {
+            // never plain http, never this iPad or the local network (the rule language has no "or", so one rule each)
+            r.append(rule("^http://"))
+            for h in ["localhost", "127\\.", "10\\.", "192\\.168\\.", "169\\.254\\.", "0\\.0\\.0\\.0", "\\["] { r.append(rule("^https?://" + h)) }
+            for h in [".local", ".localhost", ".internal", ".lan", ".home"] { r.append(rule("^https?://[^/]*" + esc(h) + "[/:]")) }
+        } else {
+            // ad networks: any request (not a page you open) to such a host
+            let sub = ["image", "style-sheet", "script", "font", "raw", "svg-document", "media", "popup"]
+            for h in AdFilter.networkHosts { r.append(rule("^https?://[^/]*" + esc(h), types: sub, thirdParty: true)) }
+            r.append(rule("^https?://ads\\.", types: sub, thirdParty: true))
+            r.append(rule("^https?://[^/]*\\.ads\\.", types: sub, thirdParty: true))
+            // ad calls to other sites: /ads/, /preroll.mp3, ?adid=… (the site's own calls are left alone)
+            for w in AdFilter.pathWords {
+                for sep in ["/", ".", "-", "_"] { r.append(rule("/" + esc(w) + esc(sep), types: sub, thirdParty: true)) }
+            }
+            for q in AdFilter.queryKeys { r.append(rule("[?&]" + q + "=", types: sub, thirdParty: true)) }
         }
-        for q in AdFilter.queryKeys { r.append(rule("[?&]" + q + "=", types: sub)) }
         guard let d = try? JSONSerialization.data(withJSONObject: r), let t = String(data: d, encoding: .utf8) else { return "[]" }
         return t
     }

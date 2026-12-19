@@ -218,6 +218,8 @@ struct OnlineNowPlayingView: View {
     @State private var seeking = false
     @State private var seekVal: Double = 0
     @State private var showLyrics = false
+    @State private var showVideo = false
+    @State private var fullVideo = false
     @State private var lyrics: LyricsState = .loading
     @State private var lyricDelay = 0
     @State private var lyricsReload = 0
@@ -226,6 +228,12 @@ struct OnlineNowPlayingView: View {
         Group {
             if let s = online.current { content(s) } else { Color.clear.onAppear { ui.pop() } }
         }
+        .fullScreenCover(isPresented: $fullVideo) {
+            OnlineVideoFull().environmentObject(online)
+        }
+        // the picture goes when you leave Now playing, and when there is none for the next song
+        .onDisappear { if !fullVideo { showVideo = false } }
+        .onChange(of: online.hasVideo) { _, v in if !v { showVideo = false; fullVideo = false } }
     }
 
     private func content(_ s: OnlineSong) -> some View {
@@ -353,14 +361,32 @@ struct OnlineNowPlayingView: View {
                                 reload: { lyricsReload += 1 }) { ms in online.seek(to: Double(ms) / 1000) }
                         .frame(width: geo.size.width, height: geo.size.height)
                 }
-                Button { showLyrics.toggle() } label: {
-                    Image(systemName: showLyrics ? "xmark" : "text.quote")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(showLyrics ? .black : .white)
-                        .frame(width: 44, height: 44)
-                        .background(Circle().fill(showLyrics ? st.accentColor : Color.black.opacity(0.55)))
+                if showVideo && online.hasVideo && !fullVideo {
+                    OnlineVideoPanel(onClose: { showVideo = false }, onToggleFull: { fullVideo = true })
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .transition(.opacity)
                 }
-                .padding(.top, 4)
+                if !showVideo {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button { showLyrics.toggle() } label: {
+                            Image(systemName: showLyrics ? "xmark" : "text.quote")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(showLyrics ? .black : .white)
+                                .frame(width: 44, height: 44)
+                                .background(Circle().fill(showLyrics ? st.accentColor : Color.black.opacity(0.55)))
+                        }
+                        // only for a song that really has a picture
+                        if online.hasVideo && !showLyrics {
+                            Button { withAnimation(.easeInOut(duration: 0.2)) { showVideo = true; showLyrics = false } } label: {
+                                Image(systemName: "play.rectangle")
+                                    .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(Circle().fill(Color.black.opacity(0.55)))
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
             }
             .coordinateSpace(name: "opager")
         }

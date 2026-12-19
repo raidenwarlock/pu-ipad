@@ -212,6 +212,7 @@ struct SettingsScreen: View {
                         Picker("", selection: $st.startScreen) {
                             Text("Playlists").tag(0); Text("Songs").tag(1); Text("Artists").tag(2); Text("Folders").tag(3)
                             if st.infinity { Text("∞").tag(4) }
+                            Text("Online").tag(5)
                         }.labelsHidden()
                     }
                     section("Library")

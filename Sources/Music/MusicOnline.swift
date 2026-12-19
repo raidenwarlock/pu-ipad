@@ -100,6 +100,12 @@ enum OnlinePrefs {
 
     /// Website songs: true = the app only reads the audio address from the page and plays it itself (keeps going with the screen off, and the
     /// lock screen controls work as for any song); false = the website's own page plays them. If the app cannot play an address it falls back to the page.
+    /// The picture quality of website videos: "max" (the highest the site offers) or one of the site's labels such as "720p".
+    static var webQuality: String {
+        get { UserDefaults.standard.string(forKey: "music_web_quality") ?? "max" }
+        set { UserDefaults.standard.set(newValue, forKey: "music_web_quality") }
+    }
+
     static var webNative: Bool {
         get { UserDefaults.standard.object(forKey: "music_web_native") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "music_web_native") }
@@ -505,7 +511,10 @@ enum OnlineSearch {
         if c.kind == .album { return await LangSearch.albumTracks(c.rawId) }
         if c.id.hasPrefix("webpl:") {                                   // a playlist of one of your websites
             guard let site = OnlinePrefs.webSites.first(where: { $0.id == c.rawId }) else { return [] }
-            return await WebEngine.playlistTracks(site, c.base)
+            if let hit = PlaylistCache.get(c.id) { return hit }              // opened a moment ago: no reload
+            let l = await WebEngine.playlistTracks(site, c.base)
+            PlaylistCache.put(c.id, l)
+            return l
         }
         let path = c.kind == .playlist ? "/v1/playlists/\(c.rawId)/tracks" : "/v1/users/\(c.rawId)/tracks"
         var comps = URLComponents(string: c.base + path)
@@ -706,6 +715,15 @@ final class OnlinePlayer: ObservableObject {
     @Published private(set) var adsSkipped = 0
     /// A few words about how the current website song is being played (shown small in Now playing, handy when something misbehaves).
     @Published private(set) var trace = ""
+    /// The picture of a website song: the player that plays its sound can also draw it (the video panel in Now playing).
+    var videoPlayer: AVPlayer { player }
+    @Published private(set) var hasVideo = false
+    @Published private(set) var videoQualities: [String] = []
+    @Published private(set) var qualityBusy = false
+    @Published private(set) var qualityPref = OnlinePrefs.webQuality
+    private var videoObs: NSKeyValueObservation?
+    private var nativeSrc = ""
+    private var preparedFor = ""
     private var startupUntil = Date.distantPast
     private var startupResumes = 0
     @Published private(set) var duration: Double = 0
@@ -886,6 +904,7 @@ final class OnlinePlayer: ObservableObject {
         wantPlay = true
         guardTask?.cancel()
         startupUntil = .distantPast; startupResumes = 0
+        hasVideo = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
         if failures == 0 { trace = "" }
         if WebEngine.isWebSong(song) { startupUntil = Date().addingTimeInterval(40); startWeb(i, song); return }
         leaveWeb()
@@ -957,6 +976,7 @@ final class OnlinePlayer: ObservableObject {
                 let headers = await WebEngine.audioHeaders(src: found, referer: ref)
                 guard self.webToken == token, self.queue.indices.contains(i), self.queue[i].id == song.id else { return }
                 self.nativeWebId = song.id
+                self.nativeSrc = found
                 self.loading = true
                 self.attach(song, u, headers: headers)
             } else if played != nil {
@@ -1043,6 +1063,81 @@ final class OnlinePlayer: ObservableObject {
         }
     }
 
+    // MARK: the picture of a website song
+
+    private func watchVideo(_ item: AVPlayerItem, id: String) {
+        videoObs = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] it, _ in
+            let has = it.presentationSize.width > 1 && it.presentationSize.height > 1
+            Task { @MainActor in
+                guard let self, self.player.currentItem === it, self.current?.id == id else { return }
+                if self.hasVideo != has { self.hasVideo = has }
+            }
+        }
+    }
+
+    /// The video panel opened: use the quality the user chose (the highest the site offers unless told otherwise) and learn the choices.
+    func prepareVideo() async {
+        guard let song = current, nativeWebId == song.id, preparedFor != song.id else { return }
+        preparedFor = song.id
+        let pref = OnlinePrefs.webQuality
+        await changeQuality(pref == "max" ? nil : pref, id: song.id)
+    }
+
+    /// nil = the highest.
+    func chooseQuality(_ label: String?) {
+        guard let song = current, nativeWebId == song.id else { return }
+        OnlinePrefs.webQuality = label ?? "max"
+        qualityPref = label ?? "max"
+        Task { @MainActor in await changeQuality(label, id: song.id) }
+    }
+
+    private func changeQuality(_ label: String?, id: String) async {
+        qualityBusy = true
+        defer { qualityBusy = false }
+        let before = nativeSrc
+        guard let r = await WebEngine.quality(label == nil ? "max" : "set", label: label ?? "") else { note("quality: the page is not there"); return }
+        if current?.id == id { videoQualities = r.list }
+        if r.list.isEmpty { note("quality: none found on the page"); return }
+        // the page changes its video address a moment after the choice: take the new one
+        for _ in 0..<16 {
+            guard current?.id == id, nativeWebId == id else { return }
+            if let s = await WebEngine.currentSrc(), s != before, SecureStream.allowed(s), let u = URL(string: s) { await switchSource(u, id: id); return }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+    }
+
+    /// Plays the same song from another address (another picture quality) from where it is now.
+    private func switchSource(_ url: URL, id: String) async {
+        guard let song = current, song.id == id, let old = player.currentItem else { return }
+        let t = player.currentTime()
+        let headers = await WebEngine.audioHeaders(src: url.absoluteString, referer: WebRef.parse(song.stream).url)
+        guard current?.id == id, player.currentItem === old else { return }
+        var opts: [String: Any] = [AVURLAssetHTTPUserAgentKey: WebEngine.userAgent]
+        opts["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        let asset = AVURLAsset(url: url, options: opts)
+        let item = AVPlayerItem(asset: asset)
+        let resume = wantPlay
+        itemObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === it else { return }
+                if it.status == .failed {                          // the other copy would not play: back to the one that did
+                    self.note("quality: would not play, kept the old one")
+                    self.player.replaceCurrentItem(with: old)
+                    _ = await old.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero)
+                    if resume { self.player.play() }
+                } else if it.status == .readyToPlay {
+                    _ = await it.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero)
+                    if resume, self.wantPlay { self.player.play() }
+                }
+            }
+        }
+        player.replaceCurrentItem(with: item)
+        nativeSrc = url.absoluteString
+        watchVideo(item, id: id)
+        OnlineEQ.shared.attach(to: item, asset: asset)
+        note("quality switched")
+    }
+
     private func note(_ s: String) {
         trace = trace.isEmpty ? s : trace + " · " + s
         if trace.count > 300 { trace = String(trace.suffix(300)) }
@@ -1089,6 +1184,7 @@ final class OnlinePlayer: ObservableObject {
         }
         player.replaceCurrentItem(with: item)
         player.play()
+        if headers != nil { watchVideo(item, id: song.id) }
         OnlineEQ.shared.attach(to: item, asset: asset)            // the app's equalizer, bass and 3D on streamed songs too
         if headers != nil { startupUntil = Date().addingTimeInterval(12); startupResumes = 0; protectOutput(song.id) }
         settings?.pushRecent(song)
@@ -1178,6 +1274,7 @@ final class OnlinePlayer: ObservableObject {
         WebEngine.stopPlayer()
         guardTask?.cancel()
         startupUntil = .distantPast; trace = ""
+        hasVideo = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
         webToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1297,6 +1394,8 @@ struct MorePage: View {
     @State private var collections: [OnlineCollection] = []
     @State private var hiddenAds = 0
     @State private var openColl: OnlineCollection?
+    @State private var mixes: [OnlineCollection] = []
+    @State private var mixesLoading = false
     @FocusState private var focused: Bool
     // read here so the chips follow the switches in Settings → Online sources
     @AppStorage("music_preset_audius") private var pAudius = true
@@ -1337,6 +1436,7 @@ struct MorePage: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if !searching && (!mixes.isEmpty || mixesLoading) { mixesStrip }
                     if !searching && !st.onlineRecent.isEmpty { recent }
                     if loading && results.isEmpty {
                         HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(24)
@@ -1367,6 +1467,14 @@ struct MorePage: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .onChange(of: q) { _, v in schedule(v) }
+        .task { await loadMixes(force: false) }
+        // signing in or out changes what the site shows: forget what was kept and look again
+        .onReceive(NotificationCenter.default.publisher(for: WebAccount.changed)) { _ in
+            results = []; collections = []; searched = false; lastQuery = ""
+            ui.onlineCache = ("", [], false, "all")
+            if searching { run(keepKeyboard: true) }
+            Task { await loadMixes(force: true) }
+        }
         .sheet(item: $openColl) { c in OnlineCollectionSheet(coll: c).environmentObject(st).environmentObject(online).environmentObject(ui) }
         .onAppear {
             (q, results, searched, filter) = ui.onlineCache
@@ -1390,6 +1498,57 @@ struct MorePage: View {
                 .padding(.horizontal, 14).padding(.vertical, 7)
                 .background(Capsule().fill(sel ? st.accentColor : Color.white.opacity(0.10)))
         }
+    }
+
+    /// The playlists ("mixes") of your websites' home pages. They are kept, so they do not load again every time.
+    private var mixesStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("MIXES").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+                if mixesLoading { ProgressView().controlSize(.mini).tint(.white) }
+                Spacer()
+                Button { Task { await loadMixes(force: true) } } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.7))
+                }.disabled(mixesLoading)
+            }.padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(mixes) { c in
+                        VStack(alignment: .leading, spacing: 4) {
+                            OnlineThumb(url: c.artwork, size: 112, corner: 12)
+                            Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                            Text(c.subtitle).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                        }
+                        .frame(width: 112)
+                        .contentShape(Rectangle())
+                        .onTapGesture { openColl = c }
+                    }
+                }.padding(.horizontal, 16)
+            }
+        }
+        .padding(.bottom, 14)
+    }
+
+    /// Shows the saved mixes at once and looks at the sites' home pages again only when they are older than 6 hours (or when asked).
+    @MainActor private func loadMixes(force: Bool) async {
+        let sites = OnlinePrefs.webSites
+        var shown: [OnlineCollection] = []
+        var stale: [WebSite] = []
+        for w in sites {
+            if force { MixCache.expire(w.id) }
+            if let c = MixCache.load(w.id) { shown += c.items; if !c.fresh { stale.append(w) } } else { stale.append(w) }
+        }
+        mixes = shown
+        guard !stale.isEmpty, !mixesLoading, !searching, !loading else { return }
+        mixesLoading = true
+        defer { mixesLoading = false }
+        for w in stale {
+            let got = await WebEngine.homeMixes(w)
+            if !got.isEmpty { MixCache.save(w.id, got) }
+        }
+        var again: [OnlineCollection] = []
+        for w in sites { if let c = MixCache.load(w.id) { again += c.items } }
+        mixes = again
     }
 
     /// Artists and playlists that match the search (a movie or an artist name finds its playlists here).
@@ -1643,6 +1802,7 @@ struct OnlineSourcesSheet: View {
     @State private var rev = 0
     @State private var addSite = false
     @State private var editSite: WebSite?
+    @State private var loginSite: WebSite?
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var valid: Bool { trimmed.lowercased().hasPrefix("https://") }
@@ -1678,12 +1838,16 @@ struct OnlineSourcesSheet: View {
                     Text("A website is opened in a hidden browser: the app searches it, lists what it finds here and plays songs through the site's own player.")
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach(OnlinePrefs.webSites) { w in
-                        Button { editSite = w } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(w.name).foregroundStyle(.primary)
-                                Text(w.home).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button { editSite = w } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(w.name).foregroundStyle(.primary)
+                                    Text(w.home).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                                }
                             }
+                            .buttonStyle(.plain)
+                            WebLoginRow(site: w) { loginSite = w }
                         }
                     }
                     .onDelete { idx in
@@ -1716,6 +1880,7 @@ struct OnlineSourcesSheet: View {
             .toolbar { Button("Done") { dismiss() } }
             .sheet(isPresented: $addSite, onDismiss: { rev += 1 }) { WebSiteSheet() }
             .sheet(item: $editSite, onDismiss: { rev += 1 }) { WebSiteSheet(editing: $0) }
+            .sheet(item: $loginSite, onDismiss: { rev += 1 }) { WebLoginSheet(site: $0) }
         }
     }
 

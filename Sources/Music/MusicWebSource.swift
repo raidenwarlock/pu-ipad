@@ -256,6 +256,7 @@ enum WebEngine {
         let gen = searchGen
         lastCollections = []
         let s = searcher()
+        await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
         s.allowHost = site.host
         let direct = useSearchUrl ? site.searchLink(q) : nil
@@ -344,6 +345,7 @@ enum WebEngine {
         searchGen += 1
         let gen = searchGen
         let s = searcher()
+        await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
         s.allowHost = site.host
         _ = await s.load(url, timeout: 15)
@@ -357,6 +359,34 @@ enum WebEngine {
             case nil, "nolib": s.inject()
             case "idle": s.run("__pu.startExtract(\(cfg))")
             case "done": return songs(site, "", nil, st?["items"] as? [[String: Any]])
+            case "fail": return []
+            default: break
+            }
+        }
+        return []
+    }
+
+    /// The playlists ("mixes") the site shows on its home page.
+    static func homeMixes(_ site: WebSite) async -> [OnlineCollection] {
+        let start = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SecureStream.allowed(start) else { return [] }
+        searchGen += 1
+        let gen = searchGen
+        let s = searcher()
+        await WebAccount.restoreIfNeeded(site)
+        await refreshRules(s)
+        s.allowHost = site.host
+        _ = await s.load(start, timeout: 15)
+        let cfg = site.cfg()
+        let end = Date().addingTimeInterval(20)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if gen != searchGen || Task.isCancelled { return [] }          // a search started meanwhile: it has the browser now
+            let st = await s.state()
+            switch st?["s"] as? String {
+            case nil, "nolib": s.inject()
+            case "idle": s.run("__pu.startExtract(\(cfg))")
+            case "done": return Array(collections(site, st?["lists"] as? [[String: Any]]).prefix(30))
             case "fail": return []
             default: break
             }
@@ -402,9 +432,10 @@ enum WebEngine {
         playGen += 1
         let gen = playGen
         let s = player()
+        await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
         s.allowHost = site.host
-        _ = await s.load(ref.url, timeout: 20)
+        _ = await s.load(videoPage(ref.url), timeout: 20)
         let cfg = site.cfg()
         var first = true
         var gestured = false
@@ -439,6 +470,14 @@ enum WebEngine {
         return nil
     }
 
+    /// Every song page is opened with pu=video added: a site that understands it shows just the picture (clean, reliable); others ignore it.
+    private static func videoPage(_ u: String) -> String {
+        if u.range(of: "[?&]pu=", options: .regularExpression) != nil { return u }
+        var base = u, frag = ""
+        if let h = u.firstIndex(of: "#") { base = String(u[..<h]); frag = String(u[h...]) }
+        return base + (base.contains("?") ? "&" : "?") + "pu=video" + frag
+    }
+
     /// Options for the page: on the first try everything we know, after a reload of the page only "find the player".
     private static func opts(_ r: WebRef, full: Bool, gesture: Bool, native: Bool) -> String {
         var o: [String: Any] = [:]
@@ -470,6 +509,30 @@ enum WebEngine {
     }
 
     static func reinject() { playS?.inject() }
+
+    struct QualityInfo { var list: [String] }
+
+    /// Asks the page's player for the picture qualities the site offers and (what = "max") picks the highest or (what = "set") the given one.
+    static func quality(_ what: String, label: String) async -> QualityInfo? {
+        guard let s = playS else { return nil }
+        s.run("window.__pu&&__pu.startQuality&&__pu.startQuality(\(WebText.quote(what)), \(WebText.quote(label)))")
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let j = WebText.parse(await s.evalString("JSON.stringify(window.__pu&&__pu.qjob||null)")) else { continue }
+            switch j["s"] as? String {
+            case "done": return QualityInfo(list: (j["list"] as? [String]) ?? [])
+            case "fail": return QualityInfo(list: [])
+            default: break
+            }
+        }
+        return QualityInfo(list: [])
+    }
+
+    /// The address the page's player is playing right now.
+    static func currentSrc() async -> String? {
+        guard let s = playS, let r = await s.evalString("(window.__pu&&__pu.curSrc)?__pu.curSrc():''"), !r.isEmpty else { return nil }
+        return r
+    }
 
     /// Switches off the picture of the page's videos so iOS treats them as audio (it pauses videos with a picture when the app is minimised).
     static func audioOnlyNow() {
@@ -775,6 +838,8 @@ enum OnlineSearchCache {
         if Date().timeIntervalSince(s.at) > maxAge { map[k] = nil; order.removeAll { $0 == k }; return nil }
         return s
     }
+
+    static func clear() { lock.lock(); map = [:]; order = []; lock.unlock() }
 
     static func put(_ k: String, _ results: [OnlineSong], _ collections: [OnlineCollection], _ hidden: Int) {
         if results.isEmpty && collections.isEmpty { return }          // an empty answer is more likely a bad connection than the truth

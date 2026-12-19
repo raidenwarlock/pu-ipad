@@ -884,6 +884,83 @@ enum WebScript {
     }
     if (pu) pu.release = function () { window.__puQuiet = false; };
   } catch (e) {}
+
+  // ---- picture quality: the site's own gear menu (or window.puMusic.qualities() / setQuality(label) when the site offers them) ----
+  var RES = /^\s*(?:\d{3,4}\s*p(?:\s*(?:hd|fhd|uhd|\d{2,3}\s*fps))?|8k|4k|2k|ultra\s*hd|full\s*hd|hd|original|source|highest|best|max(?:imum)?)\s*$/i;
+  function rank(t) {
+    var m = /(\d{3,4})\s*p/i.exec(t); if (m) return +m[1];
+    if (/8k/i.test(t)) return 4320; if (/4k|ultra/i.test(t)) return 2160; if (/2k/i.test(t)) return 1440;
+    if (/original|source|highest|best|max/i.test(t)) return 100000; if (/full\s*hd/i.test(t)) return 1080;
+    return /^\s*hd\s*$/i.test(t) ? 720 : 0;
+  }
+  function all$(sel) { return [].slice.call(document.querySelectorAll(sel)); }
+  function text$(el) { return ((el.innerText || el.textContent || '') + '').trim(); }
+  function sleep$(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function options$() {
+    var out = [], els = all$('li,button,div,span,a,label,[role=menuitem],[role=option],[role=radio],[role=menuitemradio]');
+    for (var i = 0; i < els.length; i++) {
+      var t = text$(els[i]);
+      if (t.length && t.length < 16 && RES.test(t) && els[i].children.length < 3) out.push({ el: els[i], label: t.replace(/\s+/g, ' ') });
+    }
+    var seen = {}, uniq = [];
+    out.forEach(function (o) { var k = o.label.toLowerCase(); if (!seen[k]) { seen[k] = 1; uniq.push(o); } });
+    uniq.sort(function (a, b) { return rank(b.label) - rank(a.label); });
+    return uniq;
+  }
+  function gear$() {
+    var c = all$('[aria-label*="setting" i],[title*="setting" i],[aria-label*="quality" i],[title*="quality" i],[class*="gear" i],[class*="cog" i],[class*="setting" i],[id*="setting" i],[data-testid*="setting" i]');
+    for (var i = 0; i < c.length; i++) if (!/playlist|song|audio/i.test((c[i].className && c[i].className.baseVal !== undefined ? c[i].className.baseVal : c[i].className) || '')) return c[i];
+    return c[0] || null;
+  }
+  function row$(re, used) {
+    var els = all$('li,button,div,span,a,[role=menuitem]');
+    for (var i = 0; i < els.length; i++) {
+      var t = text$(els[i]);
+      if (t.length < 24 && re.test(t) && els[i].children.length < 4 && used.indexOf(els[i]) < 0) return els[i];
+    }
+    return null;
+  }
+  function src$() { var m = (window.__pu && window.__pu.cur) || document.querySelector('video,audio'); return m ? (m.currentSrc || m.src || '') : ''; }
+  var pu3 = window.__pu;
+  if (pu3) {
+    pu3.curSrc = src$;
+    pu3.startQuality = function (what, label) {
+      var job = { s: 'running', list: [] };
+      pu3.qjob = job;
+      (async function () {
+        try {
+          var api = window.puMusic;
+          if (api && typeof api.qualities === 'function') {
+            var l = await api.qualities();
+            job.list = (l || []).map(function (x) { return typeof x === 'string' ? x : (x && (x.label || x.id)) || ''; }).filter(Boolean);
+            job.list.sort(function (a, b) { return rank(b) - rank(a); });
+            var pickA = what === 'max' ? job.list[0] : label;
+            if (pickA && typeof api.setQuality === 'function') await api.setQuality(pickA);
+            job.s = 'done'; return;
+          }
+          var opts = options$(), used = [], step = 0;
+          var plan = [function () { return gear$(); }, function () { return row$(/^(video\s*)?quality$/i, used); },
+                      function () { return row$(/^(advanced|more|resolution)$/i, used); }, function () { return row$(/^(advanced|more|resolution)$/i, used); }];
+          while (!opts.length && step < plan.length) {
+            var el = plan[step++]();
+            if (!el) continue;
+            used.push(el); try { el.click(); } catch (e) {}
+            await sleep$(400);
+            opts = options$();
+          }
+          job.list = opts.map(function (o) { return o.label; });
+          var pick = null;
+          if (what === 'max') pick = opts[0];
+          else for (var i = 0; i < opts.length; i++) if (opts[i].label.toLowerCase() === String(label).toLowerCase()) pick = opts[i];
+          if (pick) { try { pick.el.click(); } catch (e) {} await sleep$(500); }
+          try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) {}
+          job.s = 'done';
+        } catch (e) { job.s = 'fail'; job.err = String(e); }
+      })();
+      return 'ok';
+    };
+  }
+
   // A <video> with a picture is paused by iOS when the app is minimised or the iPad is locked, an <audio> (or a video whose picture is
   // switched off) keeps playing. The hidden page never shows its picture anyway, so switch the picture off.
   function audioOnly(m) {

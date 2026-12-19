@@ -99,7 +99,9 @@ struct MusicRootView: View {
                 case .eq: EqualizerScreen()
                 case .settings: SettingsScreen(songs: songs)
                 case .detail(let kind, let key):
-                    if kind == 3 { OnlineDetailScreen(name: key) } else { DetailScreen(kind: kind, key: key, songs: songs) }
+                    if kind == 3 { OnlineDetailScreen(name: key) }
+                    else if kind == 4 { MixedDetailScreen(name: key, songs: songs) }
+                    else { DetailScreen(kind: kind, key: key, songs: songs) }
                 }
             }
             .id(ui.top)
@@ -108,6 +110,7 @@ struct MusicRootView: View {
 
             MusicDialogs(songs: songs, sorted: sorted)
             overlays
+            SelectionBarHost()
         }
         .background { ArtBackground(song: player.current) }
         .environmentObject(ui)
@@ -116,6 +119,7 @@ struct MusicRootView: View {
         .tint(st.accentColor)
         .preferredColorScheme(.dark)
         .onAppear { OnlinePlayer.shared.bind(local: player, settings: st); rebuild(); lib.reload() }
+        .onDisappear { SelectionState.shared.clear() }
         .onReceive(OnlinePlayer.shared.$errorNote) { n in
             if let n { ui.toast(n, color: .orange); OnlinePlayer.shared.errorNote = nil }
         }
@@ -733,11 +737,13 @@ struct SongTile: View {
     let index: Int
     let playlist: String?
     @EnvironmentObject var player: MusicPlayer
+    @ObservedObject private var sel = SelectionState.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Color.clear.aspectRatio(1, contentMode: .fit)
                 .overlay { GeometryReader { g in Thumb(song: song, size: g.size.width, px: 400, corner: 14) } }
+                .overlay(alignment: .topLeading) { if sel.on { SelectDot(picked: sel.has(song)).padding(6) } }
                 .clipShape(RoundCornerShape14())
             HStack(alignment: .top, spacing: 0) {
                 RowText(title: song.title, sub: song.artist, hot: player.current?.id == song.id)
@@ -746,7 +752,8 @@ struct SongTile: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { player.playList(list, start: index) }
+        .onTapGesture { if sel.on { sel.toggle(song) } else { player.playList(list, start: index) } }
+        .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { sel.begin(song) } }
     }
 }
 
@@ -760,9 +767,11 @@ struct SongRow: View {
     let index: Int
     let playlist: String?
     @EnvironmentObject var player: MusicPlayer
+    @ObservedObject private var sel = SelectionState.shared
 
     var body: some View {
         HStack(spacing: 12) {
+            if sel.on { SelectDot(picked: sel.has(song)) }
             Thumb(song: song, size: 56, px: 128)
             RowText(title: song.title, sub: song.artist, hot: player.current?.id == song.id)
             Spacer()
@@ -770,7 +779,8 @@ struct SongRow: View {
         }
         .padding(.leading, 12).padding(.vertical, 6)
         .contentShape(Rectangle())
-        .onTapGesture { player.playList(list, start: index) }
+        .onTapGesture { if sel.on { sel.toggle(song) } else { player.playList(list, start: index) } }
+        .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { sel.begin(song) } }
     }
 }
 
@@ -800,6 +810,9 @@ struct PlaylistsPage: View {
     let songs: [Song]
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var ui: MusicUI
+    @ObservedObject private var mixed = MixedStore.shared
+    @State private var newMixed = false
+    @State private var mixedName = ""
 
     var body: some View {
         GeometryReader { geo in
@@ -809,8 +822,23 @@ struct PlaylistsPage: View {
                 layout {
                     offline
                     online
+                    mixedBlock
                 }
                 .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 24)
+            }
+        }
+        .alert("New mixed playlist", isPresented: $newMixed) {
+            TextField("Name", text: $mixedName)
+            Button("Cancel", role: .cancel) { mixedName = "" }
+            Button("Create") { mixed.create(mixedName); mixedName = "" }
+        }
+    }
+
+    /// Songs from this iPad and from online in one list.
+    private var mixedBlock: some View {
+        block("MIXED PLAYLISTS", new: { newMixed = true }) {
+            ForEach(mixed.names, id: \.self) { n in
+                row(n, icon: "square.stack", count: mixed.lists[n]?.count ?? 0, kind: 4, delete: { mixed.delete(n) })
             }
         }
     }

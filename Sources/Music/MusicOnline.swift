@@ -912,6 +912,16 @@ final class OnlinePlayer: ObservableObject {
         if WebEngine.isWebSong(song) { startupUntil = Date().addingTimeInterval(40); startWeb(i, song); return }
         leaveWeb()
         webToken = UUID()
+        // a song from this iPad inside a mixed playlist: play the file itself
+        if song.id.hasPrefix("local:") {
+            guard let url = URL(string: song.stream), url.isFileURL else { fail(song); return }
+            local?.pause()
+            active = true
+            loading = false
+            activateSession()
+            attach(song, url)
+            return
+        }
         guard let url = URL(string: song.stream) else { fail(song); return }
         guard SecureStream.allowed(url) else {
             errorNote = "Blocked “\(song.title)”: its link isn't a safe HTTPS address."
@@ -1077,6 +1087,14 @@ final class OnlinePlayer: ObservableObject {
     func setPicture(_ on: Bool) {
         guard webMode, videoIsPage else { return }
         WebEngine.setPicture(on)
+        guard on, let id = current?.id else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard self.current?.id == id else { return }
+            WebEngine.setPicture(true)                  // once more: the page may have redrawn itself
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if let d = await WebEngine.pictureDiag(), !d.isEmpty { self.note("picture: " + d) }
+        }
     }
 
     private func watchVideo(_ item: AVPlayerItem, id: String) {
@@ -1202,7 +1220,7 @@ final class OnlinePlayer: ObservableObject {
         if headers != nil { watchVideo(item, id: song.id) }
         OnlineEQ.shared.attach(to: item, asset: asset)            // the app's equalizer, bass and 3D on streamed songs too
         if headers != nil { startupUntil = Date().addingTimeInterval(12); startupResumes = 0; protectOutput(song.id) }
-        settings?.pushRecent(song)
+        if !song.id.hasPrefix("local:") { settings?.pushRecent(song) }
         artwork = nil
         updateNowPlaying()
         loadArtwork(song)
@@ -1364,10 +1382,12 @@ struct OnlineRow: View {
     @EnvironmentObject var online: OnlinePlayer
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var ui: MusicUI
+    @ObservedObject private var sel = SelectionState.shared
 
     var body: some View {
         let hot = online.active && online.current?.id == song.id
         HStack(spacing: 12) {
+            if sel.on { SelectDot(picked: sel.has(song)) }
             OnlineThumb(url: song.artwork)
             VStack(alignment: .leading, spacing: 1) {
                 Text(song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : .white).lineLimit(1)
@@ -1388,7 +1408,8 @@ struct OnlineRow: View {
         }
         .padding(.leading, 12).padding(.vertical, 6)
         .contentShape(Rectangle())
-        .onTapGesture { online.play(list, start: index) }
+        .onTapGesture { if sel.on { sel.toggle(song) } else { online.play(list, start: index) } }
+        .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { sel.begin(song) } }
     }
 }
 
@@ -1411,6 +1432,8 @@ struct MorePage: View {
     @State private var openColl: OnlineCollection?
     @State private var mixes: [OnlineCollection] = []
     @State private var mixesLoading = false
+    @State private var suggestions: [String] = []
+    @State private var suggestTask: Task<Void, Never>?
     @FocusState private var focused: Bool
     // read here so the chips follow the switches in Settings → Online sources
     @AppStorage("music_preset_audius") private var pAudius = true
@@ -1431,9 +1454,9 @@ struct MorePage: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.5))
                 TextField("Search songs online", text: $q)
                     .focused($focused).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .submitLabel(.search).onSubmit { run() }
+                    .submitLabel(.search).onSubmit { suggestions = []; run() }
                 if !q.isEmpty {
-                    Button { q = ""; results = []; collections = []; searched = false; task?.cancel(); loading = false; lastQuery = "" } label: {
+                    Button { q = ""; results = []; collections = []; searched = false; task?.cancel(); loading = false; lastQuery = ""; suggestions = []; suggestTask?.cancel() } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.5))
                     }
                 }
@@ -1441,6 +1464,8 @@ struct MorePage: View {
             .foregroundStyle(.white).padding(12)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
             .padding(.horizontal, 16).padding(.top, 8)
+
+            if !suggestions.isEmpty && focused { suggestionList }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1481,7 +1506,7 @@ struct MorePage: View {
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .onChange(of: q) { _, v in schedule(v) }
+        .onChange(of: q) { _, v in schedule(v); fetchSuggestions(v) }
         .task { await loadMixes(force: false) }
         // signing in or out changes what the site shows: forget what was kept and look again
         .onReceive(NotificationCenter.default.publisher(for: WebAccount.changed)) { _ in
@@ -1652,18 +1677,59 @@ struct MorePage: View {
         task = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 350_000_000)
             if Task.isCancelled { return }
-            run(keepKeyboard: true)
+            run(keepKeyboard: true, webToo: false)          // typing searches the other places; your websites are asked when you press search or pick a suggestion
         }
     }
 
-    private func run(keepKeyboard: Bool = false) {
+    /// What your website's own search box offers under the typed words. Picking one searches it.
+    private var suggestionList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(suggestions.prefix(8), id: \.self) { s in
+                Button { q = s; suggestions = []; run() } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
+                        Text(s).font(.system(size: 15)).foregroundStyle(.white).lineLimit(1)
+                        Spacer()
+                        Image(systemName: "arrow.up.left").font(.system(size: 12)).foregroundStyle(.white.opacity(0.35))
+                            .onTapGesture { q = s }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10).contentShape(Rectangle())
+                }
+                if s != suggestions.prefix(8).last { Divider().overlay(Color.white.opacity(0.08)) }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.10)))
+        .padding(.horizontal, 16).padding(.top, 6)
+        .transition(.opacity)
+    }
+
+    private func fetchSuggestions(_ v: String) {
+        suggestTask?.cancel()
+        let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sites = OnlineSource.all(st.onlineSources).filter { $0.kind == .web && (filter == "all" || $0.id == filter) }
+            .compactMap { src in OnlinePrefs.webSites.first { "web:" + $0.id == src.id } }
+        guard t.count >= 2, !sites.isEmpty, t != lastQuery else { suggestions = []; return }
+        suggestTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            if Task.isCancelled { return }
+            var list: [String] = []
+            for site in sites {
+                for s in await WebEngine.suggest(site, t) where !list.contains(where: { $0.caseInsensitiveCompare(s) == .orderedSame }) { list.append(s) }
+                if Task.isCancelled { return }
+            }
+            if q.trimmingCharacters(in: .whitespacesAndNewlines) == t { suggestions = list }
+        }
+    }
+
+    private func run(keepKeyboard: Bool = false, webToo: Bool = true) {
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
         task?.cancel()
         guard !t.isEmpty else { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
         if !keepKeyboard { focused = false }
         lastQuery = t
         searched = true
-        let chosen = OnlineSource.all(st.onlineSources).filter { filter == "all" || $0.id == filter }
+        let chosen = OnlineSource.all(st.onlineSources).filter { (filter == "all" || $0.id == filter) && (webToo || $0.kind != .web) }
+        if chosen.isEmpty { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
         let key = OnlineSearchCache.key(t, filter, chosen)
         // seen before: show it again, no search
         if let hit = OnlineSearchCache.get(key) { results = hit.results; collections = hit.collections; hiddenAds = hit.hidden; loading = false; return }
@@ -1799,6 +1865,7 @@ struct AddToOnlinePlaylistSheet: View {
                         HStack { Image(systemName: "list.bullet"); Text(n) }
                     }
                 }
+                MixedAddSection(items: [MixedItem(online: song)], done: { n in ui.toast("Added to \(n)"); dismiss() })
             }
             .navigationTitle("Add to online playlist").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Cancel") { dismiss() } }

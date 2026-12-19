@@ -463,6 +463,7 @@ struct AddToPlaylistSheet: View {
                         HStack { Image(systemName: n == FAVOURITES ? "heart" : "list.bullet"); Text(n) }
                     }
                 }
+                MixedAddSection(items: [MixedItem(local: song.id)], done: { n in ui.toast("Added to \(n)"); dismiss() })
             }
             .navigationTitle("Add to playlist").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Cancel") { dismiss() } }

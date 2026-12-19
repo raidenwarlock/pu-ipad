@@ -125,6 +125,8 @@ enum WebEngine {
     private static var searchS: Session?
     private static var playS: Session?
     private static var searchGen = 0
+    private static var suggestGen = 0
+    private static var searchBusy = 0
     private static var playGen = 0
     private static var watching = false
 
@@ -264,6 +266,7 @@ enum WebEngine {
 
     private static func attempt(_ site: WebSite, _ q: String, useSearchUrl: Bool) async -> [OnlineSong] {
         searchGen += 1
+        searchBusy += 1; defer { searchBusy -= 1 }
         let gen = searchGen
         lastCollections = []
         let s = searcher()
@@ -354,6 +357,7 @@ enum WebEngine {
     static func playlistTracks(_ site: WebSite, _ url: String) async -> [OnlineSong] {
         guard SecureStream.allowed(url) else { return [] }
         searchGen += 1
+        searchBusy += 1; defer { searchBusy -= 1 }
         let gen = searchGen
         let s = searcher()
         await WebAccount.restoreIfNeeded(site)
@@ -368,9 +372,44 @@ enum WebEngine {
             let st = await s.state()
             switch st?["s"] as? String {
             case nil, "nolib": s.inject()
-            case "idle": s.run("__pu.startExtract(\(cfg))")
+            case "idle": s.run("__pu.startPlaylist(\(cfg))")
             case "done": return songs(site, "", nil, st?["items"] as? [[String: Any]])
             case "fail": return []
+            default: break
+            }
+        }
+        return []
+    }
+
+    /// What the site's own search box offers under it for the words typed so far (type-ahead). Nothing is submitted, so the site is not searched for every letter.
+    static func suggest(_ site: WebSite, _ text: String) async -> [String] {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 2, searchBusy == 0 else { return [] }
+        suggestGen += 1
+        let mine = suggestGen, gen = searchGen
+        func stale() -> Bool { mine != suggestGen || gen != searchGen || searchBusy > 0 || Task.isCancelled }
+        let s = searcher()
+        await WebAccount.restoreIfNeeded(site)
+        await refreshRules(s)
+        s.allowHost = site.host
+        let home = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SecureStream.allowed(home) else { return [] }
+        if !sameSite(s.web.url?.host ?? "", site.host) { _ = await s.load(home, timeout: 15) }
+        if stale() { return [] }
+        let cfg = site.cfg()
+        var started = false
+        let end = Date().addingTimeInterval(14)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if stale() { return [] }
+            let st = await s.state()
+            switch st?["s"] as? String {
+            case nil, "nolib": s.inject()
+            case "done":
+                if started { return (st?["list"] as? [[String: Any]] ?? []).compactMap { $0["t"] as? String } }
+                s.run("__pu.startSuggest(\(WebText.quote(t)), \(cfg))"); started = true
+            case "fail": return []
+            case "idle": s.run("__pu.startSuggest(\(WebText.quote(t)), \(cfg))"); started = true
             default: break
             }
         }
@@ -382,6 +421,7 @@ enum WebEngine {
         let start = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SecureStream.allowed(start) else { return [] }
         searchGen += 1
+        searchBusy += 1; defer { searchBusy -= 1 }
         let gen = searchGen
         let s = searcher()
         await WebAccount.restoreIfNeeded(site)
@@ -527,7 +567,7 @@ enum WebEngine {
     static func quality(_ what: String, label: String) async -> QualityInfo? {
         guard let s = playS else { return nil }
         s.run("window.__pu&&__pu.startQuality&&__pu.startQuality(\(WebText.quote(what)), \(WebText.quote(label)))")
-        for _ in 0..<40 {
+        for _ in 0..<80 {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard let j = WebText.parse(await s.evalString("JSON.stringify(window.__pu&&__pu.qjob||null)")) else { continue }
             switch j["s"] as? String {
@@ -579,6 +619,12 @@ enum WebEngine {
     static func hasPicture() async -> Bool {
         guard let s = playS, let r = await s.evalString("(window.__pu&&__pu.picInfo)?String(__pu.picInfo()):'0'") else { return false }
         return r == "1"
+    }
+
+    /// How the page's picture looks to the page (for the grey line when the video panel is blank).
+    static func pictureDiag() async -> String? {
+        guard let s = playS else { return nil }
+        return await s.evalString("(window.__pu&&__pu.vdiag)?__pu.vdiag():''")
     }
 
     /// Picture on or off for the page's videos, and the video-only look.

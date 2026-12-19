@@ -269,7 +269,7 @@ enum WebScript {
       if (!saved(c)) pu.saved.push({ el: c, rate: (c.playbackRate > 0 && c.playbackRate <= 4) ? c.playbackRate : 1, muted: c.muted, vol: c.volume });
       try { c.muted = true; } catch (e) {}
       pu.adEl = c;
-      if (isFinite(d) && d > 0 && d <= 600) {
+      if (isFinite(d) && d > 0 && d <= 120) {   // adverts are short: a long file is a song, never run it to its end (the page would go on to some other song)
         try { c.playbackRate = 16; } catch (e) {}
         var now = Date.now();
         if (c.currentTime < d - 0.3 && now - (c.__puFf || 0) > 1200) {
@@ -595,19 +595,43 @@ enum WebScript {
     if (btn) { try { btn.click(); } catch (e) {} }
   }
 
-  async function fillSearch(text, cfg) {
+  // a search icon that has no name: the buttons in the top-right of the page, right-most first, until a search box shows
+  async function tryHeaderIcons(cfg) {
+    var c = qa(document, 'button,[role=button]').filter(function (e) {
+      if (!visible(e)) return false;
+      var r = e.getBoundingClientRect();
+      return r.top < 100 && r.width < 90 && r.height < 90 && r.left > window.innerWidth * 0.5 && (e.querySelector('svg,img,i') || txt(e).length < 3);
+    }).sort(function (a, b) { return b.getBoundingClientRect().right - a.getBoundingClientRect().right; }).slice(0, 4);
+    for (var i = 0; i < c.length; i++) {
+      try { c[i].click(); } catch (e) {}
+      await sleep(450);
+      var el = findSearchBox(cfg);
+      if (el && visible(el)) return el;
+    }
+    return null;
+  }
+  async function openBox(cfg) {
     var el = findSearchBox(cfg);
     if (!el || !visible(el)) {
       var t = findToggle();
       if (t) { try { t.click(); } catch (e) {} await sleep(450); el = findSearchBox(cfg) || el; }
+      if (!el || !visible(el)) el = (await tryHeaderIcons(cfg)) || el;
     }
-    if (!el) return false;
+    return el;
+  }
+  function setVal(el, text) {
     try { el.focus(); } catch (e) {}
     var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     var desc = Object.getOwnPropertyDescriptor(proto, 'value');
     if (desc && desc.set && el.tagName) desc.set.call(el, text); else el.value = text;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  async function fillSearch(text, cfg) {
+    var el = await openBox(cfg);
+    if (!el) return false;
+    setVal(el, text);
     ['keydown', 'keypress', 'keyup'].forEach(function (type) {
       el.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
     });
@@ -616,6 +640,66 @@ enum WebScript {
     clickSubmit(el);
     return true;
   }
+
+  // Type-ahead: type the words WITHOUT pressing Enter and read what the site's search box offers under it. Nothing is searched.
+  function suggestions$(box, text, before) {
+    var out = [], seen = {}, low = text.trim().toLowerCase();
+    function add(t, p) {
+      t = (t || '').replace(/\s+/g, ' ').trim(); var k = t.toLowerCase();
+      if (t.length < 2 || t.length > 90 || seen[k] || k === low) return;
+      seen[k] = 1; out.push({ t: t, p: p || '' });
+    }
+    try { if (box.list && box.list.options) [].forEach.call(box.list.options, function (o) { add(o.value || o.text); }); } catch (e) {}
+    if (out.length) return out.slice(0, 10);
+    var br = box.getBoundingClientRect();
+    // (1) what became visible under the box after typing
+    var fresh = qa(document, 'body *').filter(function (e) {
+      if (before.has(e) || e === box || e.contains(box) || !visible(e)) return false;
+      var r = e.getBoundingClientRect();
+      return r.top >= br.bottom - 24 && r.top <= br.bottom + 520 && r.right > br.left && r.left < br.right + 240 && r.height > 8;
+    });
+    var set = new Set(), cand = [];
+    fresh.forEach(function (e) {
+      var t = txt(e).split('\n')[0].trim();
+      if (e.children.length < 3 && t.length >= 2 && t.length <= 90 && txt(e).length <= 140) { set.add(e); cand.push(e); }
+    });
+    cand = cand.filter(function (e) { return !(e.parentElement && set.has(e.parentElement)); });
+    cand.sort(function (a, b) { return a.getBoundingClientRect().top - b.getBoundingClientRect().top; });
+    cand.forEach(function (e) { add(txt(e).split('\n')[0], (e.closest && e.closest('a[href]') && e.closest('a[href]').getAttribute('href')) || ''); });
+    if (out.length) return out.slice(0, 10);
+    // (2) a dropdown that was there all along, by its name
+    qa(document, '[role=listbox],[class*="suggest" i],[class*="autocomplete" i],[class*="typeahead" i],[class*="predict" i],[id*="suggest" i],[id*="autocomplete" i]').filter(function (c) {
+      return visible(c) && !c.contains(box);
+    }).slice(0, 3).forEach(function (c) {
+      qa(c, '[role=option],li,a,button').filter(visible).forEach(function (it) { if (it.children.length < 4) add(txt(it).split('\n')[0]); });
+    });
+    return out.slice(0, 10);
+  }
+  pu.startSuggest = function (text, cfg) {
+    var job = { s: 'running', list: [] };
+    pu.job = job;
+    (async function () {
+      try {
+        var el = await openBox(cfg);
+        if (!el) { job.s = 'fail'; job.err = 'no search box'; return; }
+        var before = new Set(qa(document, 'body *').filter(visible));
+        setVal(el, text);
+        var ch = text.slice(-1) || ' ';
+        ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+          el.dispatchEvent(new KeyboardEvent(type, { key: ch, bubbles: true, cancelable: true }));
+        });
+        var last = '', stable = 0, list = [];
+        for (var i = 0; i < 12; i++) {
+          await sleep(250);
+          list = suggestions$(el, text, before);
+          var sg = list.map(function (x) { return x.t; }).join('|');
+          if (list.length && sg === last) { if (++stable >= 2) break; } else { stable = 0; last = sg; }
+        }
+        job.list = list; job.s = 'done';
+      } catch (e) { job.s = 'fail'; job.err = String(e); }
+    })();
+    return 'ok';
+  };
 
   async function waitItems(cfg, before, timeout) {
     var end = Date.now() + timeout, last = '', stable = 0, items = [];
@@ -665,6 +749,60 @@ enum WebScript {
     pu.job = job;
     waitItems(cfg, '', 9000).then(function (items) { job.items = items; job.lists = extractLists(); job.url = location.href; job.s = 'done'; })
       .catch(function (e) { job.s = 'fail'; job.err = String(e); });
+    return 'ok';
+  };
+
+  // A playlist ("mix") opened as a watch page shows the playing video with SUGGESTED videos under it; the playlist itself sits behind a button.
+  // Find the playlist's own list (open it with that button when it is closed) and read only that.
+  function panelOf$() {
+    var c = qa(document, '[class*="playlist" i],[id*="playlist" i],[class*="queue" i],[id*="queue" i],[class*="mix" i],[id*="mix" i],[role=dialog],[class*="drawer" i],[class*="sheet" i]');
+    var best = null, bn = 1e9;
+    c.forEach(function (el) {
+      if (!visible(el)) return;
+      var n = qa(el, 'a[href*="watch"],a[href*="v="]').length;
+      if (n >= 3 && n < bn) { best = el; bn = n; }
+    });
+    return best;
+  }
+  function plToggle$(used) {
+    var RE = /(show|open|view|see|toggle|expand)[\s_-]*(the\s*)?(playlist|queue|mix)|(playlist|queue)[\s_-]*(button|btn|toggle|icon|tab|panel)|^\s*(playlist|queue|mix)\s*$/i;
+    var best = null, bs = -1;
+    qa(document, 'button,[role=button],[role=tab],[tabindex],div,span,i,svg').forEach(function (el) {
+      if (used.indexOf(el) >= 0 || !visible(el) || (el.closest && el.closest('a[href]'))) return;
+      var own = el.children.length < 3 ? txt(el) : '';
+      var lab = attr(el, 'aria-label') + ' ' + attr(el, 'title') + ' ' + (typeof el.className === 'string' ? el.className : '') + ' ' + (el.id || '') + ' | ' + own;
+      if (lab.length > 220 || !RE.test(lab.replace(/\s+/g, ' ')) && !RE.test(own)) return;
+      var r = el.getBoundingClientRect(), sc = r.right + r.bottom;           // the lower right (the phone layout puts it there) wins
+      if (sc > bs) { bs = sc; best = el; }
+    });
+    return best;
+  }
+  pu.startPlaylist = function (cfg) {
+    var job = { s: 'running' };
+    pu.job = job;
+    window.__puQuiet = true;
+    (async function () {
+      try {
+        await sleep(900);
+        qa(document, 'audio,video').forEach(function (m) { try { m.muted = true; m.pause(); } catch (e) {} });
+        var panel = panelOf$(), used = [];
+        if (!panel && /watch|[?&]list=/i.test(location.href)) {
+          for (var k = 0; k < 3 && !panel; k++) {
+            var t = plToggle$(used); if (!t) break;
+            used.push(t); try { t.click(); } catch (e) {}
+            for (var w = 0; w < 8 && !panel; w++) { await sleep(300); panel = panelOf$(); }
+          }
+        }
+        if (panel) {
+          // only the playlist stays on the page (the search browser's page is thrown away afterwards), so only its songs are read
+          try { var keep = panel.cloneNode(true); document.body.textContent = ''; document.body.appendChild(keep); } catch (e) {}
+          await sleep(200);
+        }
+        job.items = await waitItems(cfg, '', 9000);
+        job.lists = []; job.url = location.href; job.panel = !!panel; job.s = 'done';
+      } catch (e) { job.s = 'fail'; job.err = String(e); }
+      try { window.__puQuiet = false; } catch (e) {}
+    })();
     return 'ok';
   };
 
@@ -893,6 +1031,7 @@ enum WebScript {
     if (/original|source|highest|best|max/i.test(t)) return 100000; if (/full\s*hd/i.test(t)) return 1080;
     return /^\s*hd\s*$/i.test(t) ? 720 : 0;
   }
+  function vis$(el) { try { return el.getClientRects().length > 0; } catch (e) { return true; } }
   function all$(sel) { return [].slice.call(document.querySelectorAll(sel)); }
   function text$(el) { return ((el.innerText || el.textContent || '') + '').trim(); }
   function sleep$(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -900,7 +1039,7 @@ enum WebScript {
     var out = [], els = all$('li,button,div,span,a,label,[role=menuitem],[role=option],[role=radio],[role=menuitemradio]');
     for (var i = 0; i < els.length; i++) {
       var t = text$(els[i]);
-      if (t.length && t.length < 16 && RES.test(t) && els[i].children.length < 3) out.push({ el: els[i], label: t.replace(/\s+/g, ' ') });
+      if (t.length && t.length < 16 && RES.test(t) && els[i].children.length < 3 && vis$(els[i])) out.push({ el: els[i], label: t.replace(/\s+/g, ' ') });
     }
     var seen = {}, uniq = [];
     out.forEach(function (o) { var k = o.label.toLowerCase(); if (!seen[k]) { seen[k] = 1; uniq.push(o); } });
@@ -909,16 +1048,59 @@ enum WebScript {
   }
   function gear$() {
     var c = all$('[aria-label*="setting" i],[title*="setting" i],[aria-label*="quality" i],[title*="quality" i],[class*="gear" i],[class*="cog" i],[class*="setting" i],[id*="setting" i],[data-testid*="setting" i]');
-    for (var i = 0; i < c.length; i++) if (!/playlist|song|audio/i.test((c[i].className && c[i].className.baseVal !== undefined ? c[i].className.baseVal : c[i].className) || '')) return c[i];
+    for (var i = 0; i < c.length; i++) if (vis$(c[i]) && !/playlist|song|audio/i.test((c[i].className && c[i].className.baseVal !== undefined ? c[i].className.baseVal : c[i].className) || '')) return c[i];
     return c[0] || null;
   }
+  // a menu row: the smallest element whose first line matches ("Quality" + its current value sit in one row)
   function row$(re, used) {
-    var els = all$('li,button,div,span,a,[role=menuitem]');
+    var els = all$('li,button,div,span,a,p,[role=menuitem],[role=button]'), best = null;
     for (var i = 0; i < els.length; i++) {
-      var t = text$(els[i]);
-      if (t.length < 24 && re.test(t) && els[i].children.length < 4 && used.indexOf(els[i]) < 0) return els[i];
+      var el = els[i]; if (used.indexOf(el) >= 0 || !vis$(el)) continue;
+      var t = text$(el); if (!t || t.length > 30) continue;
+      if (!re.test(t.split(/\n/)[0].trim())) continue;
+      if (!best || t.length < text$(best).length || (t.length === text$(best).length && best.contains(el))) best = el;
     }
-    return null;
+    return best;
+  }
+  function pickVideo$() {
+    var cur = window.__pu && window.__pu.cur;
+    if (cur && cur.tagName === 'VIDEO') return cur;
+    var vs = all$('video').concat((window.__pu && window.__pu.tracked) || []).filter(function (v) { return v && v.tagName === 'VIDEO'; }), best = null, bs = -1;
+    vs.forEach(function (v) {
+      var r = v.getBoundingClientRect(), sc = (v.videoWidth || 0) * (v.videoHeight || 0) + r.width * r.height / 1000 + (v.paused ? 0 : 1);
+      if (sc > bs) { bs = sc; best = v; }
+    });
+    return best;
+  }
+  // players show their buttons only after the pointer moves over them
+  function reveal$() {
+    var v = pickVideo$(); if (!v) return null;
+    var r = v.getBoundingClientRect(), x = r.left + r.width * 0.5, y = r.top + r.height * 0.5, chain = [v], p = v.parentElement;
+    for (var k = 0; p && k < 4; k++, p = p.parentElement) chain.push(p);
+    ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove'].forEach(function (t) {
+      chain.forEach(function (el) {
+        try { el.dispatchEvent(new (/^pointer/.test(t) ? PointerEvent : MouseEvent)(t, { bubbles: true, clientX: x, clientY: y, pointerType: 'mouse' })); } catch (e) {}
+      });
+    });
+    try { v.dispatchEvent(new Event('touchstart', { bubbles: true })); } catch (e) {}
+    return v;
+  }
+  // buttons in the top-right of the picture, the right-most first (the settings gear sits there on most players)
+  function gears$(v) {
+    var out = [], g = gear$(); if (g && vis$(g)) out.push(g);
+    if (!v) return out;
+    var vr = v.getBoundingClientRect(), c = [];
+    all$('button,[role=button],[tabindex],a,svg,img,i,span,div').forEach(function (el) {
+      var r = el.getBoundingClientRect();
+      if (r.width < 14 || r.width > 110 || r.height < 14 || r.height > 110) return;
+      if (r.top < vr.top - 4 || r.bottom > vr.top + vr.height * 0.35 || r.left < vr.left || r.right > vr.right + 4) return;
+      var t = (el.closest && el.closest('button,[role=button],a,[tabindex]')) || el;
+      var lab = ((t.getAttribute && t.getAttribute('aria-label')) || '') + ' ' + (t.title || '') + ' ' + (typeof t.className === 'string' ? t.className : '');
+      if (/\b(full|expand|mute|volume|close|next|prev|play|pause|cast|pip|caption|subtit|autoplay|switch|cc)/i.test(lab)) return;
+      if (c.indexOf(t) < 0) c.push(t);
+    });
+    c.sort(function (a, b) { return b.getBoundingClientRect().right - a.getBoundingClientRect().right; });
+    return out.concat(c.filter(function (e) { return out.indexOf(e) < 0; })).slice(0, 5);
   }
   function src$() { var m = (window.__pu && window.__pu.cur) || document.querySelector('video,audio'); return m ? (m.currentSrc || m.src || '') : ''; }
   var pu3 = window.__pu;
@@ -928,6 +1110,9 @@ enum WebScript {
       var job = { s: 'running', list: [] };
       pu3.qjob = job;
       (async function () {
+        // while the video-only look is on, the page's own layout is brought back (invisible) so its buttons are where the page expects them
+        var cst = document.getElementById('pu-clean'), savedCss = null;
+        if (cst) { savedCss = cst.textContent; cst.textContent = 'html,body{background:#000!important}body *{opacity:0!important}'; }
         try {
           var api = window.puMusic;
           if (api && typeof api.qualities === 'function') {
@@ -938,15 +1123,21 @@ enum WebScript {
             if (pickA && typeof api.setQuality === 'function') await api.setQuality(pickA);
             job.s = 'done'; return;
           }
-          var opts = options$(), used = [], step = 0;
-          var plan = [function () { return gear$(); }, function () { return row$(/^(video\s*)?quality$/i, used); },
-                      function () { return row$(/^(advanced|more|resolution)$/i, used); }, function () { return row$(/^(advanced|more|resolution)$/i, used); }];
-          while (!opts.length && step < plan.length) {
-            var el = plan[step++]();
-            if (!el) continue;
-            used.push(el); try { el.click(); } catch (e) {}
-            await sleep$(400);
+          var v = reveal$(); await sleep$(350);
+          var cands = gears$(v), opts = options$(), used = [];
+          for (var gi = 0; opts.length < 2 && gi < cands.length; gi++) {
+            var g = cands[gi]; used.push(g);
+            try { g.click(); } catch (e) {}
+            await sleep$(550);
             opts = options$();
+            for (var st = 0; opts.length < 2 && st < 3; st++) {
+              var rw = row$(st === 0 ? /^(video\s*)?quality\b/i : /^(advanced|more|resolution)$/i, used);
+              if (!rw) continue;
+              used.push(rw); try { rw.click(); } catch (e) {}
+              await sleep$(550);
+              opts = options$();
+            }
+            if (opts.length < 2) { reveal$(); await sleep$(200); }
           }
           job.list = opts.map(function (o) { return o.label; });
           var pick = null;
@@ -956,6 +1147,7 @@ enum WebScript {
           try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) {}
           job.s = 'done';
         } catch (e) { job.s = 'fail'; job.err = String(e); }
+        finally { var c2 = document.getElementById('pu-clean'); if (c2 && savedCss !== null) c2.textContent = savedCss; }
       })();
       return 'ok';
     };
@@ -988,12 +1180,35 @@ enum WebScript {
       // video only: everything else on the page is hidden and the video fills the view (shown in the app's video panel)
       pu2.clean = function (on) {
         var st = document.getElementById('pu-clean');
+        all$('[data-pu-a],[data-pu-v]').forEach(function (e) { e.removeAttribute('data-pu-a'); e.removeAttribute('data-pu-v'); });
         if (!on) { if (st) st.remove(); return; }
+        var m = pickVideo$(), sel = 'video';
+        if (m) {
+          m.setAttribute('data-pu-v', '1'); sel = 'video[data-pu-v]';
+          // a parent with a transform / filter / clip would trap or cut a fixed-position video: switch those off
+          for (var p = m.parentElement; p && p !== document.documentElement; p = p.parentElement) p.setAttribute('data-pu-a', '1');
+        }
         if (!st) { st = document.createElement('style'); st.id = 'pu-clean'; (document.head || document.documentElement).appendChild(st); }
         st.textContent = 'html,body{background:#000!important;overflow:hidden!important}body *{visibility:hidden!important}' +
-          'video{visibility:visible!important;position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;' +
+          '[data-pu-a]{transform:none!important;filter:none!important;contain:none!important;perspective:none!important;clip-path:none!important;mask:none!important;' +
+          'overflow:visible!important;opacity:1!important;will-change:auto!important;backdrop-filter:none!important}' +
+          sel + '{visibility:visible!important;opacity:1!important;display:block!important;position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;' +
           'max-width:none!important;max-height:none!important;object-fit:contain!important;z-index:2147483647!important;background:#000!important;transform:none!important}' +
           'video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-webkit-media-controls-panel{display:none!important}';
+        try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+      };
+      // what the picture looks like to the page (shown in the grey line when the video panel opens)
+      pu2.vdiag = function () {
+        var m = pickVideo$();
+        if (!m) return 'no video element (' + document.querySelectorAll('video').length + ' videos, ' + document.querySelectorAll('iframe').length + ' frames)';
+        var r = m.getBoundingClientRect(), cs = getComputedStyle(m), t = '', bad = [];
+        try { var vt = m.videoTracks; if (vt) { var n = 0; for (var i = 0; i < vt.length; i++) if (vt[i].selected) n++; t = vt.length + ' tracks/' + n + ' on'; } else t = 'no videoTracks'; } catch (e) { t = 'tracks?'; }
+        for (var p = m.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+          var c = getComputedStyle(p);
+          if (c.display === 'none') bad.push('display:none'); if (c.visibility === 'hidden') bad.push('hidden'); if (+c.opacity === 0) bad.push('opacity0');
+        }
+        return m.videoWidth + 'x' + m.videoHeight + ' ready' + m.readyState + (m.paused ? ' paused' : ' playing') + ', ' + t + ', box ' + Math.round(r.width) + 'x' + Math.round(r.height) +
+          '@' + Math.round(r.left) + ',' + Math.round(r.top) + ', vis=' + cs.visibility + ' op=' + cs.opacity + (bad.length ? ', parents: ' + bad.join(',') : '');
       };
     }
   } catch (e) {}

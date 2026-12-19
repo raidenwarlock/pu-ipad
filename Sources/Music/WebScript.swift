@@ -855,12 +855,23 @@ enum WebScript {
       set: function (v) { d.set.call(this, window.__puQuiet ? true : v); }
     });
     var cur = HTMLMediaElement.prototype.play;
-    var np = function () { if (window.__puQuiet) { try { this.muted = true; } catch (e) {} } return cur.apply(this, arguments); };
+    // While the app only wants the audio address (https), the page is not allowed to play at all: even a muted video makes iOS change the
+    // shared audio output, and that is what knocked the app's own player out. A player on a blob: address still has to play to be found.
+    var np = function () {
+      if (window.__puQuiet) {
+        var s = ''; try { s = this.currentSrc || this.src || ''; } catch (e) {}
+        try { this.muted = true; } catch (e) {}
+        if (/^https:/i.test(s)) return Promise.resolve();
+      }
+      return cur.apply(this, arguments);
+    };
     np.__pu = true; np.__puq = true;
     HTMLMediaElement.prototype.play = np;
     ['loadstart', 'play', 'playing', 'canplay'].forEach(function (t) {
       document.addEventListener(t, function (e) {
-        if (window.__puQuiet && e.target && /^(AUDIO|VIDEO)$/.test(e.target.tagName)) { try { e.target.muted = true; } catch (x) {} }
+        if (window.__puQuiet && e.target && /^(AUDIO|VIDEO)$/.test(e.target.tagName)) {
+          try { e.target.muted = true; var u = e.target.currentSrc || e.target.src || ''; if (/^https:/i.test(u) && t !== 'loadstart' && !e.target.paused) e.target.pause(); } catch (x) {}
+        }
       }, true);
     });
   } catch (e) {}
@@ -879,9 +890,6 @@ enum WebScript {
     try { var vt = m && m.videoTracks; if (vt) for (var i = 0; i < vt.length; i++) if (vt[i].selected) vt[i].selected = false; } catch (e) {}
   }
   try {
-    ['loadedmetadata', 'loadeddata', 'play', 'playing'].forEach(function (t) {
-      document.addEventListener(t, function (e) { if (e.target && e.target.tagName === 'VIDEO') audioOnly(e.target); }, true);
-    });
     var pu2 = window.__pu;
     if (pu2) pu2.audioOnly = function () {
       var all = [].slice.call(document.querySelectorAll('video')).concat(pu2.tracked || []);

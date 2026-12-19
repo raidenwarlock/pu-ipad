@@ -776,8 +776,11 @@ final class OnlinePlayer: ObservableObject {
             Task { @MainActor in
                 guard let self, self.active else { return }
                 if type == .began {
-                    if self.wantPlay, !self.webMode, Date() < self.startupUntil { self.note("interruption ignored"); self.activateSession(); self.player.play() }
-                    else { self.pause() }
+                    if self.wantPlay, Date() < self.startupUntil {
+                        self.note("interruption ignored")
+                        if !self.webMode { self.activateSession(); self.player.play() }
+                    }
+                    else { self.note("interruption"); self.pause() }
                 }
                 else if type == .ended, opts?.contains(.shouldResume) == true { self.resume() }
             }
@@ -882,8 +885,9 @@ final class OnlinePlayer: ObservableObject {
         duration = song.duration
         wantPlay = true
         guardTask?.cancel()
-        startupUntil = .distantPast; startupResumes = 0; trace = ""
-        if WebEngine.isWebSong(song) { startWeb(i, song); return }
+        startupUntil = .distantPast; startupResumes = 0
+        if failures == 0 { trace = "" }
+        if WebEngine.isWebSong(song) { startupUntil = Date().addingTimeInterval(40); startWeb(i, song); return }
         leaveWeb()
         webToken = UUID()
         guard let url = URL(string: song.stream) else { fail(song); return }
@@ -965,6 +969,7 @@ final class OnlinePlayer: ObservableObject {
                 self.startWebTimer()
                 self.updateNowPlaying()
             } else {
+                self.note("page gave nothing: " + String(WebEngine.lastPlayDiag.prefix(80)))
                 if self.errorNote == nil { self.errorNote = "Couldn't play “\(song.title)” from \(song.source).\n\(WebEngine.lastPlayDiag)" }
                 self.fail(song)
             }
@@ -992,7 +997,7 @@ final class OnlinePlayer: ObservableObject {
         guard let st else {
             webNulls += 1
             if webNulls == 8 { WebEngine.reinject() }
-            if webNulls > 50 { webNulls = 0; if let c = current { errorNote = "The website's player stopped."; fail(c) } }
+            if webNulls > 50 { webNulls = 0; if let c = current { note("page player lost"); errorNote = "The website's player stopped."; fail(c) } }
             return
         }
         webNulls = 0
@@ -1012,7 +1017,7 @@ final class OnlinePlayer: ObservableObject {
         if Date().timeIntervalSince(cmdAt) > 1.5, st.playing != playing { playing = st.playing; updateNowPlaying() }
         nowTick += 1
         if nowTick % 6 == 0 { updateNowPlaying() }                 // the browser also writes to the lock screen: keep ours on top
-        if st.ended && !endedHandled { endedHandled = true; ended() }
+        if st.ended && !endedHandled { endedHandled = true; note("page said ended"); ended() }
     }
 
     private func leaveWeb(keepPage: Bool = false) {
@@ -1040,7 +1045,7 @@ final class OnlinePlayer: ObservableObject {
 
     private func note(_ s: String) {
         trace = trace.isEmpty ? s : trace + " · " + s
-        if trace.count > 150 { trace = String(trace.suffix(150)) }
+        if trace.count > 300 { trace = String(trace.suffix(300)) }
     }
 
     /// Screen lock or minimise while a website's own page is playing: keep the audio session on and tell the page to keep playing.
@@ -1071,6 +1076,7 @@ final class OnlinePlayer: ObservableObject {
             Task { @MainActor in
                 guard let self, self.player.currentItem === it else { return }
                 if st == .failed {
+                    self.note("player error: " + String((it.error?.localizedDescription ?? "unknown").prefix(70)))
                     // a website's address the app could not play itself: let the website's own page play it instead
                     if self.nativeWebId == song.id, self.queue.indices.contains(self.index), self.queue[self.index].id == song.id {
                         self.nativeWebId = nil

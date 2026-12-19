@@ -249,7 +249,7 @@ struct OnlineNowPlayingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
             }
             if !online.trace.isEmpty {
-                Text(online.trace).font(.system(size: 11)).foregroundStyle(Color(hex: 0x8C92A0)).lineLimit(2)
+                Text(online.trace).font(.system(size: 11)).foregroundStyle(Color(hex: 0x8C92A0)).lineLimit(5)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
             }
 

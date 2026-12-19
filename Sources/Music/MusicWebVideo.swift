@@ -36,6 +36,19 @@ struct OnlineVideoSurface: UIViewRepresentable {
     }
 }
 
+/// The page's own browser shown in the panel (songs the page plays itself).
+struct WebVideoSurface: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        v.backgroundColor = .black
+        v.clipsToBounds = true
+        WebEngine.showPlayer(in: v)
+        return v
+    }
+    func updateUIView(_ v: UIView, context: Context) { WebEngine.showPlayer(in: v) }
+    static func dismantleUIView(_ v: UIView, coordinator: ()) { WebEngine.hidePlayer(from: v) }
+}
+
 enum OnlineOrientation {
     static func landscape() { request(.landscape) }
     static func free() { request(.all) }
@@ -57,7 +70,7 @@ struct OnlineVideoPanel: View {
     var body: some View {
         ZStack {
             Color.black
-            OnlineVideoSurface(player: online.videoPlayer)
+            if online.videoIsPage { WebVideoSurface() } else { OnlineVideoSurface(player: online.videoPlayer) }
             VStack {
                 HStack {
                     Button(action: onClose) { chip("xmark") }

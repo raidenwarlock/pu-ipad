@@ -544,15 +544,52 @@ enum WebEngine {
         playS?.web.evaluateJavaScript("window.__pu&&__pu.release&&__pu.release()", completionHandler: nil)
     }
 
+    /// What the last look for the page's media address found (shown small in Now playing).
+    static var lastSniff = ""
+
     /// The audio address the page asked for when its player shows a blob: address: the last HLS playlist, else the last audio / video file.
     static func sniffedMedia() async -> String? {
-        guard let s = playS, let raw = await s.evalString("JSON.stringify(window.__puSniff||[])"),
-              let data = raw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return nil }
-        let ok = arr.filter { u in
-            guard SecureStream.allowed(u), let h = URL(string: u)?.host else { return false }
+        guard let s = playS,
+              let raw = await s.evalString("JSON.stringify((window.__puSniff||[]).concat(performance.getEntriesByType('resource').map(function(e){return e.name})))"),
+              let data = raw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { lastSniff = "nothing to read"; return nil }
+        func path(_ u: String) -> String { (u.split(separator: "?").first.map(String.init) ?? u).lowercased() }
+        let all = [".m3u8", ".mpd", ".mp4", ".m4a", ".mp3", ".aac", ".mov", ".m4v", ".webm", ".ogg", ".opus", ".flac"]
+        let media = arr.filter { u in let p = path(u); return all.contains(where: { p.hasSuffix($0) }) }
+        lastSniff = "\(arr.count) requests, \(media.count) media" + (media.isEmpty ? "" : ": " + media.suffix(2).map { String($0.suffix(46)) }.joined(separator: " | "))
+        let playable = media.filter { u in
+            let p = path(u)
+            guard !p.hasSuffix(".mpd"), !p.hasSuffix(".webm"), SecureStream.allowed(u), let h = URL(string: u)?.host else { return false }
             return !AdFilter.blockedHost(h)
         }
-        return ok.last(where: { $0.lowercased().contains(".m3u8") }) ?? ok.last
+        return playable.last(where: { path($0).hasSuffix(".m3u8") }) ?? playable.last
+    }
+
+    /// Does the page's player have a picture?
+    static func hasPicture() async -> Bool {
+        guard let s = playS, let r = await s.evalString("(window.__pu&&__pu.picInfo)?String(__pu.picInfo()):'0'") else { return false }
+        return r == "1"
+    }
+
+    /// Picture on or off for the page's videos, and the video-only look.
+    static func setPicture(_ on: Bool) {
+        playS?.run("window.__pu&&__pu.picture&&__pu.picture(\(on))")
+        playS?.run("window.__pu&&__pu.clean&&__pu.clean(\(on))")
+    }
+
+    /// Shows the player's browser inside the video panel (it normally sits behind the app's screen).
+    static func showPlayer(in container: UIView) {
+        guard let s = playS, s.web.superview !== container else { return }
+        s.web.removeFromSuperview()
+        s.web.frame = container.bounds
+        s.web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        s.web.isUserInteractionEnabled = false              // the app's own buttons control it
+        container.addSubview(s.web)
+    }
+
+    /// Back behind the app's screen (only when the panel being closed is the one showing it).
+    static func hidePlayer(from container: UIView) {
+        guard let s = playS, s.web.superview === container else { return }
+        mount(s)
     }
 
     /// Silences the page and sends the hidden browser to a blank page.

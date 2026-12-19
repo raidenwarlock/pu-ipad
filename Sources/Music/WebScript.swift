@@ -966,12 +966,36 @@ enum WebScript {
   function audioOnly(m) {
     try { var vt = m && m.videoTracks; if (vt) for (var i = 0; i < vt.length; i++) if (vt[i].selected) vt[i].selected = false; } catch (e) {}
   }
+  function videos$() { return [].slice.call(document.querySelectorAll('video')).concat((window.__pu && window.__pu.tracked) || []); }
+  function picture$(on) {
+    videos$().forEach(function (m) {
+      try {
+        var vt = m && m.videoTracks; if (!vt) return;
+        for (var i = 0; i < vt.length; i++) vt[i].selected = on ? (i === 0) : false;
+      } catch (e) {}
+    });
+  }
   try {
     var pu2 = window.__pu;
-    if (pu2) pu2.audioOnly = function () {
-      var all = [].slice.call(document.querySelectorAll('video')).concat(pu2.tracked || []);
-      for (var i = 0; i < all.length; i++) audioOnly(all[i]);
-    };
+    if (pu2) {
+      pu2.audioOnly = function () { picture$(false); };
+      pu2.picture = picture$;
+      // does the page's player have a picture? (the video button shows only then)
+      pu2.picInfo = function () {
+        var m = pu2.cur || document.querySelector('video');
+        return (m && m.tagName === 'VIDEO' && m.videoWidth > 0) ? 1 : 0;
+      };
+      // video only: everything else on the page is hidden and the video fills the view (shown in the app's video panel)
+      pu2.clean = function (on) {
+        var st = document.getElementById('pu-clean');
+        if (!on) { if (st) st.remove(); return; }
+        if (!st) { st = document.createElement('style'); st.id = 'pu-clean'; (document.head || document.documentElement).appendChild(st); }
+        st.textContent = 'html,body{background:#000!important;overflow:hidden!important}body *{visibility:hidden!important}' +
+          'video{visibility:visible!important;position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;' +
+          'max-width:none!important;max-height:none!important;object-fit:contain!important;z-index:2147483647!important;background:#000!important;transform:none!important}' +
+          'video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-webkit-media-controls-panel{display:none!important}';
+      };
+    }
   } catch (e) {}
 })();
 """#

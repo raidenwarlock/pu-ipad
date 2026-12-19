@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private let cardBg = Color(hex: 0x18181B)
 private let cardBorder = Color(hex: 0x27272A)
@@ -234,6 +235,11 @@ struct OnlineNowPlayingView: View {
         // the picture goes when you leave Now playing, and when there is none for the next song
         .onDisappear { if !fullVideo { showVideo = false } }
         .onChange(of: online.hasVideo) { _, v in if !v { showVideo = false; fullVideo = false } }
+        .onChange(of: showVideo) { _, v in online.setPicture(v) }
+        // minimise / lock: the picture goes, the sound carries on
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            showVideo = false; fullVideo = false
+        }
     }
 
     private func content(_ s: OnlineSong) -> some View {

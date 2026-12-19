@@ -718,11 +718,14 @@ final class OnlinePlayer: ObservableObject {
     /// The picture of a website song: the player that plays its sound can also draw it (the video panel in Now playing).
     var videoPlayer: AVPlayer { player }
     @Published private(set) var hasVideo = false
+    /// The picture comes from the website's own page (not from the app's player).
+    @Published private(set) var videoIsPage = false
     @Published private(set) var videoQualities: [String] = []
     @Published private(set) var qualityBusy = false
     @Published private(set) var qualityPref = OnlinePrefs.webQuality
     private var videoObs: NSKeyValueObservation?
     private var nativeSrc = ""
+    private var pictureTick = 0
     private var preparedFor = ""
     private var startupUntil = Date.distantPast
     private var startupResumes = 0
@@ -904,7 +907,7 @@ final class OnlinePlayer: ObservableObject {
         wantPlay = true
         guardTask?.cancel()
         startupUntil = .distantPast; startupResumes = 0
-        hasVideo = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
+        hasVideo = false; videoIsPage = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
         if failures == 0 { trace = "" }
         if WebEngine.isWebSong(song) { startupUntil = Date().addingTimeInterval(40); startWeb(i, song); return }
         leaveWeb()
@@ -981,6 +984,7 @@ final class OnlinePlayer: ObservableObject {
                 self.attach(song, u, headers: headers)
             } else if played != nil {
                 self.note("page player")
+                if native { self.note(found.isEmpty ? "no usable address" : "address refused"); self.note("looked: " + WebEngine.lastSniff) }
                 WebEngine.releaseQuiet()
                 WebEngine.audioOnlyNow()
                 self.loading = false
@@ -1006,6 +1010,10 @@ final class OnlinePlayer: ObservableObject {
                 let st = await WebEngine.poll()
                 self.webPolling = false
                 self.onWebState(my, st)
+                self.pictureTick += 1
+                if !self.hasVideo, self.pictureTick % 5 == 0, self.webMode, self.webToken == my, await WebEngine.hasPicture() {
+                    self.hasVideo = true; self.videoIsPage = true
+                }
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -1065,6 +1073,12 @@ final class OnlinePlayer: ObservableObject {
 
     // MARK: the picture of a website song
 
+    /// The video panel opened (true) or closed (false) for a song the page plays itself.
+    func setPicture(_ on: Bool) {
+        guard webMode, videoIsPage else { return }
+        WebEngine.setPicture(on)
+    }
+
     private func watchVideo(_ item: AVPlayerItem, id: String) {
         videoObs = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] it, _ in
             let has = it.presentationSize.width > 1 && it.presentationSize.height > 1
@@ -1077,7 +1091,7 @@ final class OnlinePlayer: ObservableObject {
 
     /// The video panel opened: use the quality the user chose (the highest the site offers unless told otherwise) and learn the choices.
     func prepareVideo() async {
-        guard let song = current, nativeWebId == song.id, preparedFor != song.id else { return }
+        guard let song = current, nativeWebId == song.id || videoIsPage, preparedFor != song.id else { return }
         preparedFor = song.id
         let pref = OnlinePrefs.webQuality
         await changeQuality(pref == "max" ? nil : pref, id: song.id)
@@ -1085,7 +1099,7 @@ final class OnlinePlayer: ObservableObject {
 
     /// nil = the highest.
     func chooseQuality(_ label: String?) {
-        guard let song = current, nativeWebId == song.id else { return }
+        guard let song = current, nativeWebId == song.id || videoIsPage else { return }
         OnlinePrefs.webQuality = label ?? "max"
         qualityPref = label ?? "max"
         Task { @MainActor in await changeQuality(label, id: song.id) }
@@ -1098,6 +1112,7 @@ final class OnlinePlayer: ObservableObject {
         guard let r = await WebEngine.quality(label == nil ? "max" : "set", label: label ?? "") else { note("quality: the page is not there"); return }
         if current?.id == id { videoQualities = r.list }
         if r.list.isEmpty { note("quality: none found on the page"); return }
+        if videoIsPage { return }                                  // the page changes its own picture
         // the page changes its video address a moment after the choice: take the new one
         for _ in 0..<16 {
             guard current?.id == id, nativeWebId == id else { return }
@@ -1274,7 +1289,7 @@ final class OnlinePlayer: ObservableObject {
         WebEngine.stopPlayer()
         guardTask?.cancel()
         startupUntil = .distantPast; trace = ""
-        hasVideo = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
+        hasVideo = false; videoIsPage = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
         webToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)

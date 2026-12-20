@@ -24,14 +24,12 @@ struct VideoWebWatch: Identifiable, Hashable {
     var id: String { site.id + "|" + song.id }
 }
 
-/// What the watch page knew about its player when "maximise" was pressed.
-struct VideoWebSnapshot {
-    var current: String
-    var sniffed: [String]
-    var resources: [String]
+/// The video address the page's player was using when "maximise" was pressed.
+struct VideoWebFs {
+    var src: String
+    var time: Double
     var page: String
     var title: String
-    var time: Double
 }
 
 // MARK: - the list page
@@ -57,7 +55,7 @@ struct VideoWebPage: View {
 
     var body: some View {
         if let w = watching {
-            VideoWatchScreen(site: w.site, song: w.song, onPlay: onPlay, toast: toast)
+            VideoWatchScreen(site: w.site, song: w.song, onPlay: onPlay, onBack: { watching = nil }, toast: toast)
         } else {
             list
         }
@@ -269,67 +267,45 @@ struct VideoWebPage: View {
 
 // MARK: - the watch page
 
-/// The site's own watch page (player with its gear button, description, comments, suggestions), in a column that fits the iPad.
-/// Its maximise button opens the app's own player.
+/// The site's own watch page (player with its gear button, description, comments, suggestions), using the whole screen so the site shows
+/// its wide layout. Its maximise button opens the app's own player; a swipe from the left edge goes back.
 struct VideoWatchScreen: View {
     let site: WebSite
     let song: OnlineSong
     let onPlay: ([PlayItem], Int) -> Void
+    let onBack: () -> Void
     let toast: (String) -> Void
     @State private var busy = false
 
     var body: some View {
-        GeometryReader { geo in
-            let w: CGFloat = min(geo.size.width - 24, 760)
-            ZStack {
-                VideoWebView(site: site,
-                             start: WebRef.parse(song.stream).url,
-                             onFullscreen: { openPlayer($0) },
-                             onBlocked: { toast("Blocked a link that leaves the website.") })
-                    .frame(width: w, height: max(geo.size.height - 16, 100))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .sketchBorder(47, 12)
-                if busy { ProgressView().padding(20).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12)) }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            VideoWebView(site: site,
+                         start: WebRef.parse(song.stream).url,
+                         onFullscreen: { openPlayer($0) },
+                         onBack: onBack,
+                         onBlocked: { toast("Blocked a link that leaves the website.") })
+            if busy { ProgressView().padding(20).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12)) }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func openPlayer(_ s: VideoWebSnapshot) {
+    private func openPlayer(_ fs: VideoWebFs) {
         guard !busy else { return }
+        guard let url = URL(string: fs.src), url.scheme == "https" || url.scheme == "http", let host = url.host,
+              SecureStream.allowed(fs.src), !AdFilter.blockedHost(host) else {
+            toast("This video can't be opened in the app's player.")
+            return
+        }
         busy = true
         Task { @MainActor in
             defer { busy = false }
-            guard let src = Self.pick(s), let url = URL(string: src) else {
-                toast("Couldn't find this video's address. Try another quality in the gear menu.")
-                return
-            }
-            let referer: String = s.page.isEmpty ? site.home : s.page
-            let headers = await WebEngine.audioHeaders(src: src, referer: referer)
-            let title: String = s.title.isEmpty ? song.title : s.title
-            var item = PlayItem(url: url, title: title, key: "net:web:" + String(Fnv.hash(src), radix: 16), bookmark: nil, scoped: false)
+            let referer: String = fs.page.isEmpty ? site.home : fs.page
+            let headers = await WebEngine.audioHeaders(src: fs.src, referer: referer)
+            let title: String = fs.title.isEmpty ? song.title : fs.title
+            var item = PlayItem(url: url, title: title, key: "net:web:" + String(Fnv.hash(fs.src), radix: 16), bookmark: nil, scoped: false)
             item.headers = headers
             onPlay([item], 0)
         }
-    }
-
-    /// The video address the page's player is using: its current source, else the last playlist / video file it asked for.
-    private static func pick(_ s: VideoWebSnapshot) -> String? {
-        func path(_ u: String) -> String {
-            let a: String = u.split(separator: "?").first.map(String.init) ?? u
-            return (a.split(separator: "#").first.map(String.init) ?? a).lowercased()
-        }
-        func ok(_ u: String) -> Bool {
-            guard !u.isEmpty, !u.hasPrefix("blob:"), let url = URL(string: u), let h = url.host,
-                  url.scheme == "https" || url.scheme == "http", SecureStream.allowed(u) else { return false }
-            return !AdFilter.blockedHost(h)
-        }
-        if ok(s.current) { return s.current }
-        let media: [String] = (s.sniffed + s.resources).filter { u in
-            let p = path(u)
-            return ok(u) && (p.hasSuffix(".m3u8") || p.hasSuffix(".mp4") || p.hasSuffix(".m4v") || p.hasSuffix(".mov"))
-        }
-        return media.last(where: { path($0).hasSuffix(".m3u8") }) ?? media.last
     }
 }
 
@@ -338,15 +314,20 @@ private final class VideoWebHandler: NSObject, WKScriptMessageHandler {
     weak var target: VideoWebView.Coord?
     init(_ t: VideoWebView.Coord) { target = t }
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-        Task { @MainActor [weak target] in target?.fullscreen() }
+        let body: Any = m.body
+        Task { @MainActor [weak target] in target?.gotFullscreen(body) }
     }
 }
 
 struct VideoWebView: UIViewRepresentable {
     let site: WebSite
     let start: String
-    let onFullscreen: (VideoWebSnapshot) -> Void
+    let onFullscreen: (VideoWebFs) -> Void
+    let onBack: () -> Void
     let onBlocked: () -> Void
+
+    /// The site is shown the way a desktop browser would see it: its wide layout (suggestions at the side) and its own comment buttons.
+    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
     func makeCoordinator() -> Coord { Coord(self) }
 
@@ -356,18 +337,24 @@ struct VideoWebView: UIViewRepresentable {
         cfg.allowsInlineMediaPlayback = true
         cfg.allowsAirPlayForMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.preferences.isElementFullscreenEnabled = true        // the page's own full screen, for players the app can't take over
+        cfg.defaultWebpagePreferences.preferredContentMode = .desktop
         let uc = WKUserContentController()
         uc.addUserScript(WKUserScript(source: VideoWebView.script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         uc.add(VideoWebHandler(context.coordinator), name: "puFs")
         cfg.userContentController = uc
 
         let web = WKWebView(frame: .zero, configuration: cfg)
-        web.customUserAgent = WebEngine.userAgent
+        web.customUserAgent = VideoWebView.desktopUA
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
-        web.allowsBackForwardNavigationGestures = true
+        web.allowsBackForwardNavigationGestures = false          // the edge swipe below does it, and closes the page when there is nothing to go back to
         web.isOpaque = false
         web.backgroundColor = .clear
+        let edge = UIScreenEdgePanGestureRecognizer(target: context.coordinator, action: #selector(Coord.edge(_:)))
+        edge.edges = .left
+        edge.delegate = context.coordinator
+        web.addGestureRecognizer(edge)
         context.coordinator.web = web
 
         let s = site, first = start
@@ -387,7 +374,7 @@ struct VideoWebView: UIViewRepresentable {
         v.configuration.userContentController.removeScriptMessageHandler(forName: "puFs")
     }
 
-    @MainActor final class Coord: NSObject, WKNavigationDelegate, WKUIDelegate {
+    @MainActor final class Coord: NSObject, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate {
         var parent: VideoWebView
         weak var web: WKWebView?
         init(_ p: VideoWebView) { parent = p }
@@ -397,25 +384,21 @@ struct VideoWebView: UIViewRepresentable {
             return a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a)
         }
 
-        /// The page's maximise button was pressed: gather what its player is using and hand it to the app's player.
-        func fullscreen() {
-            guard let web else { return }
-            let js = "JSON.stringify({cur:(function(){var v=document.querySelector('video');return v?(v.currentSrc||v.src||''):''})(),"
-                + "t:(function(){var v=document.querySelector('video');return v?v.currentTime:0})(),"
-                + "sn:window.__puVs||[],rs:(performance.getEntriesByType('resource')||[]).map(function(e){return e.name}).slice(-150)})"
-            let page: String = web.url?.absoluteString ?? ""
-            let title: String = web.title ?? ""
-            web.evaluateJavaScript(js) { [weak self] r, _ in
-                guard let str = r as? String, let d = str.data(using: .utf8),
-                      let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return }
-                let snap = VideoWebSnapshot(current: o["cur"] as? String ?? "",
-                                            sniffed: o["sn"] as? [String] ?? [],
-                                            resources: o["rs"] as? [String] ?? [],
-                                            page: page, title: title,
-                                            time: (o["t"] as? NSNumber)?.doubleValue ?? 0)
-                Task { @MainActor in self?.parent.onFullscreen(snap) }
-            }
+        /// The page's maximise button was pressed and its player uses an address the app can play.
+        func gotFullscreen(_ body: Any) {
+            guard let d = body as? [String: Any], let src = d["src"] as? String, !src.isEmpty else { return }
+            let fs = VideoWebFs(src: src, time: (d["t"] as? NSNumber)?.doubleValue ?? 0,
+                                page: web?.url?.absoluteString ?? "", title: web?.title ?? "")
+            parent.onFullscreen(fs)
         }
+
+        /// Swipe from the left edge: one page back inside the site, and when there is none, back to the list.
+        @objc func edge(_ g: UIScreenEdgePanGestureRecognizer) {
+            guard g.state == .ended, let web, g.translation(in: web).x > 60 else { return }
+            if web.canGoBack { web.goBack() } else { parent.onBack() }
+        }
+
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -441,7 +424,8 @@ struct VideoWebView: UIViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
     }
 
-    /// Makes the site's maximise buttons open the app's player, and notes the video addresses the page asks for (a blob: player hides its own).
+    /// The site's maximise button: when the page's player uses an address the app can play (a direct file, or an HLS playlist) the app's own
+    /// player takes over; when the page streams from memory (a blob: player) the page's own full screen is used instead.
     static let script: String = #"""
 ;(function () {
   if (window.__puVsInit) return; window.__puVsInit = 1;
@@ -449,7 +433,7 @@ struct VideoWebView: UIViewRepresentable {
   function note(u) {
     try {
       u = new URL(String(u), location.href).href;
-      if (/^https?:/i.test(u) && /\.(m3u8|mp4|m4v|mov)(\?|#|$)/i.test(u)) { found.push(u); if (found.length > 60) found.shift(); }
+      if (/^https?:/i.test(u) && /\.m3u8(\?|#|$)/i.test(u)) { found.push(u); if (found.length > 30) found.shift(); }
     } catch (e) {}
   }
   try {
@@ -458,6 +442,9 @@ struct VideoWebView: UIViewRepresentable {
     var of = window.fetch;
     if (of) window.fetch = function (i) { try { note(typeof i === 'string' ? i : (i && i.url) || ''); } catch (e) {} return of.apply(this, arguments); };
   } catch (e) {}
+  var E = Element.prototype, H = HTMLVideoElement.prototype;
+  var origRF = E.requestFullscreen || E.webkitRequestFullscreen || E.webkitRequestFullScreen;
+  var origEnter = H.webkitEnterFullscreen;
   function vid(x) {
     try {
       if (x && x.tagName === 'VIDEO') return x;
@@ -466,17 +453,28 @@ struct VideoWebView: UIViewRepresentable {
     return document.querySelector('video');
   }
   function go(x) {
-    var v = vid(x);
-    try { if (v) v.pause(); } catch (e) {}
-    try { window.webkit.messageHandlers.puFs.postMessage('fs'); } catch (e) {}
+    var v = vid(x), c = '';
+    try { c = v ? (v.currentSrc || v.src || '') : ''; } catch (e) {}
+    var hls = '';
+    for (var i = found.length - 1; i >= 0; i--) { if (/\.m3u8(\?|#|$)/i.test(found[i])) { hls = found[i]; break; } }
+    var direct = /^https?:/i.test(c) ? c : hls;
+    var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.puFs;
+    if (direct && h) {
+      var t = 0;
+      try { if (v) { t = v.currentTime; v.pause(); } } catch (e) {}
+      h.postMessage({ src: direct, t: t });
+      return Promise.resolve();
+    }
+    try {
+      if (origRF) return origRF.call(x || document.documentElement);
+      if (v && origEnter) { origEnter.call(v); return Promise.resolve(); }
+    } catch (e) {}
     return Promise.resolve();
   }
   try {
-    var E = Element.prototype;
     E.requestFullscreen = function () { return go(this); };
     E.webkitRequestFullscreen = E.requestFullscreen;
     E.webkitRequestFullScreen = E.requestFullscreen;
-    var H = HTMLVideoElement.prototype;
     H.webkitEnterFullscreen = function () { go(this); };
     H.webkitEnterFullScreen = H.webkitEnterFullscreen;
     try { Object.defineProperty(document, 'fullscreenEnabled', { get: function () { return true; } }); } catch (e) {}

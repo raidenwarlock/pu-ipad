@@ -194,6 +194,20 @@ enum WebEngine {
     private static var safeRules: WKContentRuleList?
     private static var adRules: WKContentRuleList?
 
+    /// The same safety and advert rules for another browser (the video websites' watch page).
+    static func ruleLists(ads: Bool) async -> [WKContentRuleList] {
+        if safeRules == nil {
+            safeRules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_safe_v2", encodedContentRuleList: ruleJSON(ads: false))
+        }
+        if adRules == nil {
+            adRules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_ads_v2", encodedContentRuleList: ruleJSON(ads: true))
+        }
+        var out: [WKContentRuleList] = []
+        if let safeRules { out.append(safeRules) }
+        if ads, let adRules { out.append(adRules) }
+        return out
+    }
+
     private static func refreshRules(_ s: Session) async {
         if safeRules == nil {
             safeRules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_safe_v2", encodedContentRuleList: ruleJSON(ads: false))
@@ -410,6 +424,35 @@ enum WebEngine {
                 s.run("__pu.startSuggest(\(WebText.quote(t)), \(cfg))"); started = true
             case "fail": return []
             case "idle": s.run("__pu.startSuggest(\(WebText.quote(t)), \(cfg))"); started = true
+            default: break
+            }
+        }
+        return []
+    }
+
+    /// The videos the site shows on its home page (suggested, from people you follow …), read with the hidden browser.
+    static func homeVideos(_ site: WebSite) async -> [OnlineSong] {
+        let start = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SecureStream.allowed(start) else { return [] }
+        searchGen += 1
+        searchBusy += 1; defer { searchBusy -= 1 }
+        let gen = searchGen
+        let s = searcher()
+        await WebAccount.restoreIfNeeded(site)
+        await refreshRules(s)
+        s.allowHost = site.host
+        _ = await s.load(start, timeout: 15)
+        let cfg = site.cfg()
+        let end = Date().addingTimeInterval(22)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if gen != searchGen || Task.isCancelled { return [] }
+            let st = await s.state()
+            switch st?["s"] as? String {
+            case nil, "nolib": s.inject()
+            case "idle": s.run("__pu.startExtract(\(cfg))")
+            case "done": return songs(site, "", nil, st?["items"] as? [[String: Any]])
+            case "fail": return []
             default: break
             }
         }

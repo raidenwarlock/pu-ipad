@@ -2244,6 +2244,7 @@ struct AddSourceSheet: View {
 struct WebSiteSheet: View {
     @Environment(\.dismiss) private var dismiss
     private let editing: WebSite?
+    private let video: Bool
     @State private var name: String
     @State private var home: String
     @State private var search: String
@@ -2255,8 +2256,10 @@ struct WebSiteSheet: View {
     @State private var link: String
     @State private var play: String
 
-    init(editing e: WebSite? = nil) {
+    init(editing e: WebSite? = nil, video: Bool = false) {
         editing = e
+        self.video = video
+        _word = State(initialValue: video ? "video" : "back in black")
         _name = State(initialValue: e?.name ?? "")
         _home = State(initialValue: e?.home ?? "https://")
         _search = State(initialValue: e?.searchUrl ?? "")
@@ -2268,7 +2271,7 @@ struct WebSiteSheet: View {
         _play = State(initialValue: e?.play ?? "")
         _more = State(initialValue: !(e?.item.isEmpty ?? true) || !(e?.title.isEmpty ?? true) || !(e?.link.isEmpty ?? true) || !(e?.play.isEmpty ?? true))
     }
-    @State private var word = "back in black"
+    @State private var word: String
     @State private var note: String?
     @State private var testing = false
 
@@ -2318,7 +2321,8 @@ struct WebSiteSheet: View {
                         Task { @MainActor in
                             let r = await WebEngine.search(s, w.isEmpty ? "a" : w)
                             testing = false
-                            note = r.isEmpty ? "No songs came back for “\(w)”.\n\nWhat the app saw:\n" + WebEngine.lastDiag : "Found \(r.count) songs, e.g. “\(r[0].title)”."
+                            let kind = video ? "videos" : "songs"
+                            note = r.isEmpty ? "No \(kind) came back for “\(w)”.\n\nWhat the app saw:\n" + WebEngine.lastDiag : "Found \(r.count) \(kind), e.g. “\(r[0].title)”."
                         }
                     }.disabled(!valid || testing)
                     if testing { ProgressView() }
@@ -2331,8 +2335,14 @@ struct WebSiteSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(editing == nil ? "Add" : "Save") {
-                        if let e = editing, e.id != site.id { OnlinePrefs.removeWebSite(e.id) }
-                        OnlinePrefs.addWebSite(site); dismiss()
+                        if video {
+                            if let e = editing, e.id != site.id { VideoWebPrefs.remove(e.id) }
+                            VideoWebPrefs.add(site)
+                        } else {
+                            if let e = editing, e.id != site.id { OnlinePrefs.removeWebSite(e.id) }
+                            OnlinePrefs.addWebSite(site)
+                        }
+                        dismiss()
                     }.disabled(!valid)
                 }
             }

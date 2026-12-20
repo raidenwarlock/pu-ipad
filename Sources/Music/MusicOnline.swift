@@ -781,6 +781,7 @@ final class OnlinePlayer: ObservableObject {
                 }
                 self.playing = s != .paused
                 self.loading = s == .waitingToPlayAtSpecifiedRate
+                if s == .playing { self.releaseAwake(); self.kickAhead() }
                 self.updateNowPlaying()
             }
         }
@@ -970,6 +971,18 @@ final class OnlinePlayer: ObservableObject {
         artwork = nil
         updateNowPlaying()
         loadArtwork(song)
+        // this song's address was found while the last one played: start it at once
+        if OnlinePrefs.webNative, !pageOnly.contains(song.id), let a = ahead, a.id == song.id, Date().timeIntervalSince(a.at) < 600 {
+            ahead = nil
+            webToken = UUID()
+            webMode = false
+            nativeWebId = song.id
+            nativeSrc = a.src
+            loading = true
+            note("app player (was ready)")
+            attach(song, a.url, headers: a.headers)
+            return
+        }
         let token = UUID()
         webToken = token
         let native = OnlinePrefs.webNative && !pageOnly.contains(song.id)
@@ -1002,6 +1015,7 @@ final class OnlinePlayer: ObservableObject {
                 if self.wantPlay { self.playing = true; WebEngine.command("play") } else { WebEngine.command("pause"); self.playing = false }
                 self.startWebTimer()
                 self.updateNowPlaying()
+                Task { @MainActor in try? await Task.sleep(nanoseconds: 6_000_000_000); self.releaseAwake() }
             } else {
                 self.note("page gave nothing: " + String(WebEngine.lastPlayDiag.prefix(80)))
                 if self.errorNote == nil { self.errorNote = "Couldn't play “\(song.title)” from \(song.source).\n\(WebEngine.lastPlayDiag)" }
@@ -1238,7 +1252,69 @@ final class OnlinePlayer: ObservableObject {
         if errorNote == nil { errorNote = "Couldn't play “\(song.title)”. The link may be down or not an audio stream." }
     }
 
+    // MARK: the next song, found while this one plays
+
+    private struct Ahead { let id: String; let url: URL; let src: String; let headers: [String: String]; let at: Date }
+    private var ahead: Ahead?
+    private var aheadTask: Task<Void, Never>?
+    private var kickTask: Task<Void, Never>?
+
+    /// A few seconds after a song starts, find the audio address of the next website song with the hidden page, so that the next
+    /// song starts at once when this one ends (or when you press next), even with the screen off.
+    private func kickAhead() {
+        guard !webMode, let cur = current, nativeWebId == cur.id else { return }
+        kickTask?.cancel()
+        kickTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if Task.isCancelled { return }
+            self.prefetchNext()
+        }
+    }
+
+    private func prefetchNext() {
+        guard OnlinePrefs.webNative, !webMode, active, wantPlay, let cur = current, nativeWebId == cur.id, preparedFor != cur.id else { return }
+        let ni = index + 1 < queue.count ? index + 1 : (repeatMode == 1 && !queue.isEmpty ? 0 : -1)
+        guard ni >= 0, queue.indices.contains(ni), ni != index else { return }
+        let song = queue[ni]
+        guard WebEngine.isWebSong(song), !pageOnly.contains(song.id) else { return }
+        if let a = ahead, a.id == song.id, Date().timeIntervalSince(a.at) < 480 { return }
+        aheadTask?.cancel()
+        let curId = cur.id
+        aheadTask = Task { @MainActor in
+            guard let played = await WebEngine.play(song, native: true), !Task.isCancelled, self.current?.id == curId else { return }
+            var found = played.src
+            if found.isEmpty, let sn = await WebEngine.sniffedMedia() { found = sn }
+            guard !found.isEmpty, SecureStream.allowed(found), let u = URL(string: found), !Task.isCancelled, self.current?.id == curId else {
+                if self.current?.id == curId, self.preparedFor != curId { WebEngine.stopPlayer() }
+                return
+            }
+            let headers = await WebEngine.audioHeaders(src: found, referer: WebRef.parse(song.stream).url)
+            guard !Task.isCancelled, self.current?.id == curId else { return }
+            if self.preparedFor != curId { WebEngine.stopPlayer() }       // the page did its job: only the address is kept
+            self.ahead = Ahead(id: song.id, url: u, src: found, headers: headers, at: Date())
+            self.note("next song ready")
+        }
+    }
+
+    /// When a song ends nothing is playing for a few seconds while the next one is found, and iOS may freeze the app in the background
+    /// right then (so the next song never starts). Ask iOS for time to finish the hand-over; let go as soon as the next song plays.
+    private var nextBg = UIBackgroundTaskIdentifier.invalid
+    private func holdAwake() {
+        guard nextBg == .invalid else { return }
+        nextBg = UIApplication.shared.beginBackgroundTask(withName: "pu.nextsong") { [weak self] in self?.releaseAwake() }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 40_000_000_000)
+            self.releaseAwake()
+        }
+    }
+    private func releaseAwake() {
+        guard nextBg != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(nextBg)
+        nextBg = .invalid
+    }
+
     private func ended() {
+        if index + 1 < queue.count || repeatMode == 1 { holdAwake(); activateSession(); note("song ended, starting the next") }
         if repeatMode == 2 {
             if webMode { endedHandled = false; WebEngine.command("seek", 0); WebEngine.command("play") }
             else { player.seek(to: .zero); player.play() }

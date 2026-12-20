@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum MusicScreen: Hashable {
-    case main, now, queue, search, eq, settings
+    case main, now, queue, search, eq, settings, onlineSources
     case detail(kind: Int, key: String)     // kind 0 artist, 1 folder, 2 playlist, 3 online playlist
 }
 
@@ -98,6 +98,7 @@ struct MusicRootView: View {
                 case .search: SearchScreen(songs: songs)
                 case .eq: EqualizerScreen()
                 case .settings: SettingsScreen(songs: songs)
+                case .onlineSources: OnlineSourcesPage()
                 case .detail(let kind, let key):
                     if kind == 3 { OnlineDetailScreen(name: key) }
                     else if kind == 4 { MixedDetailScreen(name: key, songs: songs) }

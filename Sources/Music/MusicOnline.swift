@@ -2091,16 +2091,115 @@ struct AddToOnlinePlaylistSheet: View {
 }
 
 /// Settings → Online sources: extra places to search for songs.
-struct OnlineSourcesSheet: View {
+/// Settings → Online sources: one page. The built-in places, your own sources and your websites sit on it; adding a source or a website opens its own tray.
+struct OnlineSourcesPage: View {
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
+    @State private var rev = 0
+    @State private var addSource = false
+    @State private var addSite = false
+    @State private var editSite: WebSite?
+    @State private var loginSite: WebSite?
+
+    private func card<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.06)))
+    }
+    private func note(_ t: String) -> some View { Text(t).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)) }
+
+    var body: some View {
+        let _ = rev
+        return VStack(spacing: 0) {
+            MusicTopBar("Online sources")
+            ScrollView {
+                VStack(spacing: 12) {
+                    card("BUILT-IN SOURCES") {
+                        note("Switch the places the Online tab searches on or off.")
+                        ForEach(OnlinePrefs.presets, id: \.id) { p in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Toggle(p.name, isOn: Binding(get: { OnlinePrefs.enabled(p.id) }, set: { OnlinePrefs.set(p.id, $0); rev += 1 })).tint(st.accentColor)
+                                note(p.note)
+                                if p.id == "jamendo" {
+                                    TextField("Jamendo client ID", text: Binding(get: { OnlinePrefs.jamendoId }, set: { OnlinePrefs.jamendoId = $0; rev += 1 }))
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled().font(.footnote)
+                                        .padding(8).background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.08)))
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    card("YOUR SOURCES") {
+                        if st.onlineSources.isEmpty { note("None yet.") }
+                        ForEach(st.onlineSources, id: \.self) { src in
+                            HStack {
+                                Text(src).font(.system(size: 13)).lineLimit(2)
+                                Spacer()
+                                Button { st.onlineSources.removeAll { $0 == src } } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
+                            }
+                        }
+                        Button { addSource = true } label: { Label("Add a source", systemImage: "plus.circle") }.foregroundStyle(st.accentColor)
+                    }
+
+                    card("YOUR WEBSITES") {
+                        note("A website is opened in a hidden browser: the app searches it, lists what it finds in the Online tab and plays songs from it.")
+                        ForEach(OnlinePrefs.webSites) { w in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .top) {
+                                    Button { editSite = w } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(w.name)
+                                            Text(w.home).font(.caption).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                                            if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1) }
+                                        }
+                                    }.buttonStyle(.plain)
+                                    Spacer()
+                                    Button { OnlinePrefs.removeWebSite(w.id); rev += 1 } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
+                                }
+                                WebLoginRow(site: w) { loginSite = w }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        Button { addSite = true } label: { Label("Add a website", systemImage: "plus.circle") }.foregroundStyle(st.accentColor)
+                        Divider().overlay(Color.white.opacity(0.1))
+                        Toggle("Play with the app's own player", isOn: Binding(get: { OnlinePrefs.webNative }, set: { OnlinePrefs.webNative = $0; rev += 1 })).tint(st.accentColor)
+                        note("On: the app reads the audio address from your page and plays it itself, so it keeps going with the screen off and the lock screen controls work like for any song (and a song can be saved on this iPad). If it cannot play an address, your page plays the song instead. Off: your page always plays the song.")
+                    }
+
+                    card("PROTECTION") {
+                        Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 })).tint(st.accentColor)
+                        note("HTTPS links only, nothing that points into your own network, no cookies or cache, a size limit on search answers, and each song's link is checked (where it really goes, and that it is audio) before it plays.")
+                    }
+
+                    card("FILTERS") {
+                        Toggle("Block ads", isOn: Binding(get: { OnlinePrefs.adBlock }, set: { OnlinePrefs.adBlock = $0; rev += 1 })).tint(st.accentColor)
+                        note("Hides advert and sponsored clips and anything served from an ad network. On your websites it also mutes and skips adverts that the page's player plays before, in the middle of, or after a song, and the hidden browser refuses ad requests itself.")
+                    }
+                }
+                .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 100)
+                .foregroundStyle(.white)
+            }
+            MiniPlayer()
+        }
+        .sheet(isPresented: $addSource, onDismiss: { rev += 1 }) { AddSourceSheet() }
+        .sheet(isPresented: $addSite, onDismiss: { rev += 1 }) { WebSiteSheet() }
+        .sheet(item: $editSite, onDismiss: { rev += 1 }) { WebSiteSheet(editing: $0) }
+        .sheet(item: $loginSite, onDismiss: { rev += 1 }) { WebLoginSheet(site: $0) }
+    }
+}
+
+/// Add a source: a link to search with, tested before it is added.
+struct AddSourceSheet: View {
     @EnvironmentObject var st: MusicSettings
     @Environment(\.dismiss) private var dismiss
     @State private var url = ""
     @State private var testNote: String?
     @State private var testing = false
-    @State private var rev = 0
-    @State private var addSite = false
-    @State private var editSite: WebSite?
-    @State private var loginSite: WebSite?
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var valid: Bool { trimmed.lowercased().hasPrefix("https://") }
@@ -2108,78 +2207,25 @@ struct OnlineSourcesSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Text("Switch the built-in places on or off, or add your own below.\n\nA link with {q} in it, like https://example.com/search?q={q}, is asked for JSON and the tracks in the answer are played. A link without {q} is treated as an Audius-compatible server.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Section("Built in") {
-                    ForEach(OnlinePrefs.presets, id: \.id) { p in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle(p.name, isOn: Binding(get: { OnlinePrefs.enabled(p.id) }, set: { OnlinePrefs.set(p.id, $0); rev += 1 }))
-                            Text(p.note).font(.caption).foregroundStyle(.secondary)
-                            if p.id == "jamendo" {
-                                TextField("Jamendo client ID", text: Binding(get: { OnlinePrefs.jamendoId }, set: { OnlinePrefs.jamendoId = $0; rev += 1 }))
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled().font(.footnote)
-                            }
-                        }
-                    }
-                }
-                Section("Protection") {
-                    Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 }))
-                    Text("HTTPS links only, nothing that points into your own network, no cookies or cache, a size limit on search answers, and each song's link is checked (where it really goes, and that it is audio) before it plays.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Filters") {
-                    Toggle("Block ads in results", isOn: Binding(get: { OnlinePrefs.adBlock }, set: { OnlinePrefs.adBlock = $0; rev += 1 }))
-                    Text("Hides advert and sponsored clips and anything served from an ad network. On your websites it also mutes and skips adverts that the page's player plays before, in the middle of, or after a song, and the hidden browser refuses ad requests itself.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Your websites") {
-                    Text("A website is opened in a hidden browser: the app searches it, lists what it finds here and plays songs through the site's own player.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    ForEach(OnlinePrefs.webSites) { w in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button { editSite = w } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(w.name).foregroundStyle(.primary)
-                                    Text(w.home).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            WebLoginRow(site: w) { loginSite = w }
-                        }
-                    }
-                    .onDelete { idx in
-                        let l = OnlinePrefs.webSites
-                        for i in idx where l.indices.contains(i) { OnlinePrefs.removeWebSite(l[i].id) }
-                        rev += 1
-                    }
-                    Button("+ Add a website") { addSite = true }
-                    Toggle("Play with the app's own player", isOn: Binding(get: { OnlinePrefs.webNative }, set: { OnlinePrefs.webNative = $0; rev += 1 }))
-                    Text("On: the app reads the audio address from your page and plays it itself, so it keeps going with the screen off and the lock screen controls work like for any song. If it cannot play an address, your page plays the song instead. Off: your page always plays the song (kept alive in the background by the browser).")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Your sources") {
-                    if st.onlineSources.isEmpty { Text("None yet.").foregroundStyle(.secondary) }
-                    ForEach(st.onlineSources, id: \.self) { s in Text(s).font(.footnote) }
-                        .onDelete { st.onlineSources.remove(atOffsets: $0) }
-                }
-                Section("Add a source") {
+                Section {
+                    Text("A link with {q} in it, like https://example.com/search?q={q}, is asked for JSON and the tracks in the answer are played. A link without {q} is treated as an Audius-compatible server.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     TextField("https://…?q={q}", text: $url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    HStack {
-                        Button("Test") { test() }.disabled(!valid || testing)
-                        Spacer()
-                        Button("Add") { st.addOnlineSource(trimmed); url = ""; testNote = nil }.disabled(!valid)
-                    }.buttonStyle(.borderless)
+                        .onChange(of: url) { _, _ in testNote = nil }
+                }
+                Section {
+                    Button(testing ? "Testing…" : "Test") { test() }.disabled(!valid || testing)
                     if testing { ProgressView() }
                     if let testNote { Text(testNote).font(.footnote).foregroundStyle(.secondary) }
                 }
             }
-            .navigationTitle("Online sources").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() } }
-            .sheet(isPresented: $addSite, onDismiss: { rev += 1 }) { WebSiteSheet() }
-            .sheet(item: $editSite, onDismiss: { rev += 1 }) { WebSiteSheet(editing: $0) }
-            .sheet(item: $loginSite, onDismiss: { rev += 1 }) { WebLoginSheet(site: $0) }
+            .navigationTitle("Add a source").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Add") { st.addOnlineSource(trimmed); dismiss() }.disabled(!valid) }
+            }
         }
+        .presentationDetents([.medium, .large])
     }
 
     private func test() {

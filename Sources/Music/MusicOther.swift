@@ -191,7 +191,7 @@ struct SettingsScreen: View {
     @State private var pickFolder = false
     @State private var newSource = ""
 
-    enum SettingSheet: String, Identifiable { case folders, about, lyrics, online; var id: String { rawValue } }
+    enum SettingSheet: String, Identifiable { case folders, about, lyrics; var id: String { rawValue } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -229,7 +229,7 @@ struct SettingsScreen: View {
                         }.labelsHidden()
                     }
                     tap("Lyrics sources") { sheet = .lyrics }
-                    tap("Online sources") { sheet = .online }
+                    tap("Online sources") { ui.push(.onlineSources) }
                     section("Covers")
                     row("Use my photos for songs without art") { Toggle("", isOn: $st.useInfinityPhotos).labelsHidden() }
                     if st.useInfinityPhotos {
@@ -265,7 +265,6 @@ struct SettingsScreen: View {
             case .folders: FoldersSheet()
             case .about: AboutSheet()
             case .lyrics: LyricSourcesSheet()
-            case .online: OnlineSourcesSheet()
             }
         }
         .fileImporter(isPresented: $pickFolder, allowedContentTypes: [.folder]) { r in
@@ -368,7 +367,7 @@ struct AboutSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text("A music player for the songs in this app's Music folder: queue, playlists, sleep timer, a 5-band equalizer, bass boost and 3D, synced lyrics, the turntable Now playing card and the ∞ gallery.\n\nOpen the Files app › On My iPad › probably useless › Music to add songs, or tap Add music.")
+                Text("A music player for the songs in this app's Music folder and any folders you add: queue, playlists (offline, online and mixed), hold a song to pick several, sleep timer, a 5-band equalizer, bass boost and 3D, synced lyrics, the turntable Now playing card, the ∞ gallery and your own photos as covers.\n\nThe Online tab searches free music sources and your own websites at once, with suggestions as you type, mixes, a video panel for songs that have a picture, ad blocking and secure streaming. The download button saves a song on this iPad, and a song whose link breaks is found again automatically. Manage the places it searches under Settings › Online sources, and choose Online as the start screen.\n\nOpen the Files app › On My iPad › probably useless › Music to add songs, or tap Add music.")
                     .padding(20)
             }
             .navigationTitle("About").navigationBarTitleDisplayMode(.inline)

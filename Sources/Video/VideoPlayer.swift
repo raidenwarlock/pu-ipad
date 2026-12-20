@@ -471,7 +471,13 @@ final class PlayerModel: ObservableObject {
             return
         }
 
-        let pItem = AVPlayerItem(url: url)
+        let pItem: AVPlayerItem
+        if !item.headers.isEmpty && !url.isFileURL {
+            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": item.headers])
+            pItem = AVPlayerItem(asset: asset)
+        } else {
+            pItem = AVPlayerItem(url: url)
+        }
         pItem.preferredPeakBitRate = 0                  // never cap the quality
         pItem.preferredMaximumResolution = .zero
         if !url.isFileURL {

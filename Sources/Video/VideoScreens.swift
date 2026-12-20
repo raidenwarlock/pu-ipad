@@ -72,6 +72,9 @@ struct VideoRootView: View {
     @State private var showAll = false
     @State private var inPlaylists = false
     @State private var inNetwork = false
+    @State private var inWeb = false
+    @State private var webWatch: VideoWebWatch?
+    private var inSub: Bool { inNetwork || inWeb }
     @State private var netOpen: NetStream? = nil
     @State private var playlist: String? = nil
     @State private var playlists: [(name: String, ids: [String])] = []
@@ -114,10 +117,11 @@ struct VideoRootView: View {
     nonisolated static func folderName(_ path: String) -> String { path.isEmpty ? "Internal memory" : (path as NSString).lastPathComponent }
 
     private var receiptVisible: Bool {
-        store.loaded && !videos.isEmpty && folder == nil && !showAll && !inPlaylists && !inNetwork && !history.isEmpty && !receiptTorn
+        store.loaded && !videos.isEmpty && folder == nil && !showAll && !inPlaylists && !inSub && !history.isEmpty && !receiptTorn
     }
 
     private var title: String {
+        if inWeb { return webWatch?.song.title ?? "Websites" }
         if inNetwork { return netOpen?.name ?? "Network" }
         if showAll { return "Local History" }
         if let p = playlist { return p }
@@ -126,6 +130,7 @@ struct VideoRootView: View {
         return "Videos"
     }
     private var subtitle: String {
+        if inWeb { return webWatch?.site.name ?? "Your video websites" }
         if inNetwork { return netOpen.map { plural($0.count, "channel") } ?? plural(NetStore.load().count, "saved stream") }
         if !store.loaded { return "" }
         if showAll { return plural(history.count, "video") }
@@ -134,7 +139,7 @@ struct VideoRootView: View {
         if folder != nil { return plural(shown.count, "video") }
         return plural(videos.count, "video") + " · " + plural(folders.count, "folder")
     }
-    private var showGridToggle: Bool { !inNetwork && store.loaded && !videos.isEmpty && !(inPlaylists && playlist == nil) }
+    private var showGridToggle: Bool { !inSub && store.loaded && !videos.isEmpty && !(inPlaylists && playlist == nil) }
 
     // MARK: body
 
@@ -209,17 +214,18 @@ struct VideoRootView: View {
                     LayoutGlyph(showGridIcon: !grid, tint: VP.ink)
                 }
             }
-            if !showAll && !inNetwork {
+            if !showAll && !inSub {
                 pill("Add", seed: 12) { adding = true }.padding(.leading, 8)
             }
-            if !inNetwork {
+            if !inSub {
                 pill(showAll ? "Clear" : "Open", seed: 11) {
                     if showAll { VideoHistory.clear(); rawHistory = []; showAll = false } else { opening = true }
                 }
                 .padding(.leading, 8)
             }
-            if !showAll && !inNetwork {
+            if !showAll && !inSub {
                 pill("Stream", seed: 13) { inNetwork = true }.padding(.leading, 8)
+                pill("Websites", seed: 14) { inWeb = true }.padding(.leading, 8)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -279,7 +285,11 @@ struct VideoRootView: View {
 
     @ViewBuilder private func page(width: CGFloat) -> some View {
         let cols = max(2, Int(width / 250))
-        if inNetwork {
+        if inWeb {
+            VideoWebPage(watching: $webWatch,
+                         onPlay: { items, i in request = PlayRequest(items: items, start: i) },
+                         toast: { show($0) })
+        } else if inNetwork {
             NetworkPage(open: $netOpen,
                         onPlay: { items, i in request = PlayRequest(items: items, start: i) },
                         toast: { show($0) })
@@ -398,7 +408,7 @@ struct VideoRootView: View {
         VStack {
             Spacer()
             HStack {
-                if store.loaded && !videos.isEmpty && !inNetwork, let last = history.first {
+                if store.loaded && !videos.isEmpty && !inSub, let last = history.first {
                     Button { playHistory(last) } label: {
                         Image(systemName: "play.fill").font(.system(size: 24)).foregroundStyle(VP.ink)
                             .frame(width: 56, height: 56)
@@ -458,7 +468,8 @@ struct VideoRootView: View {
     // MARK: actions
 
     private func goBack() {
-        if inNetwork { if netOpen != nil { netOpen = nil } else { inNetwork = false } }
+        if inWeb { if webWatch != nil { webWatch = nil } else { inWeb = false } }
+        else if inNetwork { if netOpen != nil { netOpen = nil } else { inNetwork = false } }
         else if showAll { showAll = false }
         else if playlist != nil { playlist = nil }
         else if inPlaylists { inPlaylists = false }

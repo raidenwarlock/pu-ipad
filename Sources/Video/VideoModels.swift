@@ -188,6 +188,7 @@ struct PlayItem: Identifiable, Hashable {
     let key: String              // history / resume key: "lib:<path>" for the library, "ext:<hash>" for an opened file
     let bookmark: Data?          // how to open an outside file again later
     let scoped: Bool             // needs security-scoped access while it plays
+    var headers: [String: String] = [:]   // extra request headers (a website video's referrer and cookies)
 
     init(video v: Video) {
         url = v.url; title = v.displayTitle; key = "lib:" + v.rel; bookmark = nil; scoped = false

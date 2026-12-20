@@ -392,6 +392,33 @@ enum OnlineSearch {
         return best?.1
     }
 
+    /// A saved song's link stopped working: look for the same song (same title, same artist, not a clip) in all the places.
+    static func refind(_ song: OnlineSong, custom: [String], avoid: Set<String>) async -> OnlineSong? {
+        let sources = OnlineSource.all(custom).filter { $0.kind != .itunes }            // iTunes only has 30 second clips
+        if sources.isEmpty { return nil }
+        let q = "\(song.title) \(song.artist)".trimmingCharacters(in: .whitespaces)
+        let wantTitle = tokens(song.title), wantArtist = tokens(song.artist)
+        var found: [OnlineSong] = []
+        await withTaskGroup(of: [OnlineSong].self) { g in
+            for s in sources { g.addTask { await OnlineSearch.searchAny(s, q) } }
+            for await r in g { found += r }
+        }
+        var best: (Double, OnlineSong)? = nil
+        for r in found where !r.isPreview && !AdFilter.isAd(r) && r.id != song.id && !avoid.contains(r.id) && SecureStream.allowed(r.stream) {
+            if r.duration > 0 && r.duration < 60 { continue }
+            if song.duration > 0, r.duration > 0, abs(r.duration - song.duration) / song.duration > 0.3 { continue }      // another cut of the song
+            if variant(r.title) != variant(song.title) { continue }                                                     // live, remix, …
+            let ts = similarity(tokens(r.title), wantTitle)
+            if ts < 0.6 { continue }
+            let ta = tokens(r.artist)
+            let asim = similarity(ta, wantArtist)
+            if !wantArtist.isEmpty, !ta.isEmpty, asim < 0.3, !ta.isSubset(of: wantArtist), !wantArtist.isSubset(of: ta) { continue }
+            let score = ts + 0.3 * asim + quality(r) / 100_000
+            if best == nil || score > best!.0 { best = (score, r) }
+        }
+        return best?.1
+    }
+
     /// Like `search`, but also knows websites (those need the hidden browser).
     static func searchAny(_ s: OnlineSource, _ q: String) async -> [OnlineSong] {
         guard s.kind == .web else { return await search(s, q) }
@@ -910,6 +937,18 @@ final class OnlinePlayer: ObservableObject {
         startupUntil = .distantPast; startupResumes = 0
         hasVideo = false; videoIsPage = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
         if failures == 0 { trace = "" }
+        // saved on this iPad: play that file, no link and no internet needed
+        if !song.id.hasPrefix("local:"), let f = OnlineDownloads.shared.url(for: song.id) {
+            leaveWeb()
+            webToken = UUID(); preflight = UUID(); nativeWebId = nil
+            local?.pause()
+            active = true
+            loading = false
+            activateSession()
+            note("playing the saved copy")
+            attach(song, f)
+            return
+        }
         if WebEngine.isWebSong(song) { startupUntil = Date().addingTimeInterval(40); startWeb(i, song); return }
         leaveWeb()
         webToken = UUID()
@@ -1240,8 +1279,55 @@ final class OnlinePlayer: ObservableObject {
         loadArtwork(song)
     }
 
+    /// Songs whose link broke and were already looked for again (so it never goes round in circles).
+    private var refound = Set<String>()
+
     private func fail(_ song: OnlineSong) {
         startupUntil = .distantPast
+        // a saved link stopped working: find the same song somewhere else and use that from now on
+        if !song.id.hasPrefix("local:"), !OnlineDownloads.shared.has(song.id), queue.indices.contains(index), queue[index].id == song.id, refound.insert(song.id).inserted {
+            let i = index, custom = settings?.onlineSources ?? [], avoid = refound
+            leaveWeb()
+            player.pause()
+            loading = true; playing = false
+            note("link broke, looking for the same song")
+            Task { @MainActor in
+                let other = await OnlineSearch.refind(song, custom: custom, avoid: avoid)
+                guard self.queue.indices.contains(i), self.queue[i].id == song.id, self.index == i else { return }
+                if let other {
+                    self.queue[i] = other
+                    self.swapSaved(song, other)
+                    self.errorNote = nil
+                    self.note("found another copy on \(other.source)")
+                    self.load(i)
+                } else {
+                    self.note("no other copy found")
+                    self.failNext(song)
+                }
+            }
+            return
+        }
+        failNext(song)
+    }
+
+    /// The same song everywhere it is saved (playlists, recently played, mixed playlists) now points at the copy that works.
+    private func swapSaved(_ old: OnlineSong, _ new: OnlineSong) {
+        func fix(_ l: [OnlineSong]) -> [OnlineSong] {
+            var seen = Set<String>()
+            return l.map { $0.id == old.id ? new : $0 }.filter { seen.insert($0.id).inserted }
+        }
+        if let s = settings {
+            for (n, l) in s.onlinePlaylists where l.contains(where: { $0.id == old.id }) { s.onlinePlaylists[n] = fix(l) }
+            if s.onlineRecent.contains(where: { $0.id == old.id }) { s.onlineRecent = fix(s.onlineRecent) }
+        }
+        let m = MixedStore.shared
+        for (n, l) in m.lists where l.contains(where: { $0.online?.id == old.id }) {
+            var seen = Set<String>()
+            m.lists[n] = l.map { $0.online?.id == old.id ? MixedItem(online: new) : $0 }.filter { seen.insert($0.id).inserted }
+        }
+    }
+
+    private func failNext(_ song: OnlineSong) {
         failures += 1
         if failures < min(queue.count, 4), index + 1 < queue.count { load(index + 1); return }
         failures = 0
@@ -1250,6 +1336,25 @@ final class OnlinePlayer: ObservableObject {
         loading = false
         playing = false
         if errorNote == nil { errorNote = "Couldn't play “\(song.title)”. The link may be down or not an audio stream." }
+    }
+
+    // MARK: saving a song on this iPad
+
+    func downloadCurrent() {
+        guard let song = current, !song.id.hasPrefix("local:") else { return }
+        let dl = OnlineDownloads.shared
+        if dl.has(song.id) || dl.progress[song.id] != nil { return }
+        guard !webMode, let src = (player.currentItem?.asset as? AVURLAsset)?.url, !src.isFileURL else {
+            errorNote = "This song plays inside the website's own page, so it can't be saved. Turn on “Play with the app's own player” for the website and play it again."
+            return
+        }
+        let native = nativeWebId == song.id
+        Task { @MainActor in
+            var headers: [String: String]? = nil
+            if native { headers = await WebEngine.audioHeaders(src: src.absoluteString, referer: WebRef.parse(song.stream).url) }
+            if let why = await dl.download(song, from: src, headers: headers) { self.errorNote = why }
+            else { self.note("saved on this iPad") }
+        }
     }
 
     // MARK: the next song, found while this one plays
@@ -1276,7 +1381,7 @@ final class OnlinePlayer: ObservableObject {
         let ni = index + 1 < queue.count ? index + 1 : (repeatMode == 1 && !queue.isEmpty ? 0 : -1)
         guard ni >= 0, queue.indices.contains(ni), ni != index else { return }
         let song = queue[ni]
-        guard WebEngine.isWebSong(song), !pageOnly.contains(song.id) else { return }
+        guard WebEngine.isWebSong(song), !pageOnly.contains(song.id), !OnlineDownloads.shared.has(song.id) else { return }
         if let a = ahead, a.id == song.id, Date().timeIntervalSince(a.at) < 480 { return }
         aheadTask?.cancel()
         let curId = cur.id
@@ -1510,6 +1615,7 @@ struct MorePage: View {
     @State private var mixesLoading = false
     @State private var suggestions: [String] = []
     @State private var suggestTask: Task<Void, Never>?
+    @ObservedObject private var saved = OnlineDownloads.shared
     @FocusState private var focused: Bool
     // read here so the chips follow the switches in Settings → Online sources
     @AppStorage("music_preset_audius") private var pAudius = true
@@ -1554,6 +1660,7 @@ struct MorePage: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if !searching && (!mixes.isEmpty || mixesLoading) { mixesStrip }
                     if !searching && !st.onlineRecent.isEmpty { recent }
+                    if !searching && !saved.entries.isEmpty { savedShelf }
                     if loading && results.isEmpty {
                         HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(24)
                     } else if !results.isEmpty || !collections.isEmpty {
@@ -1713,6 +1820,39 @@ struct MorePage: View {
             }
         }
         .padding(.bottom, 14)
+    }
+
+    /// Songs saved on this iPad (they play without the internet).
+    private var savedShelf: some View {
+        let list = saved.songs
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("SAVED ON THIS IPAD · \(OnlineDownloads.sizeText(saved.totalBytes))").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+                Spacer()
+                Button("Remove all") { saved.removeAll() }.font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
+            }.padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, s in
+                        VStack(alignment: .leading, spacing: 4) {
+                            OnlineThumb(url: s.artwork, size: 112, corner: 12)
+                            Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : .white).lineLimit(1)
+                            Text(OnlineDownloads.sizeText(saved.bytes(s.id))).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                        }
+                        .frame(width: 112)
+                        .contentShape(Rectangle())
+                        .onTapGesture { online.play(list, start: i) }
+                        .contextMenu {
+                            Button("Add to playlist") { ui.addToOnline = s }
+                            Button("Remove from this iPad", role: .destructive) { saved.remove(s.id) }
+                        }
+                    }
+                }.padding(.horizontal, 16)
+            }
+        }
+        .padding(.vertical, 12)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.05)))
+        .padding(.horizontal, 12).padding(.bottom, 14)
     }
 
     private var recent: some View {

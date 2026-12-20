@@ -381,6 +381,8 @@ struct OnlineNowPlayingView: View {
                                 .frame(width: 44, height: 44)
                                 .background(Circle().fill(showLyrics ? st.accentColor : Color.black.opacity(0.55)))
                         }
+                        // save the song on this iPad (a song already from this iPad has nothing to save)
+                        if !s.id.hasPrefix("local:") { DownloadButton(song: s) }
                         // only for a song that really has a picture
                         if online.hasVideo && !showLyrics {
                             Button { withAnimation(.easeInOut(duration: 0.2)) { showVideo = true; showLyrics = false } } label: {

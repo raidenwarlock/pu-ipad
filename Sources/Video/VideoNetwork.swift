@@ -376,7 +376,8 @@ struct NetworkPage: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     addCard
-                    protectionCard
+                    Text("Secure streaming and the ad filter are in Settings (the gear at the top).")
+                        .font(VP.mono(11)).foregroundStyle(VP.pageSub.opacity(0.85)).padding(.horizontal, 24).padding(.top, 12)
                     if m.streams.isEmpty {
                         Text("Nothing saved yet. Paste a stream link (HLS .m3u8, MP4 …) or an M3U playlist above. Saved streams stay in this list.")
                             .font(VP.mono(13)).foregroundStyle(VP.pageSub).padding(24)

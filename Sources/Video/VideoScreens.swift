@@ -73,6 +73,7 @@ struct VideoRootView: View {
     @State private var inPlaylists = false
     @State private var inNetwork = false
     @State private var inWeb = false
+    @State private var settingsOpen = false
     @State private var webWatch: VideoWebWatch?
     private var inSub: Bool { inNetwork || inWeb }
     @State private var netOpen: NetStream? = nil
@@ -159,6 +160,7 @@ struct VideoRootView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .sheet(isPresented: $settingsOpen) { VideoSettingsView() }
             // a second .fileImporter on the same view would silently replace the first, so this one sits one level down
             .fileImporter(isPresented: $adding, allowedContentTypes: videoPickerTypes + [.folder], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r {
@@ -227,6 +229,10 @@ struct VideoRootView: View {
                 pill("Stream", seed: 13) { inNetwork = true }.padding(.leading, 8)
                 pill("Websites", seed: 14) { inWeb = true }.padding(.leading, 8)
             }
+            RoundIconBtn(action: { settingsOpen = true }) {
+                Image(systemName: "gearshape").font(.system(size: 17, weight: .semibold)).foregroundStyle(VP.ink)
+            }
+            .padding(.leading, 8)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }

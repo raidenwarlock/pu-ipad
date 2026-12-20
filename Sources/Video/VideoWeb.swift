@@ -32,6 +32,33 @@ struct VideoWebFs {
     var title: String
 }
 
+// MARK: - ad blocker for the websites
+
+/// Request blocking for the watch page: ad networks, and the ad calls video players make to their own site.
+@MainActor enum VideoAdRules {
+    private static var cached: WKContentRuleList?
+
+    static func list() async -> WKContentRuleList? {
+        if let cached { return cached }
+        func esc(_ s: String) -> String { s.replacingOccurrences(of: ".", with: "\\.").replacingOccurrences(of: "-", with: "\\-") }
+        func rule(_ filter: String, thirdParty: Bool) -> [String: Any] {
+            var t: [String: Any] = ["url-filter": filter, "url-filter-is-case-sensitive": false,
+                                    "resource-type": ["image", "style-sheet", "script", "font", "raw", "svg-document", "media", "popup"]]
+            if thirdParty { t["load-type"] = ["third-party"] }
+            return ["trigger": t, "action": ["type": "block"]]
+        }
+        var r: [[String: Any]] = []
+        for h in AdFilter.networkHosts { r.append(rule("^https?://[^/]*" + esc(h), thirdParty: true)) }
+        // ad calls a player makes to its own site (the rule language has no "or", so one rule each)
+        for p in ["/pagead/", "/api/stats/ads", "/ptracking", "/get_midroll_info", "/youtubei/v1/player/ad_break", "/get_ad_break", "/ads/ga-audiences"] {
+            r.append(rule(esc(p), thirdParty: false))
+        }
+        guard let d = try? JSONSerialization.data(withJSONObject: r), let json = String(data: d, encoding: .utf8) else { return nil }
+        cached = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_video_ads_v1", encodedContentRuleList: json)
+        return cached
+    }
+}
+
 // MARK: - the list page
 
 /// Home feed and search of a video website, shown in the app's own look. A tap opens the site's watch page.
@@ -283,7 +310,7 @@ struct VideoWatchScreen: View {
                          start: WebRef.parse(song.stream).url,
                          onFullscreen: { openPlayer($0) },
                          onBack: onBack,
-                         onBlocked: { toast("Blocked a link that leaves the website.") })
+                         onBlocked: { toast("Blocked a link to \($0).") })
             if busy { ProgressView().padding(20).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12)) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -324,7 +351,7 @@ struct VideoWebView: UIViewRepresentable {
     let start: String
     let onFullscreen: (VideoWebFs) -> Void
     let onBack: () -> Void
-    let onBlocked: () -> Void
+    let onBlocked: (String) -> Void
 
     /// The site is shown the way a desktop browser would see it: its wide layout (suggestions at the side) and its own comment buttons.
     static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
@@ -338,14 +365,17 @@ struct VideoWebView: UIViewRepresentable {
         cfg.allowsAirPlayForMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.preferences.isElementFullscreenEnabled = true        // the page's own full screen, for players the app can't take over
-        cfg.defaultWebpagePreferences.preferredContentMode = .desktop
+        let wide = VideoSettings.wideLayout
+        cfg.defaultWebpagePreferences.preferredContentMode = wide ? .desktop : .mobile
         let uc = WKUserContentController()
         uc.addUserScript(WKUserScript(source: VideoWebView.script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let ads = VideoSettings.webAds
+        if ads { uc.addUserScript(WKUserScript(source: VideoWebView.adScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
         uc.add(VideoWebHandler(context.coordinator), name: "puFs")
         cfg.userContentController = uc
 
         let web = WKWebView(frame: .zero, configuration: cfg)
-        web.customUserAgent = VideoWebView.desktopUA
+        web.customUserAgent = wide ? VideoWebView.desktopUA : WebEngine.userAgent
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
         web.allowsBackForwardNavigationGestures = false          // the edge swipe below does it, and closes the page when there is nothing to go back to
@@ -360,7 +390,8 @@ struct VideoWebView: UIViewRepresentable {
         let s = site, first = start
         Task { @MainActor in
             await WebAccount.restoreIfNeeded(s)
-            for l in await WebEngine.ruleLists(ads: NetGuard.adFilter) { uc.add(l) }
+            for l in await WebEngine.ruleLists(ads: false) { uc.add(l) }
+            if ads, let l = await VideoAdRules.list() { uc.add(l) }
             if let u = URL(string: first), SecureStream.allowed(u) { web.load(URLRequest(url: u)) }
         }
         return web
@@ -377,11 +408,26 @@ struct VideoWebView: UIViewRepresentable {
     @MainActor final class Coord: NSObject, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate {
         var parent: VideoWebView
         weak var web: WKWebView?
+        private var loaded = false                 // the first page finished loading
+        private var hopped = Set<String>()       // hosts the site itself sent us to while opening (log-in, region, desktop site)
         init(_ p: VideoWebView) { parent = p }
 
+        /// The part of a host that identifies the website: m.example.com, www.example.com and example.com are one site.
+        private static let shared: Set<String> = ["vercel.app", "netlify.app", "github.io", "pages.dev", "workers.dev", "herokuapp.com", "web.app",
+                                                  "firebaseapp.com", "onrender.com", "glitch.me", "repl.co", "fly.dev", "ngrok.io", "trycloudflare.com"]
+        static func base(_ host: String) -> String {
+            let h: String = host.lowercased()
+            let parts: [String] = h.split(separator: ".").map(String.init)
+            if parts.count <= 2 || parts.allSatisfy({ Int($0) != nil }) { return h }
+            let second: Set<String> = ["co", "com", "org", "net", "gov", "edu", "ac"]
+            if parts[parts.count - 1].count == 2, second.contains(parts[parts.count - 2]) { return parts.suffix(3).joined(separator: ".") }
+            return parts.suffix(2).joined(separator: ".")
+        }
         static func sameSite(_ a: String, _ b: String) -> Bool {
             if a.isEmpty || b.isEmpty { return false }
-            return a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a)
+            if a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a) { return true }
+            if shared.contains(base(a)) || shared.contains(base(b)) { return false }     // many unrelated sites live under these
+            return base(a) == base(b)
         }
 
         /// The page's maximise button was pressed and its player uses an address the app can play.
@@ -409,10 +455,15 @@ struct VideoWebView: UIViewRepresentable {
             let host: String = (u.host ?? "").lowercased()
             if SecureStream.on && SecureStream.privateHost(host) { decisionHandler(.cancel); return }
             if action.targetFrame?.isMainFrame ?? true {
-                if !Self.sameSite(host, parent.site.host) { parent.onBlocked(); decisionHandler(.cancel); return }
+                if !Self.sameSite(host, parent.site.host) && !hopped.contains(host) {
+                    if !loaded && action.navigationType == .other { hopped.insert(host) }     // a redirect while the page is still opening
+                    else { parent.onBlocked(host); decisionHandler(.cancel); return }
+                }
             }
             decisionHandler(.allow)
         }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loaded = true }
 
         /// Links that want a new window: ones on the same website open here, the rest (usually ads) are dropped.
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -423,6 +474,43 @@ struct VideoWebView: UIViewRepresentable {
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
     }
+
+    /// Ad blocker inside the page: hides ad slots, presses "Skip ad", and runs a short advert to its end (muted) when the player says an advert is playing.
+    static let adScript: String = #"""
+;(function () {
+  if (window.__puAdInit) return; window.__puAdInit = 1;
+  var hide = ['ytd-ad-slot-renderer', 'ytd-display-ad-renderer', 'ytd-promoted-sparkles-web-renderer', 'ytd-promoted-video-renderer',
+    'ytd-in-feed-ad-layout-renderer', 'ytd-banner-promo-renderer', 'ytd-statement-banner-renderer', 'ytd-companion-slot-renderer',
+    'ytm-promoted-sparkles-web-renderer', 'ytm-companion-ad-renderer', 'ytm-promoted-video-renderer', '#masthead-ad', '#player-ads',
+    '.ytp-ad-overlay-container', '.ytp-ad-text-overlay', '.video-ads', 'ins.adsbygoogle', '.adsbygoogle', '[id^="google_ads_iframe"]',
+    '[data-ad-slot]', '[data-ad-client]'].join(',') + '{display:none!important}';
+  try { var st = document.createElement('style'); st.textContent = hide; (document.head || document.documentElement).appendChild(st); } catch (e) {}
+  var FLAG = '.ad-showing,.ad-interrupting,.vjs-ad-playing,.vjs-ad-loading,.jw-flag-ads,.jw-flag-ads-vpaid,.jw-flag-ads-googleima,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.videoAdUi';
+  var SKIP = '.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button,.videoAdUiSkipButton,.jw-skip,.skip-ad,.skip-ad-button,[class~="skipAd"],button[aria-label*="skip ad" i]';
+  var CLOSE = '.ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container';
+  var saved = null;
+  function tick() {
+    try {
+      var flagged = document.querySelector(FLAG);
+      var sk = document.querySelector(SKIP); if (sk) sk.click();
+      var cl = document.querySelector(CLOSE); if (cl) cl.click();
+      var v = document.querySelector('.html5-main-video') || document.querySelector('video');
+      if (!v) return;
+      if (flagged) {
+        var d = v.duration;
+        if (isFinite(d) && d > 0 && d <= 120) {     // adverts are short: a long video is never run to its end
+          if (!saved) saved = { m: v.muted, r: v.playbackRate };
+          v.muted = true; v.playbackRate = 16;
+          if (v.currentTime < d - 0.3) v.currentTime = d - 0.1;
+        }
+      } else if (saved) {
+        v.muted = saved.m; v.playbackRate = saved.r; saved = null;
+      }
+    } catch (e) {}
+  }
+  window.setInterval(tick, 400);
+})();
+"""#
 
     /// The site's maximise button: when the page's player uses an address the app can play (a direct file, or an HLS playlist) the app's own
     /// player takes over; when the page streams from memory (a blob: player) the page's own full screen is used instead.

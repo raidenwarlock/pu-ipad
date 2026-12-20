@@ -350,7 +350,7 @@ struct SettingsView: View {
                 }
                 CardBox("About") {
                     KVRow("Version", "1.0 (iPad)")
-                    Text("An iPad version of the Android app \"probably useless\". Torrents, the downloader, file manager, antivirus, voice control, Wheel dial and home-screen widgets aren't included: iPadOS doesn't allow apps to do those things.")
+                    Text("An iPad version of the Android app \"probably useless\": battery and network monitors, music with online sources and your own websites, videos with network streams, torrents, a file manager, documents, a vault and home-screen widgets. A few Android-only things that iPadOS doesn't allow, like voice control and the Wheel dial, aren't included.")
                         .font(.footnote).foregroundStyle(Theme.sub)
                     Text("Your music and videos live in this app's folder: open the Files app › On My iPad › probably useless › Music / Videos and drop files there.")
                         .font(.footnote).foregroundStyle(Theme.sub)

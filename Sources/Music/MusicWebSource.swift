@@ -127,6 +127,7 @@ enum WebEngine {
     private static var searchGen = 0
     private static var suggestGen = 0
     private static var searchBusy = 0
+    private static var siteGen: [String: Int] = [:]          // per website: a newer search of the SAME website replaces the older one
     private static var playGen = 0
     private static var watching = false
 
@@ -139,7 +140,11 @@ enum WebEngine {
     /// Why the last song would not start: what kind of player the page has (shown in the error message).
     static var lastPlayDiag = ""
     /// Playlists found by the last search (the Online tab shows them next to artists and albums).
-    static var lastCollections: [OnlineCollection] = []
+    private static var colls: [String: [OnlineCollection]] = [:]
+    private static var collOrder: [String] = []
+    static var lastCollections: [OnlineCollection] { collOrder.flatMap { colls[$0] ?? [] } }
+    /// A new round of searches: forget the playlists the last round found.
+    static func beginSearch() { colls = [:]; collOrder = [] }
 
     static func isWebSong(_ s: OnlineSong) -> Bool { s.id.hasPrefix("web:") }
     static func siteFor(_ s: OnlineSong) -> WebSite? {
@@ -179,7 +184,43 @@ enum WebEngine {
         s.web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         w.insertSubview(s.web, at: 0)
     }
-    private static func listOfSessions() -> [Session] { [searchS, playS].compactMap { $0 } }
+    private static func listOfSessions() -> [Session] {
+        var l: [Session] = tabs
+        if let s = searchS { l.append(s) }
+        if let p = playS { l.append(p) }
+        return l
+    }
+
+    // ---- the searching pages: one hidden page per website, at most `maxTabs` open together (more websites wait for a free page = the next batch)
+
+    static let maxTabs = 4
+    private static var tabs: [Session] = []
+    private static var tabBusy: [Bool] = []
+    private static var tabWaiters: [CheckedContinuation<Int, Never>] = []
+
+    private static func leaseTab() async -> (Session, Int) {
+        while true {
+            if let i = tabBusy.firstIndex(of: false), i < tabs.count { tabBusy[i] = true; mount(tabs[i]); return (tabs[i], i) }
+            if tabs.count < maxTabs {
+                let s = Session()
+                tabs.append(s); tabBusy.append(true)
+                mount(s)
+                return (s, tabs.count - 1)
+            }
+            let i = await withCheckedContinuation { (c: CheckedContinuation<Int, Never>) in tabWaiters.append(c) }
+            if i >= 0 && i < tabs.count { mount(tabs[i]); return (tabs[i], i) }
+        }
+    }
+
+    private static func returnTab(_ i: Int) {
+        guard i < tabs.count, i < tabBusy.count else { return }
+        if !tabWaiters.isEmpty {
+            tabWaiters.removeFirst().resume(returning: i)            // handed straight to the next website in line
+        } else {
+            tabBusy[i] = false
+            tabs[i].web.load(URLRequest(url: URL(string: "about:blank")!))        // an idle page does not keep a whole site in memory
+        }
+    }
 
     private static func hostWindow() -> UIWindow? {
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -191,6 +232,9 @@ enum WebEngine {
     fileprivate static func dropAll() {
         for s in listOfSessions() { s.web.removeFromSuperview() }
         searchS = nil; playS = nil
+        tabs = []; tabBusy = []
+        let w = tabWaiters; tabWaiters = []
+        for c in w { c.resume(returning: -1) }
     }
 
     /// Unsafe addresses are refused in both browsers. Adverts are refused only in the PLAYING browser: blocking the searching browser
@@ -271,32 +315,41 @@ enum WebEngine {
     private static func runSearch(_ site: WebSite, _ q: String) async -> [OnlineSong] {
         guard SecureStream.allowed(site.home) else { return [] }
         let first = await attempt(site, q, useSearchUrl: true)
-        if !first.isEmpty || lastCollections.count > 0 || Task.isCancelled { return first }
+        if !first.songs.isEmpty || !(colls[site.id] ?? []).isEmpty || Task.isCancelled {
+            completeBySite[site.id] = first.finished && !Task.isCancelled
+            return first.songs
+        }
         // Nothing came back. The site may have drawn its results late, the saved search page may have been learned wrongly, or the site changed:
         // once more, typing into the site's own search box. If that finds songs the saved page is forgotten (a good one is learned again).
         try? await Task.sleep(nanoseconds: 700_000_000)
-        if Task.isCancelled { return first }
+        if Task.isCancelled { completeBySite[site.id] = false; return first.songs }
         let again = await attempt(site, q, useSearchUrl: false)
-        if !again.isEmpty, !site.searchUrl.isEmpty, OnlinePrefs.webSites.contains(where: { $0.id == site.id }) {
+        completeBySite[site.id] = again.finished && !Task.isCancelled
+        if !again.songs.isEmpty, !site.searchUrl.isEmpty, OnlinePrefs.webSites.contains(where: { $0.id == site.id }) {
             var fixed = site; fixed.searchUrl = ""
             OnlinePrefs.addWebSite(fixed)
         }
-        return again
+        return again.songs
     }
 
-    private static func attempt(_ site: WebSite, _ q: String, useSearchUrl: Bool) async -> [OnlineSong] {
-        searchGen += 1
+    /// One search of one website in its own hidden page. `finished` = the page answered (even with nothing); false = it was too slow,
+    /// failed, or a newer search of the same website replaced it.
+    private static func attempt(_ site: WebSite, _ q: String, useSearchUrl: Bool) async -> (songs: [OnlineSong], finished: Bool) {
+        siteGen[site.id, default: 0] += 1
+        let gen = siteGen[site.id] ?? 0
+        func current() -> Bool { siteGen[site.id] == gen && !Task.isCancelled }
         searchBusy += 1; defer { searchBusy -= 1 }
-        let gen = searchGen
-        completeBySite[site.id] = true
-        lastCollections = []
-        let s = searcher()
+        colls[site.id] = []
+        if !collOrder.contains(site.id) { collOrder.append(site.id) }
+        let (s, tab) = await leaseTab()
+        defer { returnTab(tab) }
+        if !current() { return ([], false) }
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
         s.allowHost = site.host
         let direct = useSearchUrl ? site.searchLink(q) : nil
         let start = direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard SecureStream.allowed(start) else { return [] }
+        guard SecureStream.allowed(start) else { return ([], true) }
         _ = await s.load(start, timeout: 15)
         let cfg = site.cfg()
         let query = WebText.quote(q)
@@ -305,7 +358,7 @@ enum WebEngine {
         let end = Date().addingTimeInterval(22)
         while Date() < end {
             try? await Task.sleep(nanoseconds: 300_000_000)
-            if gen != searchGen || Task.isCancelled { completeBySite[site.id] = false; return [] }
+            if !current() { return ([], false) }
             let st = await s.state()
             switch st?["s"] as? String {
             case nil, "nolib":
@@ -318,22 +371,20 @@ enum WebEngine {
                 launched = true; navAtLaunch = s.navCount
             case "done":
                 let l = songs(site, q, direct, st?["items"] as? [[String: Any]])
-                if gen == searchGen {
-                    lastCollections = collections(site, st?["lists"] as? [[String: Any]])
+                if current() {
+                    colls[site.id] = collections(site, st?["lists"] as? [[String: Any]])
                     if direct == nil { learnSearchUrl(site, q, st?["url"] as? String ?? "") }
                 }
-                if l.isEmpty && lastCollections.isEmpty { lastDiag = await s.diag() }
-                return l
+                if l.isEmpty && (colls[site.id] ?? []).isEmpty { lastDiag = await s.diag() }
+                return (l, true)
             case "fail":
                 lastDiag = "search failed: " + (st?["err"] as? String ?? "") + "\n" + (await s.diag())
-                completeBySite[site.id] = false
-                return []
+                return ([], false)
             default: break
             }
         }
         lastDiag = "timed out\n" + (await s.diag())
-        completeBySite[site.id] = false
-        return []
+        return ([], false)
     }
 
     /// After a typed search worked, remember the results page's address as the site's search page: later searches open it directly.

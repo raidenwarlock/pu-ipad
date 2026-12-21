@@ -289,23 +289,13 @@ actor AudiusHosts {
 enum OnlineSearch {
     /// Searches the given sources at once and mixes the answers so one source doesn't bury the others.
     /// With `natural` the order is the best of each source first (the Online tab then puts the final order on it with `Relevance.rank`).
-    /// Every source asked at once, except your websites: they share ONE hidden browser, so they are asked one after the other
-    /// (asked together, the second would take the browser from the first and one of them would come back empty).
+    /// Every source asked at once. Each of your websites opens its own hidden page; at most `WebEngine.maxTabs` are open together and
+    /// any more websites wait for a free page (the next batch).
     static func searchAll(_ sources: [OnlineSource], _ q: String) async -> [[OnlineSong]] {
         var lists = Array(repeating: [OnlineSong](), count: sources.count)
-        await withTaskGroup(of: [(Int, [OnlineSong])].self) { g in
-            for (i, s) in sources.enumerated() where s.kind != .web {
-                g.addTask { [(i, await OnlineSearch.searchAny(s, q))] }
-            }
-            let webs = sources.enumerated().filter { $0.element.kind == .web }
-            if !webs.isEmpty {
-                g.addTask {
-                    var out: [(Int, [OnlineSong])] = []
-                    for (i, s) in webs { out.append((i, await OnlineSearch.searchAny(s, q))) }
-                    return out
-                }
-            }
-            for await part in g { for (i, r) in part { lists[i] = r } }
+        await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
+            for (i, s) in sources.enumerated() { g.addTask { (i, await OnlineSearch.searchAny(s, q)) } }
+            for await (i, r) in g { lists[i] = r }
         }
         return lists
     }
@@ -1994,6 +1984,7 @@ struct MorePage: View {
         // "tamil love songs" asks for what is popular in a language: only the other words ("love") are matched against titles
         let scoreQuery = intent?.extra ?? t
         task = Task { @MainActor in
+            if !webs.isEmpty { WebEngine.beginSearch() }
             async let webRes = OnlineSearch.merged(webs, t, natural: true)
             async let extra: [OnlineCollection] = wantCollections ? OnlineSearch.collections(intent.map { "\($0.language) \($0.extra)".trimmingCharacters(in: .whitespaces) } ?? t) : []
             async let langSongs: [OnlineSong] = wantApple ? LangSearch.songs(intent!) : []

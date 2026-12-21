@@ -289,12 +289,29 @@ actor AudiusHosts {
 enum OnlineSearch {
     /// Searches the given sources at once and mixes the answers so one source doesn't bury the others.
     /// With `natural` the order is the best of each source first (the Online tab then puts the final order on it with `Relevance.rank`).
-    static func merged(_ chosen: [OnlineSource], _ t: String, natural: Bool = false) async -> (songs: [OnlineSong], hidden: Int) {
-        var lists = Array(repeating: [OnlineSong](), count: chosen.count)
-        await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
-            for (i, s) in chosen.enumerated() { g.addTask { (i, await OnlineSearch.searchAny(s, t)) } }
-            for await (i, r) in g { lists[i] = r }
+    /// Every source asked at once, except your websites: they share ONE hidden browser, so they are asked one after the other
+    /// (asked together, the second would take the browser from the first and one of them would come back empty).
+    static func searchAll(_ sources: [OnlineSource], _ q: String) async -> [[OnlineSong]] {
+        var lists = Array(repeating: [OnlineSong](), count: sources.count)
+        await withTaskGroup(of: [(Int, [OnlineSong])].self) { g in
+            for (i, s) in sources.enumerated() where s.kind != .web {
+                g.addTask { [(i, await OnlineSearch.searchAny(s, q))] }
+            }
+            let webs = sources.enumerated().filter { $0.element.kind == .web }
+            if !webs.isEmpty {
+                g.addTask {
+                    var out: [(Int, [OnlineSong])] = []
+                    for (i, s) in webs { out.append((i, await OnlineSearch.searchAny(s, q))) }
+                    return out
+                }
+            }
+            for await part in g { for (i, r) in part { lists[i] = r } }
         }
+        return lists
+    }
+
+    static func merged(_ chosen: [OnlineSource], _ t: String, natural: Bool = false) async -> (songs: [OnlineSong], hidden: Int) {
+        let lists = await searchAll(chosen, t)
         var out: [OnlineSong] = []
         var seen = Set<String>()
         var n = 0
@@ -398,13 +415,10 @@ enum OnlineSearch {
         if sources.isEmpty { return nil }
         let q = "\(song.title) \(song.artist)".trimmingCharacters(in: .whitespaces)
         let wantTitle = tokens(song.title), wantArtist = tokens(song.artist)
-        var found: [OnlineSong] = []
-        await withTaskGroup(of: [OnlineSong].self) { g in
-            for s in sources { g.addTask { await OnlineSearch.searchAny(s, q) } }
-            for await r in g { found += r }
-        }
+        let found: [OnlineSong] = await searchAll(sources, q).flatMap { $0 }
         var best: (Double, OnlineSong)? = nil
-        for r in found where !r.isPreview && !AdFilter.isAd(r) && r.id != song.id && !avoid.contains(r.id) && SecureStream.allowed(r.stream) {
+        // the same song found again at a NEW address (an old saved page that no longer works) is the answer, the same address is not
+        for r in found where !r.isPreview && !AdFilter.isAd(r) && !(r.id == song.id && r.stream == song.stream) && (r.id == song.id || !avoid.contains(r.id)) && SecureStream.allowed(r.stream) {
             if r.duration > 0 && r.duration < 60 { continue }
             if song.duration > 0, r.duration > 0, abs(r.duration - song.duration) / song.duration > 0.3 { continue }      // another cut of the song
             if variant(r.title) != variant(song.title) { continue }                                                     // live, remix, …
@@ -1628,6 +1642,16 @@ struct MorePage: View {
 
     private var searching: Bool { !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    /// "all", or the chosen sources' ids joined with commas (any number of them).
+    private func includes(_ id: String) -> Bool { filter == "all" || filter.split(separator: ",").contains(Substring(id)) }
+    private func toggle(_ id: String) {
+        let ids = OnlineSource.all(st.onlineSources).map { $0.id }
+        var on = Set(filter == "all" ? [] : filter.split(separator: ",").map(String.init)).intersection(ids)
+        if on.contains(id) { on.remove(id) } else { on.insert(id) }
+        filter = (on.isEmpty || on.count >= ids.count) ? "all" : ids.filter { on.contains($0) }.joined(separator: ",")
+        if searched { run() }
+    }
+
     var body: some View {
         let sources = OnlineSource.all(st.onlineSources)
         let _ = (pAudius, pArchive, pCC, pJam, pItunes, jamId, webData)
@@ -1659,7 +1683,7 @@ struct MorePage: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if !searching && (!mixes.isEmpty || mixesLoading) { mixesStrip }
-                    if !searching && !st.onlineRecent.isEmpty { recent }
+                    if !searching && !st.onlineRecent.isEmpty { recent(grid: true) }
                     if !searching && !saved.entries.isEmpty { savedShelf }
                     if loading && results.isEmpty {
                         HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(24)
@@ -1677,13 +1701,12 @@ struct MorePage: View {
                             Text("\(hiddenAds) ad\(hiddenAds == 1 ? "" : "s") hidden").font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4))
                                 .frame(maxWidth: .infinity).padding(.top, 10)
                         }
-                    } else {
-                        Text(searched ? "No results. Try another search or source."
-                                      : "Search for a song to stream it. Add more places to search in Settings → Online sources.")
+                    } else if searched {
+                        Text("No results. Try another search or source.")
                             .font(.footnote).multilineTextAlignment(.center).foregroundStyle(Color(hex: 0xB4B9C4))
                             .frame(maxWidth: .infinity).padding(28)
                     }
-                    if searching && !st.onlineRecent.isEmpty { recent.padding(.top, 14) }
+                    if searching && !st.onlineRecent.isEmpty { recent(grid: false).padding(.top, 14) }
                 }
                 .padding(.bottom, 90)
             }
@@ -1705,7 +1728,7 @@ struct MorePage: View {
             lastQuery = searched ? t : ""
             if !t.isEmpty {
                 // coming back to a search: show it again at once (a search still on its way is not cancelled by leaving the page)
-                let key = OnlineSearchCache.key(t, filter, OnlineSource.all(st.onlineSources).filter { filter == "all" || $0.id == filter })
+                let key = OnlineSearchCache.key(t, filter, OnlineSource.all(st.onlineSources).filter { includes($0.id) })
                 if let hit = OnlineSearchCache.get(key) { results = hit.results; collections = hit.collections; hiddenAds = hit.hidden; searched = true; lastQuery = t; loading = false }
                 else if !searched { run(keepKeyboard: true) }
             }
@@ -1714,8 +1737,8 @@ struct MorePage: View {
     }
 
     private func chip(_ id: String, _ title: String) -> some View {
-        let sel = filter == id
-        return Button { filter = id; if searched { run() } } label: {
+        let sel = id == "all" ? filter == "all" : (filter != "all" && includes(id))
+        return Button { if id == "all" { filter = "all"; if searched { run() } } else { toggle(id) } } label: {
             Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 .foregroundStyle(sel ? Color.black : .white)
                 .padding(.horizontal, 14).padding(.vertical, 7)
@@ -1855,27 +1878,35 @@ struct MorePage: View {
         .padding(.horizontal, 12).padding(.bottom, 14)
     }
 
-    private var recent: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    /// Recently played: every song in a grid with as many rows as it needs while nothing is searched, one row to scroll once results are on screen.
+    private func recent(grid: Bool) -> some View {
+        func cell(_ i: Int, _ s: OnlineSong) -> some View {
+            VStack(alignment: .leading, spacing: 4) {
+                OnlineThumb(url: s.artwork, size: 112, corner: 12)
+                Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : .white).lineLimit(1)
+                Text(s.artist.isEmpty ? s.source : s.artist).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+            }
+            .frame(width: 112, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { online.play(st.onlineRecent, start: i) }
+            .contextMenu { Button("Add to playlist") { ui.addToOnline = s } }
+        }
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("RECENTLY PLAYED").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
                 Spacer()
                 Button("Clear") { st.clearRecent() }.font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
             }.padding(.horizontal, 16)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
-                    ForEach(Array(st.onlineRecent.enumerated()), id: \.element.id) { i, s in
-                        VStack(alignment: .leading, spacing: 4) {
-                            OnlineThumb(url: s.artwork, size: 112, corner: 12)
-                            Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : .white).lineLimit(1)
-                            Text(s.artist.isEmpty ? s.source : s.artist).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
-                        }
-                        .frame(width: 112)
-                        .contentShape(Rectangle())
-                        .onTapGesture { online.play(st.onlineRecent, start: i) }
-                        .contextMenu { Button("Add to playlist") { ui.addToOnline = s } }
-                    }
+            if grid {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 14, alignment: .top)], alignment: .leading, spacing: 14) {
+                    ForEach(Array(st.onlineRecent.enumerated()), id: \.element.id) { i, s in cell(i, s) }
                 }.padding(.horizontal, 16)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(Array(st.onlineRecent.enumerated()), id: \.element.id) { i, s in cell(i, s) }
+                    }.padding(.horizontal, 16)
+                }
             }
         }
         .padding(.vertical, 12)
@@ -1922,7 +1953,7 @@ struct MorePage: View {
     private func fetchSuggestions(_ v: String) {
         suggestTask?.cancel()
         let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sites = OnlineSource.all(st.onlineSources).filter { $0.kind == .web && (filter == "all" || $0.id == filter) }
+        let sites = OnlineSource.all(st.onlineSources).filter { $0.kind == .web && includes($0.id) }
             .compactMap { src in OnlinePrefs.webSites.first { "web:" + $0.id == src.id } }
         guard t.count >= 2, !sites.isEmpty, t != lastQuery else { suggestions = []; return }
         suggestTask = Task { @MainActor in
@@ -1944,7 +1975,11 @@ struct MorePage: View {
         if !keepKeyboard { focused = false }
         lastQuery = t
         searched = true
-        let chosen = OnlineSource.all(st.onlineSources).filter { (filter == "all" || $0.id == filter) && (webToo || $0.kind != .web) }
+        var chosen = OnlineSource.all(st.onlineSources).filter { includes($0.id) && (webToo || $0.kind != .web) }
+        if chosen.isEmpty && filter != "all" {            // the chosen places were removed meanwhile: search everywhere
+            filter = "all"
+            chosen = OnlineSource.all(st.onlineSources).filter { webToo || $0.kind != .web }
+        }
         if chosen.isEmpty { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
         let key = OnlineSearchCache.key(t, filter, chosen)
         // seen before: show it again, no search
@@ -1953,9 +1988,9 @@ struct MorePage: View {
         // your websites are slower (a hidden browser opens them), so the other sources are shown first and yours are added when they answer
         let webs = chosen.filter { $0.kind == .web }
         let rest = chosen.filter { $0.kind != .web }
-        let wantCollections = filter == "all" || filter == "audius"
+        let wantCollections = includes("audius")
         let intent = LangSearch.intent(t)
-        let wantApple = intent != nil && (filter == "all" || filter == "itunes") && OnlinePrefs.enabled("itunes")
+        let wantApple = intent != nil && includes("itunes") && OnlinePrefs.enabled("itunes")
         // "tamil love songs" asks for what is popular in a language: only the other words ("love") are matched against titles
         let scoreQuery = intent?.extra ?? t
         task = Task { @MainActor in
@@ -1976,16 +2011,26 @@ struct MorePage: View {
             results = Relevance.rank(base, scoreQuery, boosted: boosted)
             hiddenAds = merged.hidden
             collections = baseCols
+            var unfinished = false
             if !webs.isEmpty {
-                let w = await webRes
+                var w = await webRes
                 if Task.isCancelled { return }
+                // a website that did not finish (slow page, or the hidden browser was busy) is asked once more
+                unfinished = webs.contains { WebEngine.isUnfinished($0.id) }
+                if unfinished {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if Task.isCancelled { return }
+                    w = await OnlineSearch.merged(webs, t, natural: true)
+                    if Task.isCancelled { return }
+                    unfinished = webs.contains { WebEngine.isUnfinished($0.id) }
+                }
                 let all = w.songs + base.filter { b in !w.songs.contains { OnlineSearch.sameSong($0, b) } }
                 results = Relevance.rank(all, scoreQuery, boosted: boosted)
                 collections = WebEngine.lastCollections.isEmpty ? baseCols : WebEngine.lastCollections + baseCols      // your playlists first
                 hiddenAds = merged.hidden + w.hidden
             }
             loading = false
-            OnlineSearchCache.put(key, results, collections, hiddenAds)
+            if !unfinished { OnlineSearchCache.put(key, results, collections, hiddenAds) }          // an answer that is missing a website is never kept
         }
     }
 }

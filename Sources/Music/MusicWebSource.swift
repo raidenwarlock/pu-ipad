@@ -132,6 +132,10 @@ enum WebEngine {
 
     /// What the hidden browser saw the last time a search found nothing (shown by "Test search").
     static var lastDiag = ""
+    /// false = the last search of that website did not finish (slow page, or another job took the hidden browser): its answer is not to be kept.
+    private static var completeBySite: [String: Bool] = [:]
+    /// `sourceId` is the website's source id ("web:" + the site's id).
+    static func isUnfinished(_ sourceId: String) -> Bool { completeBySite[String(sourceId.dropFirst(4))] == false }
     /// Why the last song would not start: what kind of player the page has (shown in the error message).
     static var lastPlayDiag = ""
     /// Playlists found by the last search (the Online tab shows them next to artists and albums).
@@ -267,11 +271,13 @@ enum WebEngine {
     private static func runSearch(_ site: WebSite, _ q: String) async -> [OnlineSong] {
         guard SecureStream.allowed(site.home) else { return [] }
         let first = await attempt(site, q, useSearchUrl: true)
-        if !first.isEmpty || lastCollections.count > 0 || site.searchUrl.isEmpty { return first }
-        // Nothing came back through the saved search page. It may have been learned wrongly or the site changed: type into the site's own
-        // search box instead, and if that finds songs forget the saved page (a good one is learned again from this search).
+        if !first.isEmpty || lastCollections.count > 0 || Task.isCancelled { return first }
+        // Nothing came back. The site may have drawn its results late, the saved search page may have been learned wrongly, or the site changed:
+        // once more, typing into the site's own search box. If that finds songs the saved page is forgotten (a good one is learned again).
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        if Task.isCancelled { return first }
         let again = await attempt(site, q, useSearchUrl: false)
-        if !again.isEmpty {
+        if !again.isEmpty, !site.searchUrl.isEmpty, OnlinePrefs.webSites.contains(where: { $0.id == site.id }) {
             var fixed = site; fixed.searchUrl = ""
             OnlinePrefs.addWebSite(fixed)
         }
@@ -282,6 +288,7 @@ enum WebEngine {
         searchGen += 1
         searchBusy += 1; defer { searchBusy -= 1 }
         let gen = searchGen
+        completeBySite[site.id] = true
         lastCollections = []
         let s = searcher()
         await WebAccount.restoreIfNeeded(site)
@@ -298,7 +305,7 @@ enum WebEngine {
         let end = Date().addingTimeInterval(22)
         while Date() < end {
             try? await Task.sleep(nanoseconds: 300_000_000)
-            if gen != searchGen || Task.isCancelled { return [] }
+            if gen != searchGen || Task.isCancelled { completeBySite[site.id] = false; return [] }
             let st = await s.state()
             switch st?["s"] as? String {
             case nil, "nolib":
@@ -319,11 +326,13 @@ enum WebEngine {
                 return l
             case "fail":
                 lastDiag = "search failed: " + (st?["err"] as? String ?? "") + "\n" + (await s.diag())
+                completeBySite[site.id] = false
                 return []
             default: break
             }
         }
         lastDiag = "timed out\n" + (await s.diag())
+        completeBySite[site.id] = false
         return []
     }
 

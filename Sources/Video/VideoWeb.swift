@@ -77,6 +77,7 @@ struct VideoWebPage: View {
     @State private var editing: WebSite?
     @State private var loginSite: WebSite?
     @State private var task: Task<Void, Never>?
+    @State private var diag = ""
 
     private var site: WebSite? { sites.first { $0.id == siteId } ?? sites.first }
 
@@ -176,6 +177,10 @@ struct VideoWebPage: View {
                         .padding(.horizontal, 14).padding(.vertical, 8).sketchBorder(45, 10)
                 }
                 .buttonStyle(.plain)
+                if !diag.isEmpty {
+                    Text("What the app saw:\n" + diag).font(VP.mono(10)).foregroundStyle(VP.pageSub)
+                        .lineLimit(12).textSelection(.enabled)
+                }
             }
             .padding(.vertical, 20)
         } else {
@@ -281,6 +286,7 @@ struct VideoWebPage: View {
             if Task.isCancelled || siteId != id { return }
             videos = r
             shown = q
+            diag = r.isEmpty ? WebEngine.lastDiag : ""
             loading = false
         }
     }
@@ -303,15 +309,42 @@ struct VideoWatchScreen: View {
     let onBack: () -> Void
     let toast: (String) -> Void
     @State private var busy = false
+    @State private var failure = ""
+    @State private var reloadTick = 0
 
     var body: some View {
+        let ref = WebRef.parse(song.stream)
+        // a card without a link of its own (the app only knows its name / id): the site's home opens and the card is found and opened there
+        let find: Bool = ref.title != nil
         ZStack {
             VideoWebView(site: site,
-                         start: WebRef.parse(song.stream).url,
+                         start: ref.url,
+                         openId: find ? (ref.id ?? "") : "",
+                         openTitle: find ? (ref.title ?? song.title) : "",
+                         reloadTick: reloadTick,
                          onFullscreen: { openPlayer($0) },
                          onBack: onBack,
-                         onBlocked: { toast("Blocked a link to \($0).") })
+                         onBlocked: { toast("Blocked a link to \($0).") },
+                         onFailed: { failure = $0 })
             if busy { ProgressView().padding(20).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12)) }
+            if !failure.isEmpty {
+                VStack {
+                    HStack(spacing: 10) {
+                        Text("The page didn't load: \(failure)").font(VP.mono(12)).foregroundStyle(VP.ink).lineLimit(3)
+                        Spacer(minLength: 8)
+                        Button { failure = ""; reloadTick += 1 } label: {
+                            Text("Reload").font(VP.mono(13, .bold)).foregroundStyle(VP.ink)
+                                .padding(.horizontal, 12).padding(.vertical, 6).sketchBorder(48, 10)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(12)
+                    .background(VP.paper, in: RoundedRectangle(cornerRadius: 12))
+                    .sketchBorder(49, 12)
+                    .padding(12)
+                    Spacer()
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -349,9 +382,13 @@ private final class VideoWebHandler: NSObject, WKScriptMessageHandler {
 struct VideoWebView: UIViewRepresentable {
     let site: WebSite
     let start: String
+    let openId: String
+    let openTitle: String
+    let reloadTick: Int
     let onFullscreen: (VideoWebFs) -> Void
     let onBack: () -> Void
     let onBlocked: (String) -> Void
+    let onFailed: (String) -> Void
 
     /// The site is shown the way a desktop browser would see it: its wide layout (suggestions at the side) and its own comment buttons.
     static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
@@ -397,7 +434,14 @@ struct VideoWebView: UIViewRepresentable {
         return web
     }
 
-    func updateUIView(_ v: WKWebView, context: Context) { context.coordinator.parent = self }
+    func updateUIView(_ v: WKWebView, context: Context) {
+        let c = context.coordinator
+        c.parent = self
+        if c.lastTick != reloadTick {
+            c.lastTick = reloadTick
+            if v.url != nil { v.reload() } else if let u = URL(string: start), SecureStream.allowed(u) { v.load(URLRequest(url: u)) }
+        }
+    }
 
     static func dismantleUIView(_ v: WKWebView, coordinator: Coord) {
         v.stopLoading()
@@ -409,8 +453,10 @@ struct VideoWebView: UIViewRepresentable {
         var parent: VideoWebView
         weak var web: WKWebView?
         private var loaded = false                 // the first page finished loading
+        private var opened = false                 // the card has been looked for (cards that have no link of their own)
+        var lastTick = 0
         private var hopped = Set<String>()       // hosts the site itself sent us to while opening (log-in, region, desktop site)
-        init(_ p: VideoWebView) { parent = p }
+        init(_ p: VideoWebView) { parent = p; lastTick = p.reloadTick }
 
         /// The part of a host that identifies the website: m.example.com, www.example.com and example.com are one site.
         private static let shared: Set<String> = ["vercel.app", "netlify.app", "github.io", "pages.dev", "workers.dev", "herokuapp.com", "web.app",
@@ -460,10 +506,39 @@ struct VideoWebView: UIViewRepresentable {
                     else { parent.onBlocked(host); decisionHandler(.cancel); return }
                 }
             }
+            if action.targetFrame?.isMainFrame ?? true { parent.onFailed("") }
             decisionHandler(.allow)
         }
 
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loaded = true }
+        /// A page the site answers with an error (404 …) is not a load failure for WebKit: say so.
+        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if response.isForMainFrame, let h = response.response as? HTTPURLResponse, h.statusCode >= 400 {
+                parent.onFailed("the site answered \(h.statusCode) for \(h.url?.path ?? "this page")")
+            }
+            decisionHandler(.allow)
+        }
+
+        private func failed(_ e: Error) {
+            let ns = e as NSError
+            if ns.code == NSURLErrorCancelled || (ns.domain == "WebKitErrorDomain" && ns.code == 102) { return }
+            parent.onFailed(ns.localizedDescription)
+        }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
+
+        private static func quoted(_ s: String) -> String {
+            guard let d = try? JSONSerialization.data(withJSONObject: [s]), let t = String(data: d, encoding: .utf8) else { return "\"\"" }
+            return String(t.dropFirst().dropLast())
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            loaded = true
+            if !opened && !(parent.openId.isEmpty && parent.openTitle.isEmpty) {
+                opened = true
+                webView.evaluateJavaScript("(" + VideoWebView.openScript + ")(" + Self.quoted(parent.openId) + "," + Self.quoted(parent.openTitle) + ")", completionHandler: nil)
+            }
+        }
 
         /// Links that want a new window: ones on the same website open here, the rest (usually ads) are dropped.
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -474,6 +549,34 @@ struct VideoWebView: UIViewRepresentable {
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
     }
+
+    /// A card that has no link of its own (the app only knows its name and id): on the site's home page find the card's link (by id, then by name)
+    /// and open it, waiting a few seconds for a single-page site to draw its feed.
+    static let openScript: String = #"""
+function (id, title) {
+  var tries = 0;
+  function norm(s) { return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase(); }
+  var want = norm(title);
+  function attempt() {
+    tries++;
+    try {
+      var all = document.querySelectorAll('a[href]'), a = null, i;
+      if (id) for (i = 0; i < all.length; i++) { if ((all[i].getAttribute('href') || '').indexOf(id) >= 0) { a = all[i]; break; } }
+      if (!a && want) {
+        for (i = 0; i < all.length; i++) {
+          var t = norm(all[i].getAttribute('title') || all[i].getAttribute('aria-label') || all[i].textContent);
+          if (t && (t === want || (want.length > 8 && t.indexOf(want) >= 0))) { a = all[i]; break; }
+        }
+      }
+      if (a) { a.click(); return true; }
+      if (tries > 6 && id && window.puMusic && typeof window.puMusic.play === 'function') { window.puMusic.play(id); return true; }
+    } catch (e) {}
+    return false;
+  }
+  if (attempt()) return;
+  var iv = setInterval(function () { if (attempt() || tries > 30) clearInterval(iv); }, 500);
+}
+"""#
 
     /// Ad blocker inside the page: hides ad slots, presses "Skip ad", and runs a short advert to its end (muted) when the player says an advert is playing.
     static let adScript: String = #"""

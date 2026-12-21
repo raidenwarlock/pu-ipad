@@ -330,6 +330,7 @@ enum WebEngine {
     /// After a typed search worked, remember the results page's address as the site's search page: later searches open it directly.
     private static func learnSearchUrl(_ site: WebSite, _ q: String, _ url: String) {
         if !site.searchUrl.isEmpty || q.count < 3 || url.isEmpty || !SecureStream.allowed(url) { return }
+        if !OnlinePrefs.webSites.contains(where: { $0.id == site.id }) { return }        // a Videos website is not added to Music's list
         if !sameSite(hostOf(url), site.host) || WebSite.trimEnd(url) == WebSite.trimEnd(site.home.trimmingCharacters(in: .whitespacesAndNewlines)) { return }
         // the typed words must sit in the part of the address that carries them: after "?" or "#", else in the last path piece, and the LAST such place
         // ("ar" must not be taken from "se[ar]ch")
@@ -443,7 +444,8 @@ enum WebEngine {
         s.allowHost = site.host
         _ = await s.load(start, timeout: 15)
         let cfg = site.cfg()
-        let end = Date().addingTimeInterval(22)
+        var empties = 0
+        let end = Date().addingTimeInterval(30)
         while Date() < end {
             try? await Task.sleep(nanoseconds: 300_000_000)
             if gen != searchGen || Task.isCancelled { return [] }
@@ -451,11 +453,25 @@ enum WebEngine {
             switch st?["s"] as? String {
             case nil, "nolib": s.inject()
             case "idle": s.run("__pu.startExtract(\(cfg))")
-            case "done": return songs(site, "", nil, st?["items"] as? [[String: Any]])
-            case "fail": return []
+            case "done":
+                let l = songs(site, "", nil, st?["items"] as? [[String: Any]])
+                if l.isEmpty && empties < 3 {
+                    // a single-page site often draws its feed a moment after the page opens: look again
+                    empties += 1
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if gen != searchGen || Task.isCancelled { return [] }
+                    s.run("__pu.startExtract(\(cfg))")
+                    continue
+                }
+                if l.isEmpty { lastDiag = "home page read, nothing found\n" + (await s.diag()) }
+                return l
+            case "fail":
+                lastDiag = "reading the home page failed: " + (st?["err"] as? String ?? "") + "\n" + (await s.diag())
+                return []
             default: break
             }
         }
+        lastDiag = "the home page timed out\n" + (await s.diag())
         return []
     }
 

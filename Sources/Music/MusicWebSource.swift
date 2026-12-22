@@ -831,6 +831,7 @@ enum WebEngine {
         private var started = false               // has the page we are waiting for started loading yet?
         private var waiter: CheckedContinuation<Bool, Never>?
         private var waitToken: UUID?
+        private var navTarget: WKNavigation?          // the page we are waiting for: a page that was cut short by it (the idle blank page) must not end the wait
 
         override init() {
             let c = WKWebViewConfiguration()
@@ -873,8 +874,8 @@ enum WebEngine {
             inject()
             if webView.url?.absoluteString != "about:blank" && started { finish(true) }
         }
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(false) }
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(false) }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if navigation === navTarget || navTarget == nil { finish(false) } }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if navigation === navTarget || navTarget == nil { finish(false) } }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { WebEngine.dropAll() }
 
         // pop-ups, alerts and permission questions are all refused
@@ -902,7 +903,7 @@ enum WebEngine {
             return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
                 waiter = c
                 waitToken = token
-                web.load(URLRequest(url: u))
+                navTarget = web.load(URLRequest(url: u))
                 DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
                     if let self, self.waitToken == token { self.finish(false) }
                 }

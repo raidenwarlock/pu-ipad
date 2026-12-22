@@ -300,6 +300,12 @@ struct OnlineNowPlayingView: View {
                 Spacer()
                 actionButton("list.bullet") { ui.push(.queue) }
                 Spacer()
+                if !s.id.hasPrefix("local:") {
+                    ShareLink(item: SongLink.shareText(for: s)) {
+                        Image(systemName: "square.and.arrow.up").font(.system(size: 20)).foregroundStyle(.white).frame(width: 44, height: 44)
+                    }
+                    Spacer()
+                }
                 actionButton("goforward") { online.skip(by: st.ffSecs) }
             }
             .padding(.top, 8).padding(.bottom, 12)

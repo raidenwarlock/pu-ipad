@@ -158,6 +158,38 @@ enum WebAccount {
             return HTTPCookie(properties: p)
         }
     }
+
+    // MARK: for the backup file (the file itself is locked with the user's passphrase)
+
+    /// The site's sign-in as the backup holds it (cookies the site gave the app; the app never knows the password).
+    static func exportSaved(_ s: WebSite) async -> Data? {
+        let live = await cookies(for: s.host)
+        let list = live.isEmpty ? readBackup(s) : live
+        if list.isEmpty { return nil }
+        let items = list.map { Saved(name: $0.name, value: $0.value, domain: $0.domain, path: $0.path,
+                                     expires: $0.expiresDate?.timeIntervalSince1970, secure: $0.isSecure, httpOnly: $0.isHTTPOnly) }
+        return try? JSONEncoder().encode(items)
+    }
+
+    /// Puts a saved sign-in back. Only cookies that belong to this very site are taken (a backup can never plant cookies for other sites).
+    static func importSaved(_ s: WebSite, _ data: Data, user: String?) async {
+        guard let items = try? JSONDecoder().decode([Saved].self, from: data) else { return }
+        let year = Date().addingTimeInterval(365 * 24 * 3600)
+        var list: [HTTPCookie] = []
+        for i in items {
+            var p: [HTTPCookiePropertyKey: Any] = [.name: i.name, .value: i.value, .domain: i.domain, .path: i.path.isEmpty ? "/" : i.path]
+            let exp = i.expires.map { Date(timeIntervalSince1970: $0) } ?? year
+            p[.expires] = exp > Date() ? exp : year
+            if i.secure { p[.secure] = "TRUE" }
+            if i.httpOnly { p[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+            if let c = HTTPCookie(properties: p), matches(c, host: s.host) { list.append(c) }
+        }
+        for c in list { await set(c) }
+        if !list.isEmpty { writeBackup(s, list) }
+        setState(s, signedIn: !list.isEmpty, user: user)
+        restored.insert(s.id)
+        changedEverywhere(s)
+    }
 }
 
 // MARK: - the visible sign-in page

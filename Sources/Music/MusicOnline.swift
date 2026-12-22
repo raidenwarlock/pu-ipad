@@ -758,6 +758,15 @@ final class OnlinePlayer: ObservableObject {
     private var nativeSrc = ""
     private var pictureTick = 0
     private var preparedFor = ""
+    /// Data saving: while the picture is hidden a website song is played at the site's lowest picture quality (it is only listened to).
+    @Published private(set) var videoBlocked = false
+    private var panelOpen = 0
+    private var blockOverride = false
+    private var lowFor = ""
+    private var lowBusy = false
+    private var lowTask: Task<Void, Never>?
+    private var raiseTask: Task<Void, Never>?
+    private let preloader = AVPlayer()
     private var startupUntil = Date.distantPast
     private var startupResumes = 0
     @Published private(set) var duration: Double = 0
@@ -796,6 +805,8 @@ final class OnlinePlayer: ObservableObject {
     var current: OnlineSong? { queue.indices.contains(index) ? queue[index] : nil }
 
     private init() {
+        _ = NetWatch.shared
+        preloader.isMuted = true
         timeObs = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             Task { @MainActor in self?.tick(t) }
         }
@@ -940,6 +951,7 @@ final class OnlinePlayer: ObservableObject {
         guardTask?.cancel()
         startupUntil = .distantPast; startupResumes = 0
         hasVideo = false; videoIsPage = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
+        lowFor = ""; lowBusy = false; lowTask?.cancel(); raiseTask?.cancel()
         if failures == 0 { trace = "" }
         // saved on this iPad: play that file, no link and no internet needed
         if !song.id.hasPrefix("local:"), let f = OnlineDownloads.shared.url(for: song.id) {
@@ -1023,7 +1035,8 @@ final class OnlinePlayer: ObservableObject {
             nativeSrc = a.src
             loading = true
             note("app player (was ready)")
-            attach(song, a.url, headers: a.headers)
+            preloader.replaceCurrentItem(with: nil)
+            attach(song, a.url, headers: a.headers, ready: a.item)
             return
         }
         let token = UUID()
@@ -1168,8 +1181,56 @@ final class OnlinePlayer: ObservableObject {
     func prepareVideo() async {
         guard let song = current, nativeWebId == song.id || videoIsPage, preparedFor != song.id else { return }
         preparedFor = song.id
+        if !blockOverride, OnlinePrefs.videoWifiOnly, !NetWatch.shared.onWifi { videoBlocked = true }
+        if videoBlocked { return }                                // Wi-Fi only: stay at the lowest quality
+        lowTask?.cancel()
+        var waited = 0
+        while lowBusy, waited < 30 { try? await Task.sleep(nanoseconds: 300_000_000); waited += 1 }      // let a quality change in progress finish first
+        guard current?.id == song.id, panelOpen > 0 else { return }
         let pref = OnlinePrefs.webQuality
         await changeQuality(pref == "max" ? nil : pref, id: song.id)
+    }
+
+    /// "Show anyway" on mobile data: this once the picture is shown at the quality the user chose.
+    func showVideoAnyway() {
+        blockOverride = true
+        videoBlocked = false
+        preparedFor = ""
+        Task { @MainActor in await prepareVideo() }
+    }
+
+    /// The video panel appeared / went away. Open: the quality the user chose. Closed for a few seconds: back to the lowest (data saving).
+    func panelOpened() {
+        panelOpen += 1
+        raiseTask?.cancel()
+        videoBlocked = !blockOverride && OnlinePrefs.videoWifiOnly && !NetWatch.shared.onWifi
+    }
+    func panelClosed() {
+        panelOpen = max(0, panelOpen - 1)
+        if panelOpen == 0 { blockOverride = false }
+        guard panelOpen == 0, OnlinePrefs.saveData, let id = current?.id else { return }
+        raiseTask?.cancel()
+        raiseTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, self.panelOpen == 0, self.current?.id == id, self.nativeWebId == id else { return }
+            self.lowFor = ""
+            self.preparedFor = ""
+            self.lowerQuality(id)
+        }
+    }
+
+    /// A website song that only plays (nobody watches): take the site's lowest picture quality so far less data is used.
+    private func lowerQuality(_ id: String) {
+        guard OnlinePrefs.saveData, panelOpen == 0, !videoIsPage, lowFor != id else { return }
+        lowFor = id
+        lowBusy = true
+        lowTask?.cancel()
+        lowTask = Task { @MainActor in
+            defer { if self.lowFor == id { self.lowBusy = false } }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, self.current?.id == id, self.nativeWebId == id, self.panelOpen == 0 else { return }
+            await self.changeQuality(nil, id: id, low: true)
+        }
     }
 
     /// nil = the highest.
@@ -1180,13 +1241,13 @@ final class OnlinePlayer: ObservableObject {
         Task { @MainActor in await changeQuality(label, id: song.id) }
     }
 
-    private func changeQuality(_ label: String?, id: String) async {
-        qualityBusy = true
-        defer { qualityBusy = false }
+    private func changeQuality(_ label: String?, id: String, low: Bool = false) async {
+        if !low { qualityBusy = true }
+        defer { if !low { qualityBusy = false } }
         let before = nativeSrc
-        guard let r = await WebEngine.quality(label == nil ? "max" : "set", label: label ?? "") else { note("quality: the page is not there"); return }
+        guard let r = await WebEngine.quality(low ? "min" : (label == nil ? "max" : "set"), label: label ?? "") else { if !low { note("quality: the page is not there") }; return }
         if current?.id == id { videoQualities = r.list }
-        if r.list.isEmpty { note("quality: none found on the page"); return }
+        if r.list.isEmpty { if !low { note("quality: none found on the page") }; return }
         if videoIsPage { return }                                  // the page changes its own picture
         // the page changes its video address a moment after the choice: take the new one
         for _ in 0..<16 {
@@ -1225,7 +1286,7 @@ final class OnlinePlayer: ObservableObject {
         nativeSrc = url.absoluteString
         watchVideo(item, id: id)
         OnlineEQ.shared.attach(to: item, asset: asset)
-        note("quality switched")
+        if lowFor != id || panelOpen > 0 { note("quality switched") }
     }
 
     private func note(_ s: String) {
@@ -1251,12 +1312,12 @@ final class OnlinePlayer: ObservableObject {
         }
     }
 
-    private func attach(_ song: OnlineSong, _ url: URL, headers: [String: String]? = nil) {
+    private func attach(_ song: OnlineSong, _ url: URL, headers: [String: String]? = nil, ready: AVPlayerItem? = nil) {
         var opts: [String: Any] = [AVURLAssetHTTPUserAgentKey: WebEngine.userAgent]
         if let headers { opts["AVURLAssetHTTPHeaderFieldsKey"] = headers }
-        let asset = AVURLAsset(url: url, options: opts)
-        let item = AVPlayerItem(asset: asset)
-        itemObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+        let asset = (ready?.asset as? AVURLAsset) ?? AVURLAsset(url: url, options: opts)
+        let item = ready ?? AVPlayerItem(asset: asset)
+        itemObs = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
             let st = it.status
             Task { @MainActor in
                 guard let self, self.player.currentItem === it else { return }
@@ -1276,7 +1337,7 @@ final class OnlinePlayer: ObservableObject {
         player.play()
         if headers != nil { watchVideo(item, id: song.id) }
         OnlineEQ.shared.attach(to: item, asset: asset)            // the app's equalizer, bass and 3D on streamed songs too
-        if headers != nil { startupUntil = Date().addingTimeInterval(12); startupResumes = 0; protectOutput(song.id) }
+        if headers != nil { startupUntil = Date().addingTimeInterval(12); startupResumes = 0; protectOutput(song.id); lowerQuality(song.id) }
         if !song.id.hasPrefix("local:") { settings?.pushRecent(song) }
         artwork = nil
         updateNowPlaying()
@@ -1363,7 +1424,7 @@ final class OnlinePlayer: ObservableObject {
 
     // MARK: the next song, found while this one plays
 
-    private struct Ahead { let id: String; let url: URL; let src: String; let headers: [String: String]; let at: Date }
+    private struct Ahead { let id: String; let url: URL; let src: String; let headers: [String: String]; let at: Date; let item: AVPlayerItem? }
     private var ahead: Ahead?
     private var aheadTask: Task<Void, Never>?
     private var kickTask: Task<Void, Never>?
@@ -1374,33 +1435,39 @@ final class OnlinePlayer: ObservableObject {
         guard !webMode, let cur = current, nativeWebId == cur.id else { return }
         kickTask?.cancel()
         kickTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             if Task.isCancelled { return }
             self.prefetchNext()
         }
     }
 
+    private var aheadRunning = ""
+
     private func prefetchNext() {
-        guard OnlinePrefs.webNative, !webMode, active, wantPlay, let cur = current, nativeWebId == cur.id, preparedFor != cur.id else { return }
+        guard OnlinePrefs.webNative, !webMode, active, wantPlay, let cur = current, nativeWebId == cur.id else { return }
         let ni = index + 1 < queue.count ? index + 1 : (repeatMode == 1 && !queue.isEmpty ? 0 : -1)
         guard ni >= 0, queue.indices.contains(ni), ni != index else { return }
         let song = queue[ni]
         guard WebEngine.isWebSong(song), !pageOnly.contains(song.id), !OnlineDownloads.shared.has(song.id) else { return }
         if let a = ahead, a.id == song.id, Date().timeIntervalSince(a.at) < 480 { return }
+        if aheadRunning == song.id { return }
         aheadTask?.cancel()
+        aheadRunning = song.id
         let curId = cur.id
+        // The address is looked for in a SPARE hidden page, so the page that plays keeps the current song (its picture quality can still change).
         aheadTask = Task { @MainActor in
-            guard let played = await WebEngine.play(song, native: true), !Task.isCancelled, self.current?.id == curId else { return }
-            var found = played.src
-            if found.isEmpty, let sn = await WebEngine.sniffedMedia() { found = sn }
-            guard !found.isEmpty, SecureStream.allowed(found), let u = URL(string: found), !Task.isCancelled, self.current?.id == curId else {
-                if self.current?.id == curId, self.preparedFor != curId { WebEngine.stopPlayer() }
-                return
-            }
-            let headers = await WebEngine.audioHeaders(src: found, referer: WebRef.parse(song.stream).url)
-            guard !Task.isCancelled, self.current?.id == curId else { return }
-            if self.preparedFor != curId { WebEngine.stopPlayer() }       // the page did its job: only the address is kept
-            self.ahead = Ahead(id: song.id, url: u, src: found, headers: headers, at: Date())
+            defer { if self.aheadRunning == song.id { self.aheadRunning = "" } }
+            guard let got = await WebEngine.prefetch(song), !Task.isCancelled, self.current?.id == curId, let u = URL(string: got.src) else { return }
+            // the start of the file is fetched and a few seconds are buffered now, so the next song starts without a gap
+            var opts: [String: Any] = [AVURLAssetHTTPUserAgentKey: WebEngine.userAgent]
+            opts["AVURLAssetHTTPHeaderFieldsKey"] = got.headers
+            let asset = AVURLAsset(url: u, options: opts)
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 15
+            self.preloader.isMuted = true
+            self.preloader.automaticallyWaitsToMinimizeStalling = false
+            self.preloader.replaceCurrentItem(with: item)
+            self.ahead = Ahead(id: song.id, url: u, src: got.src, headers: got.headers, at: Date(), item: item)
             self.note("next song ready")
         }
     }
@@ -1493,6 +1560,8 @@ final class OnlinePlayer: ObservableObject {
         guardTask?.cancel()
         startupUntil = .distantPast; trace = ""
         hasVideo = false; videoIsPage = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
+        lowFor = ""; lowBusy = false; lowTask?.cancel(); raiseTask?.cancel()
+        aheadTask?.cancel(); ahead = nil; preloader.replaceCurrentItem(with: nil)
         webToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1618,6 +1687,7 @@ struct MorePage: View {
     @State private var mixes: [OnlineCollection] = []
     @State private var mixesLoading = false
     @State private var suggestions: [String] = []
+    @State private var recentSearches = RecentSearches.list
     @State private var suggestTask: Task<Void, Never>?
     @ObservedObject private var saved = OnlineDownloads.shared
     @FocusState private var focused: Bool
@@ -1662,6 +1732,7 @@ struct MorePage: View {
             .padding(.horizontal, 16).padding(.top, 8)
 
             if !suggestions.isEmpty && focused { suggestionList }
+            else if !searching && !recentSearches.isEmpty { recentSearchList }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1940,6 +2011,34 @@ struct MorePage: View {
         .transition(.opacity)
     }
 
+    /// The last searches, under the search bar while nothing is typed.
+    private var recentSearchList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("RECENT SEARCHES").font(.system(size: 11, weight: .semibold)).foregroundStyle(st.accentColor)
+                Spacer()
+                Button("Clear") { RecentSearches.clear(); recentSearches = [] }.font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
+            }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 4)
+            ForEach(recentSearches.prefix(6), id: \.self) { s in
+                HStack(spacing: 10) {
+                    Button { q = s; suggestions = []; run() } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "clock.arrow.circlepath").font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
+                            Text(s).font(.system(size: 15)).foregroundStyle(.white).lineLimit(1)
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }
+                    Button { RecentSearches.remove(s); recentSearches = RecentSearches.list } label: {
+                        Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(.white.opacity(0.4)).frame(width: 28, height: 28)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 4)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.07)))
+        .padding(.horizontal, 16).padding(.top, 6)
+    }
+
     private func fetchSuggestions(_ v: String) {
         suggestTask?.cancel()
         let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1962,7 +2061,7 @@ struct MorePage: View {
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
         task?.cancel()
         guard !t.isEmpty else { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
-        if !keepKeyboard { focused = false }
+        if !keepKeyboard { focused = false; RecentSearches.add(t); recentSearches = RecentSearches.list }
         lastQuery = t
         searched = true
         var chosen = OnlineSource.all(st.onlineSources).filter { includes($0.id) && (webToo || $0.kind != .web) }
@@ -2198,6 +2297,7 @@ struct OnlineSourcesPage: View {
                                     Button { OnlinePrefs.removeWebSite(w.id); rev += 1 } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
                                 }
                                 WebLoginRow(site: w) { loginSite = w }
+                                SiteHealthRow(site: w)
                             }
                             .padding(.vertical, 4)
                         }
@@ -2211,6 +2311,15 @@ struct OnlineSourcesPage: View {
                         Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 })).tint(st.accentColor)
                         note("HTTPS links only, nothing that points into your own network, no cookies or cache, a size limit on search answers, and each song's link is checked (where it really goes, and that it is audio) before it plays.")
                     }
+
+                    card("DATA SAVING") {
+                        Toggle("Save data while only listening", isOn: Binding(get: { OnlinePrefs.saveData }, set: { OnlinePrefs.saveData = $0; rev += 1 })).tint(st.accentColor)
+                        note("A song from your websites is a video. While the picture is hidden it plays at the site's lowest picture quality (the sound stays), and the best quality is used again when you open the video.")
+                        Toggle("Show the video only on Wi-Fi", isOn: Binding(get: { OnlinePrefs.videoWifiOnly }, set: { OnlinePrefs.videoWifiOnly = $0; rev += 1 })).tint(st.accentColor)
+                        note("On mobile data (or Personal Hotspot, or Low Data Mode) the video panel stays closed unless you tap Show anyway.")
+                    }
+
+                    card("BACKUP AND RESTORE") { BackupCard() }
 
                     card("FILTERS") {
                         Toggle("Block ads", isOn: Binding(get: { OnlinePrefs.adBlock }, set: { OnlinePrefs.adBlock = $0; rev += 1 })).tint(st.accentColor)

@@ -87,6 +87,7 @@ struct MusicRootView: View {
     @State private var sorted: [Song] = []
     @State private var renameText = ""
     @State private var newName = ""
+    @State private var linkSong: OnlineSong?
 
     var body: some View {
         ZStack {
@@ -119,7 +120,15 @@ struct MusicRootView: View {
         .environmentObject(OnlinePlayer.shared)
         .tint(st.accentColor)
         .preferredColorScheme(.dark)
-        .onAppear { OnlinePlayer.shared.bind(local: player, settings: st); rebuild(); lib.reload() }
+        .onAppear { OnlinePlayer.shared.bind(local: player, settings: st); rebuild(); lib.reload(); linkSong = SongLink.pending; SongLink.pending = nil }
+        // a song shared as a link opened in the app: ask first, then play it
+        .onReceive(NotificationCenter.default.publisher(for: .puSongLink)) { _ in linkSong = SongLink.pending; SongLink.pending = nil }
+        .alert("Play this song?", isPresented: Binding(get: { linkSong != nil }, set: { if !$0 { linkSong = nil } })) {
+            Button("Play") { if let s = linkSong { OnlinePlayer.shared.play([s], start: 0) }; linkSong = nil }
+            Button("Cancel", role: .cancel) { linkSong = nil }
+        } message: {
+            Text(linkSong.map { "\($0.title)" + ($0.artist.isEmpty ? "" : " – \($0.artist)") + "\nfrom a shared link (\($0.source))" } ?? "")
+        }
         .onDisappear { SelectionState.shared.clear() }
         .onReceive(OnlinePlayer.shared.$errorNote) { n in
             if let n { ui.toast(n, color: .orange); OnlinePlayer.shared.errorNote = nil }

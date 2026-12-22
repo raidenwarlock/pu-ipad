@@ -256,7 +256,7 @@ enum WebEngine {
         return out
     }
 
-    private static func refreshRules(_ s: Session) async {
+    private static func refreshRules(_ s: Session, playing: Bool = false) async {
         if safeRules == nil {
             safeRules = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "pu_web_rules_safe_v2", encodedContentRuleList: ruleJSON(ads: false))
         }
@@ -266,7 +266,7 @@ enum WebEngine {
         let ucc = s.web.configuration.userContentController
         ucc.removeAllContentRuleLists()
         if let safeRules { ucc.add(safeRules) }
-        if OnlinePrefs.adBlock, s === playS, let adRules { ucc.add(adRules) }
+        if OnlinePrefs.adBlock, s === playS || playing, let adRules { ucc.add(adRules) }
     }
 
     private static func ruleJSON(ads: Bool) -> String {
@@ -313,6 +313,19 @@ enum WebEngine {
     static func search(_ site: WebSite, _ q: String) async -> [OnlineSong] { await runSearch(site, q) }
 
     private static func runSearch(_ site: WebSite, _ q: String) async -> [OnlineSong] {
+        let t0 = Date()
+        lastDiag = ""
+        let r = await runSearchInner(site, q)
+        // how this website did (shown under it in Online sources)
+        if !Task.isCancelled, SecureStream.allowed(site.home) {
+            let n = r.count + (colls[site.id]?.count ?? 0)
+            SiteHealth.record(site.id, finished: completeBySite[site.id] != false, count: n,
+                              ms: Int(Date().timeIntervalSince(t0) * 1000), diag: n == 0 ? lastDiag : "")
+        }
+        return r
+    }
+
+    private static func runSearchInner(_ site: WebSite, _ q: String) async -> [OnlineSong] {
         guard SecureStream.allowed(site.home) else { return [] }
         let first = await attempt(site, q, useSearchUrl: true)
         if !first.songs.isEmpty || !(colls[site.id] ?? []).isEmpty || Task.isCancelled {
@@ -594,16 +607,32 @@ enum WebEngine {
     // ------------------------------------------------------------ playing
 
     /// Opens the song in the hidden browser and waits until the page's player is really playing.
-    static func play(_ song: OnlineSong, native: Bool) async -> Played? {
+    static func play(_ song: OnlineSong, native: Bool) async -> Played? { await playCore(song, native: native, spare: nil) }
+
+    /// Finds the audio address of a song in a SPARE hidden page (not the one that plays), so the next song can be made ready while this one plays
+    /// and the page that plays keeps the current song (its picture quality can still be changed).
+    static func prefetch(_ song: OnlineSong) async -> (src: String, headers: [String: String])? {
+        let (s, i) = await leaseTab()
+        defer { s.run("window.__pu&&__pu.cmd&&__pu.cmd('pause',0)"); returnTab(i) }
+        guard let played = await playCore(song, native: true, spare: s), !Task.isCancelled else { return nil }
+        var found = played.src
+        if found.isEmpty, let sn = await sniffedMedia(s) { found = sn }
+        guard !found.isEmpty, SecureStream.allowed(found), !Task.isCancelled else { return nil }
+        let headers = await audioHeaders(src: found, referer: WebRef.parse(song.stream).url)
+        return (found, headers)
+    }
+
+    private static func playCore(_ song: OnlineSong, native: Bool, spare: Session?) async -> Played? {
         guard let site = siteFor(song) else { return nil }
         let ref = WebRef.parse(song.stream)
         guard SecureStream.allowed(ref.url) else { return nil }
         if isAudioFile(ref.url) { return Played(src: ref.url) }          // already a direct audio link: no page needed
-        playGen += 1
+        let main = spare == nil
+        if main { playGen += 1 }
         let gen = playGen
-        let s = player()
+        let s = spare ?? player()
         await WebAccount.restoreIfNeeded(site)
-        await refreshRules(s)
+        await refreshRules(s, playing: true)
         s.allowHost = site.host
         _ = await s.load(videoPage(ref.url), timeout: 20)
         let cfg = site.cfg()
@@ -613,7 +642,7 @@ enum WebEngine {
         let end = Date().addingTimeInterval(34)
         while Date() < end {
             try? await Task.sleep(nanoseconds: 300_000_000)
-            if gen != playGen || Task.isCancelled { return nil }
+            if (main && gen != playGen) || Task.isCancelled { return nil }
             let st = await s.state()
             switch st?["s"] as? String {
             case nil, "nolib": s.inject()
@@ -718,8 +747,8 @@ enum WebEngine {
     static var lastSniff = ""
 
     /// The audio address the page asked for when its player shows a blob: address: the last HLS playlist, else the last audio / video file.
-    static func sniffedMedia() async -> String? {
-        guard let s = playS,
+    static func sniffedMedia(_ session: Session? = nil) async -> String? {
+        guard let s = session ?? playS,
               let raw = await s.evalString("JSON.stringify((window.__puSniff||[]).concat(performance.getEntriesByType('resource').map(function(e){return e.name})))"),
               let data = raw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { lastSniff = "nothing to read"; return nil }
         func path(_ u: String) -> String { (u.split(separator: "?").first.map(String.init) ?? u).lowercased() }

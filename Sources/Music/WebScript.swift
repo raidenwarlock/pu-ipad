@@ -1119,7 +1119,7 @@ enum WebScript {
             var l = await api.qualities();
             job.list = (l || []).map(function (x) { return typeof x === 'string' ? x : (x && (x.label || x.id)) || ''; }).filter(Boolean);
             job.list.sort(function (a, b) { return rank(b) - rank(a); });
-            var pickA = what === 'max' ? job.list[0] : label;
+            var pickA = what === 'max' ? job.list[0] : (what === 'min' ? job.list[job.list.length - 1] : label);
             if (pickA && typeof api.setQuality === 'function') await api.setQuality(pickA);
             job.s = 'done'; return;
           }
@@ -1142,6 +1142,7 @@ enum WebScript {
           job.list = opts.map(function (o) { return o.label; });
           var pick = null;
           if (what === 'max') pick = opts[0];
+          else if (what === 'min') pick = opts[opts.length - 1];
           else for (var i = 0; i < opts.length; i++) if (opts[i].label.toLowerCase() === String(label).toLowerCase()) pick = opts[i];
           if (pick) { try { pick.el.click(); } catch (e) {} await sleep$(500); }
           try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) {}

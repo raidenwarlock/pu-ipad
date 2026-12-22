@@ -273,6 +273,15 @@ struct RootView: View {
 
     /// probablyuseless://open/<page> (home-screen widgets), magnet links and .torrent files.
     private func route(_ url: URL) {
+        // a song shared from Now playing: probablyuseless://song?d=…
+        if url.scheme?.lowercased() == WidgetBridge.scheme, url.host?.lowercased() == "song" {
+            if let song = SongLink.parse(url) {
+                SongLink.pending = song
+                openAppWindow("music", title: "Music", openWindow, fromWidget: true)
+                NotificationCenter.default.post(name: .puSongLink, object: nil)
+            }
+            return
+        }
         if url.scheme?.lowercased() == WidgetBridge.scheme {
             let page = url.lastPathComponent.lowercased()
             switch page {

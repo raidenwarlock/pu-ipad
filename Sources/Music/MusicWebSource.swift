@@ -442,8 +442,18 @@ enum WebEngine {
     }
 
     /// The songs of one of the site's playlists (its page is opened in the hidden browser and read like a results page).
+    /// The title of the page the last playlist was read from (a playlist opened from a pasted link is named with it).
+    static var lastPlaylistTitle = ""
+
+    /// The title of the page the player is on.
+    static func pageTitle() async -> String? {
+        guard let s = playS, let t = await s.evalString("document.title"), !t.isEmpty else { return nil }
+        return t
+    }
+
     static func playlistTracks(_ site: WebSite, _ url: String) async -> [OnlineSong] {
         guard SecureStream.allowed(url) else { return [] }
+        lastPlaylistTitle = ""
         searchGen += 1
         searchBusy += 1; defer { searchBusy -= 1 }
         let gen = searchGen
@@ -461,7 +471,9 @@ enum WebEngine {
             switch st?["s"] as? String {
             case nil, "nolib": s.inject()
             case "idle": s.run("__pu.startPlaylist(\(cfg))")
-            case "done": return songs(site, "", nil, st?["items"] as? [[String: Any]])
+            case "done":
+                lastPlaylistTitle = (await s.evalString("document.title")) ?? ""
+                return songs(site, "", nil, st?["items"] as? [[String: Any]])
             case "fail": return []
             default: break
             }

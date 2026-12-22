@@ -767,6 +767,14 @@ final class OnlinePlayer: ObservableObject {
     private var lowTask: Task<Void, Never>?
     private var raiseTask: Task<Void, Never>?
     private let preloader = AVPlayer()
+    // auto radio, crossfade, favourites
+    private var radioFor = ""
+    private var radioTask: Task<Void, Never>?
+    private var radioHistory = Set<String>()
+    private var crossing = false
+    private var crossItemId = ""
+    private var crossTimer: Timer?
+    private var countedFor = ""
     private var startupUntil = Date.distantPast
     private var startupResumes = 0
     @Published private(set) var duration: Double = 0
@@ -823,7 +831,7 @@ final class OnlinePlayer: ObservableObject {
                 }
                 self.playing = s != .paused
                 self.loading = s == .waitingToPlayAtSpecifiedRate
-                if s == .playing { self.releaseAwake(); self.kickAhead() }
+                if s == .playing { self.releaseAwake(); self.kickAhead(); self.fillRadio() }
                 self.updateNowPlaying()
             }
         }
@@ -873,6 +881,10 @@ final class OnlinePlayer: ObservableObject {
         let d = player.currentItem?.duration.seconds ?? 0
         let nd = (d.isFinite && d > 0) ? d : (current?.duration ?? 0)
         if abs(nd - duration) > 0.5 { duration = nd }
+        if let cur = current {
+            if countedFor != cur.id, s > min(30, max(nd * 0.5, 8)) { countedFor = cur.id; registerPlay(cur) }
+            maybeCrossfade(pos: s, dur: nd, cur: cur)
+        }
     }
 
     // MARK: transport
@@ -883,6 +895,8 @@ final class OnlinePlayer: ObservableObject {
         unshuffled = []
         failures = 0
         adsSkipped = 0
+        radioFor = ""; radioHistory = []; radioTask?.cancel()
+        finishCrossfade(keepItem: false)
         load(start)
         if shuffle { shuffleQueue() }
     }
@@ -948,6 +962,8 @@ final class OnlinePlayer: ObservableObject {
         clock.position = 0
         duration = song.duration
         wantPlay = true
+        countedFor = ""
+        if crossing, song.id != crossItemId { finishCrossfade(keepItem: false) }
         guardTask?.cancel()
         startupUntil = .distantPast; startupResumes = 0
         hasVideo = false; videoIsPage = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
@@ -1034,17 +1050,20 @@ final class OnlinePlayer: ObservableObject {
             nativeWebId = song.id
             nativeSrc = a.src
             loading = true
-            note("app player (was ready)")
+            note(crossing ? "app player (crossfaded)" : "app player (was ready)")
+            finishCrossfade(keepItem: true)
             preloader.replaceCurrentItem(with: nil)
             attach(song, a.url, headers: a.headers, ready: a.item)
             return
         }
+        if crossing { finishCrossfade(keepItem: false) }
         let token = UUID()
         webToken = token
         let native = OnlinePrefs.webNative && !pageOnly.contains(song.id)
         Task { @MainActor in
             let played = await WebEngine.play(song, native: native)
             guard self.webToken == token, self.webMode else { return }
+            if played != nil, song.title == LinkImport.songTitle, let raw = await WebEngine.pageTitle(), self.webToken == token { self.retitle(song, raw) }
             var found = played?.src ?? ""
             if native, played != nil, found.isEmpty, let sn = await WebEngine.sniffedMedia() {       // the page's player shows a blob: address: use the one it fetched
                 guard self.webToken == token, self.webMode else { return }
@@ -1498,12 +1517,130 @@ final class OnlinePlayer: ObservableObject {
         }
         if index + 1 < queue.count { load(index + 1) }
         else if repeatMode == 1, !queue.isEmpty { load(0) }
-        else if webMode { playing = false; clock.position = 0; WebEngine.command("pause"); WebEngine.command("seek", 0); updateNowPlaying() }
+        else if OnlinePrefs.autoRadio, repeatMode == 0, let cur = current, !cur.id.hasPrefix("local:") { radioContinue(cur) }
+        else { stopAtEnd() }
+    }
+
+    private func stopAtEnd() {
+        if webMode { playing = false; clock.position = 0; WebEngine.command("pause"); WebEngine.command("seek", 0); updateNowPlaying() }
         else { player.seek(to: .zero); player.pause(); updateNowPlaying() }
+    }
+
+    // MARK: auto radio: when the queue runs out, songs like the last one are added
+
+    /// While the LAST song of the queue plays, look for similar songs already, so the next one starts without a gap.
+    private func fillRadio() {
+        guard OnlinePrefs.autoRadio, repeatMode == 0, let cur = current, index == queue.count - 1, radioFor != cur.id, !cur.id.hasPrefix("local:") else { return }
+        radioFor = cur.id
+        radioTask?.cancel()
+        let custom = settings?.onlineSources ?? []
+        let snapshot = queue, history = radioHistory
+        radioTask = Task { @MainActor in
+            let more = await OnlineRadio.similar(to: cur, queue: snapshot, custom: custom, history: history)
+            guard !Task.isCancelled, self.current?.id == cur.id, self.index == self.queue.count - 1, !more.isEmpty else { return }
+            self.queue.append(contentsOf: more)
+            self.radioHistory.formUnion(more.map(\.id))
+            self.note("radio: \(more.count) similar songs added")
+        }
+    }
+
+    /// The queue ended before the radio had anything (the song played in the website's page, or the search was slow): look now, then go on.
+    private func radioContinue(_ cur: OnlineSong) {
+        holdAwake(); activateSession()
+        note("queue ended: looking for similar songs")
+        radioTask?.cancel()
+        let custom = settings?.onlineSources ?? []
+        let snapshot = queue, history = radioHistory
+        radioTask = Task { @MainActor in
+            let more = await OnlineRadio.similar(to: cur, queue: snapshot, custom: custom, history: history)
+            guard !Task.isCancelled, self.current?.id == cur.id else { return }
+            if more.isEmpty { self.releaseAwake(); self.stopAtEnd(); return }
+            self.queue.append(contentsOf: more)
+            self.radioHistory.formUnion(more.map(\.id))
+            self.radioFor = cur.id
+            self.load(self.index + 1)
+        }
+    }
+
+    // MARK: crossfade: the next song (already made ready) fades in while the end of this one fades out
+
+    private func maybeCrossfade(pos: Double, dur: Double, cur: OnlineSong) {
+        let n = Double(OnlinePrefs.crossfadeSecs)
+        guard n > 0, !crossing, playing, wantPlay, repeatMode != 2, nativeWebId == cur.id, dur > n * 2 + 6, dur - pos <= n, dur - pos > 0.4 else { return }
+        let ni = index + 1 < queue.count ? index + 1 : (repeatMode == 1 && !queue.isEmpty ? 0 : -1)
+        guard ni >= 0, queue.indices.contains(ni), ni != index else { return }
+        let next = queue[ni]
+        guard let a = ahead, a.id == next.id, let item = a.item, item.status != .failed, Date().timeIntervalSince(a.at) < 600 else { return }
+        crossing = true
+        crossItemId = next.id
+        note("crossfade")
+        preloader.volume = 0
+        preloader.isMuted = false
+        preloader.play()
+        let t0 = Date()
+        let secs = max(dur - pos, 0.5)
+        crossTimer?.invalidate()
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] tm in
+            Task { @MainActor in
+                guard let self, self.crossing else { tm.invalidate(); return }
+                let p = min(1, Date().timeIntervalSince(t0) / secs)
+                self.player.volume = Float(cos(p * .pi / 2))
+                self.preloader.volume = Float(sin(p * .pi / 2))
+                if p >= 1 { tm.invalidate() }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        crossTimer = t
+    }
+
+    /// The fade is over or was cancelled. keepItem: the next song's item goes on playing (it is handed to the player).
+    private func finishCrossfade(keepItem: Bool) {
+        crossTimer?.invalidate(); crossTimer = nil
+        guard crossing else { return }
+        crossing = false
+        player.volume = 1
+        preloader.volume = 1
+        preloader.pause()
+        if !keepItem {
+            preloader.currentItem?.seek(to: .zero, completionHandler: nil)
+            preloader.isMuted = true
+        }
+    }
+
+    // MARK: songs you play often are saved on the iPad
+
+    /// A song was listened to for a while: count it, and save it when it reached the number of plays set in Online sources.
+    private func registerPlay(_ song: OnlineSong) {
+        guard !song.id.hasPrefix("local:") else { return }
+        let n = PlayCounts.bump(song.id)
+        guard OnlinePrefs.autoSave, n >= OnlinePrefs.autoSaveCount, !song.isPreview else { return }
+        let dl = OnlineDownloads.shared
+        if dl.has(song.id) || dl.progress[song.id] != nil { return }
+        if OnlinePrefs.autoSaveWifi, !NetWatch.shared.onWifi { return }
+        if AutoSaved.summary.count >= 150 { return }
+        guard !webMode, let src = (player.currentItem?.asset as? AVURLAsset)?.url, !src.isFileURL else { return }
+        let native = nativeWebId == song.id
+        let id = song.id
+        Task { @MainActor in
+            var headers: [String: String]? = nil
+            if native { headers = await WebEngine.audioHeaders(src: src.absoluteString, referer: WebRef.parse(song.stream).url) }
+            _ = await dl.download(song, from: src, headers: headers)
+            if dl.has(id) { AutoSaved.add(id); self.note("saved on this iPad (played \(n) times)") }
+        }
+    }
+
+    /// A song opened from a pasted link had no name: take it from the website's page.
+    private func retitle(_ song: OnlineSong, _ raw: String) {
+        let t = LinkImport.clean(raw, site: WebEngine.siteFor(song)?.name)
+        guard !t.isEmpty, let i = queue.firstIndex(where: { $0.id == song.id }) else { return }
+        queue[i].title = t
+        settings?.pushRecent(queue[i])
+        updateNowPlaying()
     }
 
     func pause() {
         wantPlay = false
+        if crossing { preloader.pause() }
         startupUntil = .distantPast
         if webMode {
             cmdAt = Date()
@@ -1525,6 +1662,7 @@ final class OnlinePlayer: ObservableObject {
             updateNowPlaying()
             return
         }
+        if crossing { preloader.play() }
         player.play()
     }
     func toggle() { playing ? pause() : resume() }
@@ -1541,6 +1679,7 @@ final class OnlinePlayer: ObservableObject {
             updateNowPlaying()
             return
         }
+        if crossing { finishCrossfade(keepItem: false) }
         player.seek(to: CMTime(seconds: max(0, s), preferredTimescale: 600)) { [weak self] _ in Task { @MainActor in self?.updateNowPlaying() } }
     }
 
@@ -1561,7 +1700,7 @@ final class OnlinePlayer: ObservableObject {
         startupUntil = .distantPast; trace = ""
         hasVideo = false; videoIsPage = false; videoQualities = []; preparedFor = ""; videoObs = nil; nativeSrc = ""
         lowFor = ""; lowBusy = false; lowTask?.cancel(); raiseTask?.cancel()
-        aheadTask?.cancel(); ahead = nil; preloader.replaceCurrentItem(with: nil)
+        aheadTask?.cancel(); ahead = nil; finishCrossfade(keepItem: false); preloader.replaceCurrentItem(with: nil); radioTask?.cancel()
         webToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1688,6 +1827,7 @@ struct MorePage: View {
     @State private var mixesLoading = false
     @State private var suggestions: [String] = []
     @State private var recentSearches = RecentSearches.list
+    @State private var askLink: LinkImport.Link?
     @State private var suggestTask: Task<Void, Never>?
     @ObservedObject private var saved = OnlineDownloads.shared
     @FocusState private var focused: Bool
@@ -1721,6 +1861,11 @@ struct MorePage: View {
                 TextField("Search songs online", text: $q)
                     .focused($focused).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.search).onSubmit { suggestions = []; run() }
+                if q.isEmpty, UIPasteboard.general.hasStrings {
+                    Button {
+                        if let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { q = s; run() }
+                    } label: { Image(systemName: "doc.on.clipboard").foregroundStyle(.white.opacity(0.5)) }
+                }
                 if !q.isEmpty {
                     Button { q = ""; results = []; collections = []; searched = false; task?.cancel(); loading = false; lastQuery = ""; suggestions = []; suggestTask?.cancel() } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.5))
@@ -1783,6 +1928,11 @@ struct MorePage: View {
             Task { await loadMixes(force: true) }
         }
         .sheet(item: $openColl) { c in OnlineCollectionSheet(coll: c).environmentObject(st).environmentObject(online).environmentObject(ui) }
+        .confirmationDialog("What is this link?", isPresented: Binding(get: { askLink != nil }, set: { if !$0 { askLink = nil } }), titleVisibility: .visible, presenting: askLink) { l in
+            Button("A playlist: import its songs") { openColl = LinkImport.collection(l) }
+            Button("One song: play it") { online.play([LinkImport.song(l)], start: 0) }
+            Button("Cancel", role: .cancel) {}
+        } message: { l in Text(l.site.name) }
         .onAppear {
             (q, results, searched, filter) = ui.onlineCache
             let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1980,6 +2130,7 @@ struct MorePage: View {
         let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
         if t == lastQuery { return }
         if t.isEmpty { task?.cancel(); results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
+        if LinkImport.looksLikeLink(t) { task?.cancel(); loading = false; return }          // a link is opened when you press search, not searched for while typing
         task?.cancel()
         loading = true
         task = Task { @MainActor in
@@ -2044,7 +2195,7 @@ struct MorePage: View {
         let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
         let sites = OnlineSource.all(st.onlineSources).filter { $0.kind == .web && includes($0.id) }
             .compactMap { src in OnlinePrefs.webSites.first { "web:" + $0.id == src.id } }
-        guard t.count >= 2, !sites.isEmpty, t != lastQuery else { suggestions = []; return }
+        guard t.count >= 2, !sites.isEmpty, t != lastQuery, !LinkImport.looksLikeLink(t) else { suggestions = []; return }
         suggestTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 450_000_000)
             if Task.isCancelled { return }
@@ -2061,6 +2212,20 @@ struct MorePage: View {
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
         task?.cancel()
         guard !t.isEmpty else { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
+        // a pasted link of one of your websites: a playlist is imported, a song is played
+        if LinkImport.looksLikeLink(t) {
+            if keepKeyboard { return }
+            focused = false
+            if let l = LinkImport.parse(t, sites: OnlinePrefs.webSites) {
+                q = ""
+                switch l.kind {
+                case .playlist: openColl = LinkImport.collection(l)
+                case .song: online.play([LinkImport.song(l)], start: 0)
+                case .unknown: askLink = l
+                }
+            } else { ui.toast("That link is not from one of your websites, or is not a safe https link.", color: .orange) }
+            return
+        }
         if !keepKeyboard { focused = false; RecentSearches.add(t); recentSearches = RecentSearches.list }
         lastQuery = t
         searched = true
@@ -2134,6 +2299,8 @@ struct OnlineCollectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var songs: [OnlineSong] = []
     @State private var loading = true
+    @State private var shownTitle = ""
+    private var name: String { shownTitle.isEmpty ? coll.title : shownTitle }
 
     var body: some View {
         NavigationStack {
@@ -2142,7 +2309,7 @@ struct OnlineCollectionSheet: View {
                     HStack(spacing: 14) {
                         OnlineThumb(url: coll.artwork, size: 96, corner: coll.kind == .artist ? 48 : 14)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(coll.title).font(.system(size: 20, weight: .bold)).foregroundStyle(.white).lineLimit(2)
+                            Text(name).font(.system(size: 20, weight: .bold)).foregroundStyle(.white).lineLimit(2)
                             Text(coll.subtitle).font(.system(size: 13)).foregroundStyle(Color(hex: 0xB4B9C4))
                         }
                         Spacer()
@@ -2151,8 +2318,8 @@ struct OnlineCollectionSheet: View {
                         Button("Play") { online.play(songs, start: 0); dismiss() }.buttonStyle(.borderedProminent).disabled(songs.isEmpty)
                         Button("Shuffle") { online.play(songs.shuffled(), start: 0); dismiss() }.buttonStyle(.bordered).disabled(songs.isEmpty)
                         Button("Save as playlist") {
-                            for s in songs { st.addToOnlinePlaylist(coll.title, s) }
-                            ui.toast("Saved as “\(coll.title)”")
+                            for s in songs { st.addToOnlinePlaylist(name, s) }
+                            ui.toast("Saved as “\(name)”")
                         }.buttonStyle(.bordered).disabled(songs.isEmpty)
                         Spacer()
                     }.padding(.horizontal, 16).padding(.bottom, 8)
@@ -2168,7 +2335,14 @@ struct OnlineCollectionSheet: View {
             .background(Color.black.ignoresSafeArea())
             .navigationTitle(coll.kind == .artist ? "Artist" : (coll.kind == .album ? "Album" : "Playlist")).navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
-            .task { songs = await OnlineSearch.tracks(of: coll); loading = false }
+            .task {
+                songs = await OnlineSearch.tracks(of: coll)
+                loading = false
+                if coll.title == LinkImport.playlistTitle {
+                    let t = LinkImport.clean(WebEngine.lastPlaylistTitle, site: OnlinePrefs.webSites.first { $0.id == coll.rawId }?.name)
+                    if !t.isEmpty { shownTitle = t }
+                }
+            }
         }
         .preferredColorScheme(.dark)
     }
@@ -2311,6 +2485,8 @@ struct OnlineSourcesPage: View {
                         Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 })).tint(st.accentColor)
                         note("HTTPS links only, nothing that points into your own network, no cookies or cache, a size limit on search answers, and each song's link is checked (where it really goes, and that it is audio) before it plays.")
                     }
+
+                    card("PLAYBACK") { PlaybackCard() }
 
                     card("DATA SAVING") {
                         Toggle("Save data while only listening", isOn: Binding(get: { OnlinePrefs.saveData }, set: { OnlinePrefs.saveData = $0; rev += 1 })).tint(st.accentColor)

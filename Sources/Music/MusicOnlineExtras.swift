@@ -201,6 +201,7 @@ enum BackupKit {
         var webQuality: String
         var searches: [String]
         var logins: [Login]?
+        var nums: [String: Int]?
     }
 
     enum Failure: LocalizedError {
@@ -275,8 +276,10 @@ enum BackupKit {
                         recent: recents ? st.onlineRecent : nil, sources: st.onlineSources, webSites: OnlinePrefs.webSites, presets: [:],
                         jamendoId: OnlinePrefs.jamendoId,
                         prefs: ["secure": OnlinePrefs.secure, "adBlock": OnlinePrefs.adBlock, "native": OnlinePrefs.webNative,
-                                "saveData": OnlinePrefs.saveData, "videoWifi": OnlinePrefs.videoWifiOnly],
-                        webQuality: OnlinePrefs.webQuality, searches: RecentSearches.list, logins: nil)
+                                "saveData": OnlinePrefs.saveData, "videoWifi": OnlinePrefs.videoWifiOnly,
+                                "autoRadio": OnlinePrefs.autoRadio, "autoSave": OnlinePrefs.autoSave, "autoSaveWifi": OnlinePrefs.autoSaveWifi],
+                        webQuality: OnlinePrefs.webQuality, searches: RecentSearches.list, logins: nil,
+                        nums: ["crossfade": OnlinePrefs.crossfadeSecs, "autoSaveCount": OnlinePrefs.autoSaveCount])
         for pr in OnlinePrefs.presets { p.presets[pr.id] = OnlinePrefs.enabled(pr.id) }
         if logins {
             var out: [Login] = []
@@ -317,6 +320,11 @@ enum BackupKit {
         if let v = p.prefs["native"] { OnlinePrefs.webNative = v }
         if let v = p.prefs["saveData"] { OnlinePrefs.saveData = v }
         if let v = p.prefs["videoWifi"] { OnlinePrefs.videoWifiOnly = v }
+        if let v = p.prefs["autoRadio"] { OnlinePrefs.autoRadio = v }
+        if let v = p.prefs["autoSave"] { OnlinePrefs.autoSave = v }
+        if let v = p.prefs["autoSaveWifi"] { OnlinePrefs.autoSaveWifi = v }
+        if let v = p.nums?["crossfade"] { OnlinePrefs.crossfadeSecs = v }
+        if let v = p.nums?["autoSaveCount"] { OnlinePrefs.autoSaveCount = v }
         OnlinePrefs.webQuality = p.webQuality
         for s in p.searches.reversed() { RecentSearches.add(s) }
         var back = 0

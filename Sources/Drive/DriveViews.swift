@@ -111,6 +111,10 @@ private struct StorageCard: View {
                             Button { removing = e } label: { Image(systemName: "xmark.circle").foregroundStyle(FC.sub) }.buttonStyle(.plain)
                         }
                         if let q = m.quotas[e], q.limit > 0 { Bar(fraction: Double(q.usage) / Double(q.limit)).frame(height: 4) }
+                        if let q = m.quotas[e] {
+                            Text("Drive \(driveSize(q.inDrive - q.trash)) · Trash \(driveSize(q.trash)) · Photos, Gmail and other \(driveSize(max(0, q.usage - q.inDrive)))")
+                                .font(.caption2).foregroundStyle(FC.sub)
+                        }
                         if let err = m.errors[e] {
                             HStack {
                                 Text(err).font(.caption).foregroundStyle(FC.red)

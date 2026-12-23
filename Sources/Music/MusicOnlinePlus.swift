@@ -167,19 +167,16 @@ struct PlaybackCard: View {
     @State private var rev = 0
     @State private var confirmClear = false
 
-    private func note(_ t: String) -> some View { Text(t).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)) }
 
     var body: some View {
         let _ = rev
         let saved = AutoSaved.summary
         VStack(alignment: .leading, spacing: 10) {
             Toggle("Auto radio", isOn: Binding(get: { OnlinePrefs.autoRadio }, set: { OnlinePrefs.autoRadio = $0; rev += 1 })).tint(st.accentColor)
-            note("When the queue ends, songs like the last one (same artist, or the same words) are found in your sources and your websites and added, so the music goes on.")
             Divider().overlay(Color.white.opacity(0.1))
             Stepper(value: Binding(get: { OnlinePrefs.crossfadeSecs }, set: { OnlinePrefs.crossfadeSecs = $0; rev += 1 }), in: 0...12) {
                 Text(OnlinePrefs.crossfadeSecs == 0 ? "Crossfade: off" : "Crossfade: \(OnlinePrefs.crossfadeSecs) s")
             }
-            note("The next song fades in while the last seconds of this one fade out. It works between songs of your websites that the app has already made ready (not for pages the website plays itself).")
             Divider().overlay(Color.white.opacity(0.1))
             Toggle("Save favourites on this iPad", isOn: Binding(get: { OnlinePrefs.autoSave }, set: { OnlinePrefs.autoSave = $0; rev += 1 })).tint(st.accentColor)
             if OnlinePrefs.autoSave {
@@ -188,7 +185,6 @@ struct PlaybackCard: View {
                 }
                 Toggle("Only on Wi-Fi", isOn: Binding(get: { OnlinePrefs.autoSaveWifi }, set: { OnlinePrefs.autoSaveWifi = $0; rev += 1 })).tint(st.accentColor)
             }
-            note("A song you listened to for a while that many times is saved by itself, so it plays without the internet and never depends on a link that can expire.")
             if saved.count > 0 {
                 Button(role: .destructive) { confirmClear = true } label: {
                     Label("Remove the \(saved.count) song\(saved.count == 1 ? "" : "s") saved by themselves (\(OnlineDownloads.sizeText(saved.bytes)))", systemImage: "trash")

@@ -22,6 +22,8 @@ struct WebSite: Codable, Hashable, Identifiable {
     var art = ""
     var link = ""
     var play = ""
+    var type: Int? = nil      // nil or 1: normal site. 2: plain rows, opens a song page with a Play button
+    var isT2: Bool { type == 2 }
 
     /// A short stable id made from the address (FNV-1a), so the same site always has the same id.
     var id: String { "w" + WebText.fnv(WebSite.trimEnd(home.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())) }
@@ -37,7 +39,7 @@ struct WebSite: Codable, Hashable, Identifiable {
 
     /// How the page script should read this site's pages.
     func cfg() -> String {
-        WebText.json(["item": item, "title": title, "artist": artist, "art": art, "link": link, "play": play, "ab": OnlinePrefs.adBlock])
+        WebText.json(["item": item, "title": title, "artist": artist, "art": art, "link": link, "play": play, "ab": OnlinePrefs.adBlock, "t2": isT2])
     }
 }
 
@@ -360,7 +362,7 @@ enum WebEngine {
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
         s.allowHost = site.host
-        let direct = useSearchUrl ? site.searchLink(q) : nil
+        let direct = (useSearchUrl && !site.isT2) ? site.searchLink(q) : nil
         let start = direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SecureStream.allowed(start) else { return ([], true) }
         _ = await s.load(start, timeout: 15)
@@ -386,7 +388,7 @@ enum WebEngine {
                 let l = songs(site, q, direct, st?["items"] as? [[String: Any]])
                 if current() {
                     colls[site.id] = collections(site, st?["lists"] as? [[String: Any]])
-                    if direct == nil { learnSearchUrl(site, q, st?["url"] as? String ?? "") }
+                    if direct == nil, !site.isT2 { learnSearchUrl(site, q, st?["url"] as? String ?? "") }
                 }
                 if l.isEmpty && (colls[site.id] ?? []).isEmpty { lastDiag = await s.diag() }
                 return (l, true)
@@ -452,6 +454,7 @@ enum WebEngine {
     }
 
     static func playlistTracks(_ site: WebSite, _ url: String) async -> [OnlineSong] {
+        if site.isT2 { return [] }
         guard SecureStream.allowed(url) else { return [] }
         lastPlaylistTitle = ""
         searchGen += 1
@@ -483,6 +486,7 @@ enum WebEngine {
 
     /// What the site's own search box offers under it for the words typed so far (type-ahead). Nothing is submitted, so the site is not searched for every letter.
     static func suggest(_ site: WebSite, _ text: String) async -> [String] {
+        if site.isT2 { return [] }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 2, searchBusy == 0 else { return [] }
         suggestGen += 1
@@ -518,6 +522,7 @@ enum WebEngine {
 
     /// The videos the site shows on its home page (suggested, from people you follow …), read with the hidden browser.
     static func homeVideos(_ site: WebSite) async -> [OnlineSong] {
+        if site.isT2 { return [] }
         let start = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SecureStream.allowed(start) else { return [] }
         searchGen += 1
@@ -562,6 +567,7 @@ enum WebEngine {
 
     /// The playlists ("mixes") the site shows on its home page.
     static func homeMixes(_ site: WebSite) async -> [OnlineCollection] {
+        if site.isT2 { return [] }
         let start = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SecureStream.allowed(start) else { return [] }
         searchGen += 1
@@ -604,7 +610,7 @@ enum WebEngine {
             let ref: WebRef
             if pageOk { ref = WebRef(url: page, audio: audioOk ? audio : nil, id: sid) }
             else if audioOk { ref = WebRef(url: audio, id: sid) }
-            else { ref = WebRef(url: direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines), title: title, query: q, id: sid, urlBased: direct != nil) }
+            else { ref = WebRef(url: direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines), title: title, query: site.isT2 ? "\(title) \((o["artist"] as? String) ?? "")".trimmingCharacters(in: .whitespaces) : q, id: sid, urlBased: direct != nil) }
             let stream = ref.encode()
             let id = "web:\(site.id):" + WebText.fnv(stream)
             if !seen.insert(id).inserted { continue }

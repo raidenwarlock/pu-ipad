@@ -267,8 +267,6 @@ struct WebLoginSheet: View {
                         .frame(maxWidth: .infinity).padding(8).background(Color.green.opacity(0.35))
                 }
                 WebLoginHost(web: model.web)
-                Text("Sign in with email and password (or a link / code your site sends). Google and social sign-in is blocked by those companies inside apps. The app never sees your password.")
-                    .font(.caption2).foregroundStyle(.secondary).padding(8)
             }
             .navigationTitle(site.name).navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -314,7 +312,7 @@ struct WebLoginRow: View {
                 }.font(.caption.weight(.semibold)).buttonStyle(.borderless).foregroundStyle(.red)
             } else {
                 Image(systemName: "person.crop.circle").foregroundStyle(.secondary)
-                Text("Not logged in (optional)").font(.caption).foregroundStyle(.secondary)
+                Text("Not logged in").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Log in", action: onLogin).font(.caption.weight(.semibold)).buttonStyle(.borderless)
             }

@@ -351,8 +351,6 @@ struct BackupCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Keep your online playlists, mixed playlists and sources in one protected file, and put them back after a reinstall or on another iPad. The file is locked with a passphrase you choose.")
-                .font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4))
             HStack {
                 Button { exportOpen = true } label: { Label("Back up…", systemImage: "square.and.arrow.up") }
                 Spacer()
@@ -410,13 +408,11 @@ struct BackupExportSheet: View {
                     SecureField("Passphrase (8 or more characters)", text: $pass)
                     SecureField("Type it again", text: $pass2)
                 } footer: {
-                    Text("You type it again to restore. It is not saved anywhere: if you forget it, nobody can open the file.")
+                    Text("There is no way to recover a forgotten passphrase.")
                 }
                 Section {
                     Toggle("Include recently played", isOn: $withRecents)
                     Toggle("Include saved logins", isOn: $withLogins)
-                } footer: {
-                    Text("Playlists, mixed playlists, your sources and websites, and the settings are always included. Logins are the sessions your websites gave the app (the app never knows your passwords). Off is safer; a site may ask you to log in again after a restore.")
                 }
                 Section {
                     if let file {

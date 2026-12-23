@@ -2428,7 +2428,6 @@ struct OnlineSourcesPage: View {
             ScrollView {
                 VStack(spacing: 12) {
                     card("BUILT-IN SOURCES") {
-                        note("Switch the places the Online tab searches on or off.")
                         ForEach(OnlinePrefs.presets, id: \.id) { p in
                             VStack(alignment: .leading, spacing: 3) {
                                 Toggle(p.name, isOn: Binding(get: { OnlinePrefs.enabled(p.id) }, set: { OnlinePrefs.set(p.id, $0); rev += 1 })).tint(st.accentColor)
@@ -2456,13 +2455,12 @@ struct OnlineSourcesPage: View {
                     }
 
                     card("YOUR WEBSITES") {
-                        note("A website is opened in a hidden browser: the app searches it, lists what it finds in the Online tab and plays songs from it.")
                         ForEach(OnlinePrefs.webSites) { w in
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .top) {
                                     Button { editSite = w } label: {
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(w.name)
+                                            Text(w.isT2 ? w.name + "  ·  Type 2" : w.name)
                                             Text(w.home).font(.caption).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                                             if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1) }
                                         }
@@ -2478,28 +2476,23 @@ struct OnlineSourcesPage: View {
                         Button { addSite = true } label: { Label("Add a website", systemImage: "plus.circle") }.foregroundStyle(st.accentColor)
                         Divider().overlay(Color.white.opacity(0.1))
                         Toggle("Play with the app's own player", isOn: Binding(get: { OnlinePrefs.webNative }, set: { OnlinePrefs.webNative = $0; rev += 1 })).tint(st.accentColor)
-                        note("On: the app reads the audio address from your page and plays it itself, so it keeps going with the screen off and the lock screen controls work like for any song (and a song can be saved on this iPad). If it cannot play an address, your page plays the song instead. Off: your page always plays the song.")
                     }
 
                     card("PROTECTION") {
                         Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 })).tint(st.accentColor)
-                        note("HTTPS links only, nothing that points into your own network, no cookies or cache, a size limit on search answers, and each song's link is checked (where it really goes, and that it is audio) before it plays.")
                     }
 
                     card("PLAYBACK") { PlaybackCard() }
 
                     card("DATA SAVING") {
                         Toggle("Save data while only listening", isOn: Binding(get: { OnlinePrefs.saveData }, set: { OnlinePrefs.saveData = $0; rev += 1 })).tint(st.accentColor)
-                        note("A song from your websites is a video. While the picture is hidden it plays at the site's lowest picture quality (the sound stays), and the best quality is used again when you open the video.")
                         Toggle("Show the video only on Wi-Fi", isOn: Binding(get: { OnlinePrefs.videoWifiOnly }, set: { OnlinePrefs.videoWifiOnly = $0; rev += 1 })).tint(st.accentColor)
-                        note("On mobile data (or Personal Hotspot, or Low Data Mode) the video panel stays closed unless you tap Show anyway.")
                     }
 
                     card("BACKUP AND RESTORE") { BackupCard() }
 
                     card("FILTERS") {
                         Toggle("Block ads", isOn: Binding(get: { OnlinePrefs.adBlock }, set: { OnlinePrefs.adBlock = $0; rev += 1 })).tint(st.accentColor)
-                        note("Hides advert and sponsored clips and anything served from an ad network. On your websites it also mutes and skips adverts that the page's player plays before, in the middle of, or after a song, and the hidden browser refuses ad requests itself.")
                     }
                 }
                 .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 100)
@@ -2529,8 +2522,6 @@ struct AddSourceSheet: View {
         NavigationStack {
             List {
                 Section {
-                    Text("A link with {q} in it, like https://example.com/search?q={q}, is asked for JSON and the tracks in the answer are played. A link without {q} is treated as an Audius-compatible server.")
-                        .font(.footnote).foregroundStyle(.secondary)
                     TextField("https://…?q={q}", text: $url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                         .onChange(of: url) { _, _ in testNote = nil }
                 }
@@ -2576,8 +2567,10 @@ struct WebSiteSheet: View {
     @State private var art: String
     @State private var link: String
     @State private var play: String
+    @State private var type: Int
 
     init(editing e: WebSite? = nil, video: Bool = false) {
+        _type = State(initialValue: e?.isT2 == true ? 2 : 1)
         editing = e
         self.video = video
         _word = State(initialValue: video ? "video" : "back in black")
@@ -2602,7 +2595,8 @@ struct WebSiteSheet: View {
         return WebSite(name: n.isEmpty ? (URL(string: h)?.host ?? h) : n, home: h, searchUrl: search.trimmingCharacters(in: .whitespacesAndNewlines),
                        item: item.trimmingCharacters(in: .whitespacesAndNewlines), title: title.trimmingCharacters(in: .whitespacesAndNewlines),
                        artist: artist.trimmingCharacters(in: .whitespacesAndNewlines), art: art.trimmingCharacters(in: .whitespacesAndNewlines),
-                       link: link.trimmingCharacters(in: .whitespacesAndNewlines), play: play.trimmingCharacters(in: .whitespacesAndNewlines))
+                       link: link.trimmingCharacters(in: .whitespacesAndNewlines), play: play.trimmingCharacters(in: .whitespacesAndNewlines),
+                       type: (type == 2 && !video) ? 2 : nil)
     }
     private var valid: Bool { let h = home.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); return h.hasPrefix("https://") && SecureStream.allowed(h) && !site.host.isEmpty }
 
@@ -2614,24 +2608,30 @@ struct WebSiteSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if !video {
+                    Section("Website type") {
+                        Picker("Type", selection: $type) { Text("Type 1").tag(1); Text("Type 2").tag(2) }.pickerStyle(.segmented)
+                    }
+                }
                 Section {
                     field("Name (optional)", $name)
                     field("https://mysite.com", $home).keyboardType(.URL)
-                    field("Search page, e.g. https://mysite.com/search?q={q}  (optional)", $search).keyboardType(.URL)
-                    Text("Without a search page the app types into the site's own search box, and remembers the page it lands on. If searches stop finding anything, clear the search page above.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if !search.isEmpty { Button("Clear the search page") { search = "" } }
+                    if type == 1 {
+                        field("Search page, e.g. https://mysite.com/search?q={q}  (optional)", $search).keyboardType(.URL)
+                        if !search.isEmpty { Button("Clear the search page") { search = "" } }
+                    }
                 }
-                Section {
-                    Button(more ? "Hide reading options" : "Reading options (only if results are wrong)") { more.toggle() }
-                    if more {
-                        Text("CSS selectors. The app guesses these when they are empty.").font(.caption).foregroundStyle(.secondary)
-                        field("One result, e.g. .song-card", $item)
-                        field("Title inside a result", $title)
-                        field("Artist inside a result", $artist)
-                        field("Cover inside a result", $art)
-                        field("Link to the song page", $link)
-                        field("Play button on the song page", $play)
+                if type == 1 {
+                    Section {
+                        Button(more ? "Hide reading options" : "Reading options") { more.toggle() }
+                        if more {
+                            field("One result, e.g. .song-card", $item)
+                            field("Title inside a result", $title)
+                            field("Artist inside a result", $artist)
+                            field("Cover inside a result", $art)
+                            field("Link to the song page", $link)
+                            field("Play button on the song page", $play)
+                        }
                     }
                 }
                 Section("Test") {

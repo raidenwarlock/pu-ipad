@@ -1216,5 +1216,303 @@ enum WebScript {
 })();
 """#
 
-    static let source: String = base + "\n" + ios
+    private static let type2: String = #"""
+;(function () {
+  if (window.__puT2) return; window.__puT2 = 1;
+  var pu = window.__pu; if (!pu) return;
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function qa(root, sel) { try { return Array.prototype.slice.call(root.querySelectorAll(sel)); } catch (e) { return []; } }
+  function txt(el) { return el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : ''; }
+  function norm(s) { return String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''); }
+  function attr(el, n) { return el && el.getAttribute ? (el.getAttribute(n) || '') : ''; }
+  function abs(u) { try { var a = new URL(u, location.href).href; return /^https?:/i.test(a) ? a : ''; } catch (e) { return ''; } }
+  function visible(el) {
+    try { var r = el.getBoundingClientRect(), cs = getComputedStyle(el); return r.width > 2 && r.height > 2 && cs.visibility !== 'hidden' && cs.display !== 'none'; } catch (e) { return false; }
+  }
+  function tap(el) {
+    if (!el) return false;
+    try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (t) {
+      try { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch (e) {}
+    });
+    return true;
+  }
+  function clickable(el) { return (el.closest && el.closest('a,button,[role=button],[role=tab],li')) || el; }
+
+  // ---- reaching the search page: Search button of the bottom row -> search bar -> the real input
+  var BOX = 'input[type=search],input[placeholder*="search" i],input[placeholder*="listen" i],input[aria-label*="search" i],input[name=q],[role=searchbox],input[type=text],input:not([type])';
+  function realBox() {
+    var l = qa(document, BOX).filter(function (e) { return !e.disabled && e.type !== 'hidden' && e.type !== 'checkbox' && e.type !== 'radio' && visible(e); });
+    return l[0] || null;
+  }
+  function navSearch() {
+    var c = qa(document, 'a,button,[role=button],[role=tab],li,div,span').filter(function (e) {
+      if (!visible(e) || e.tagName === 'INPUT') return false;
+      var t = txt(e).toLowerCase(), a = (attr(e, 'aria-label') + ' ' + attr(e, 'title') + ' ' + attr(e, 'data-testid')).toLowerCase();
+      return t === 'search' || /^search$/.test(attr(e, 'aria-label').toLowerCase()) || /nav.*search|search.*(tab|nav|button)/.test(a) || /\/search\/?$/.test(attr(e, 'href'));
+    });
+    if (!c.length) return null;
+    var h = window.innerHeight || 800;
+    c.sort(function (a, b) {
+      function sc(e) { var r = e.getBoundingClientRect(); var s = 0; if (r.top > h * 0.65) s += 4; if (e.closest && e.closest('nav,footer,[role=tablist],[role=navigation]')) s += 2; if (r.width < 220) s += 1; return s; }
+      return sc(b) - sc(a);
+    });
+    return clickable(c[0]);
+  }
+  function fakeBar() {
+    var h = window.innerHeight || 800;
+    var c = qa(document, 'button,a,[role=button],[role=search],div,span,p').filter(function (e) {
+      if (!visible(e) || e.tagName === 'INPUT') return false;
+      var t = txt(e);
+      if (t.length < 4 || t.length > 60 || !/what do you want|search for|search/i.test(t + ' ' + attr(e, 'aria-label') + ' ' + attr(e, 'placeholder'))) return false;
+      var r = e.getBoundingClientRect();
+      return r.top < h * 0.5 && r.width > 120 && r.height < 120;
+    });
+    if (!c.length) return null;
+    c.sort(function (a, b) { return a.getBoundingClientRect().width - b.getBoundingClientRect().width; });      // the smallest one that still says it: the bar itself, not a page-sized wrapper
+    return clickable(c[0]);
+  }
+  async function toSearch() {
+    var usedNav = 0, usedBar = 0;
+    for (var n = 0; n < 8; n++) {
+      var b = realBox(); if (b) return b;
+      var nav = navSearch(), bar = fakeBar(), target = null;
+      if (nav && !usedNav) { usedNav = 1; target = nav; }
+      else if (bar && usedBar < 3) { usedBar++; target = bar; }
+      else if (nav && n > 4) target = nav;
+      if (target) tap(target);
+      await sleep(700);
+    }
+    return realBox();
+  }
+  function setVal(el, text) {
+    try { el.focus(); } catch (e) {}
+    var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    var d = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (d && d.set && el.tagName) d.set.call(el, text); else el.value = text;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  async function typeQuery(box, text) {
+    setVal(box, '');
+    await sleep(150);
+    setVal(box, text);
+    ['keydown', 'keypress', 'keyup'].forEach(function (t) {
+      box.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+    });
+    var form = box.form || (box.closest && box.closest('form'));
+    if (form) { try { if (form.requestSubmit) form.requestSubmit(); else form.submit(); } catch (e) {} }
+    await sleep(500);
+  }
+
+  // ---- reading the results: plain rows. A row has the title, then a line "Song • Artist", and a cover.
+  var SUB = /^song\s*[•·∙]\s*\S/i;
+  function textLeaves(root) {
+    var out = [], w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    var n;
+    while ((n = w.nextNode())) { var t = (n.nodeValue || '').replace(/\s+/g, ' ').trim(); if (t) out.push(t); }
+    return out;
+  }
+  function seconds(t) { var m = /\b(\d{1,2}):(\d{2})\b/.exec(t || ''); return m ? (+m[1]) * 60 + (+m[2]) : 0; }
+  function strictRows() {
+    var rows = [], subs = 0;
+    var subEls = qa(document, 'p,span,div,a,li,small,h4,h5,h6').filter(function (el) {
+      if (el.children.length > 6) return false;
+      var t = el.textContent || '';
+      if (t.length > 140 || !SUB.test(txt(el)) || !visible(el)) return false;
+      return !Array.prototype.some.call(el.children, function (c) { return SUB.test(txt(c)); });
+    });
+    subs = subEls.length;
+    subEls.forEach(function (el) {
+      var parts = txt(el).split(/[•·∙]/).map(function (s) { return s.trim(); });
+      var artist = parts[1] || '';
+      var titleEl = null, p = el;
+      for (var i = 0; i < 4 && p && !titleEl; i++, p = p.parentElement) {
+        var prev = p.previousElementSibling;
+        while (prev && !txt(prev)) prev = prev.previousElementSibling;
+        if (prev && txt(prev).length < 140 && !SUB.test(txt(prev))) titleEl = prev;
+      }
+      var title = titleEl ? textLeaves(titleEl)[0] || txt(titleEl) : '';
+      if (!title || /^song$/i.test(title)) return;
+      var row = el.parentElement, found = null;
+      for (var j = 0; j < 6 && row && row !== document.body; j++, row = row.parentElement) {
+        if (row.querySelector('img') && row.getBoundingClientRect().height < 220) { found = row; break; }
+      }
+      row = found || el.parentElement;
+      var im = row.querySelector('img');
+      rows.push({ title: title, artist: artist, art: im ? abs(im.currentSrc || im.src || attr(im, 'data-src')) : '', dur: seconds(txt(row)), row: row, hit: titleEl || row });
+    });
+    return { rows: rows, subs: subs };
+  }
+  function lenientRows() {
+    var rows = [], seen = [];
+    qa(document, 'img').forEach(function (im) {
+      if (!visible(im)) return;
+      var r = im.getBoundingClientRect();
+      if (r.width < 28 || r.width > 120 || Math.abs(r.width - r.height) > 12) return;
+      var br = ''; try { br = getComputedStyle(im).borderRadius || ''; } catch (e) {}
+      if (/50%|9999|999px/.test(br)) return;
+      var row = im.parentElement, ok = false;
+      for (var i = 0; i < 5 && row && row !== document.body; i++, row = row.parentElement) {
+        var rr = row.getBoundingClientRect();
+        if (rr.width > 220 && rr.height < 150 && rr.height >= r.height - 2) { ok = true; break; }
+      }
+      if (!ok || seen.indexOf(row) >= 0) return;
+      seen.push(row);
+      var l = textLeaves(row).filter(function (t) { return !/^\d{1,2}:\d{2}$/.test(t) && !/^explicit$/i.test(t) && !/^[•·∙]$/.test(t) && t.length < 120; });
+      if (l.length < 2 || /^(artist|playlist|album|profile|podcast|episode|show)\b/i.test(l[1])) return;
+      var ti = null;
+      qa(row, '*').some(function (e) { if (e.children.length === 0 && txt(e) === l[0]) { ti = e; return true; } return false; });
+      rows.push({ title: l[0], artist: l[1].replace(/^song\s*[•·∙]\s*/i, ''), art: abs(im.currentSrc || im.src || attr(im, 'data-src')), dur: seconds(txt(row)), row: row, hit: ti || row });
+    });
+    return rows;
+  }
+  function toItems(rows) {
+    return rows.map(function (r) { return { title: r.title, artist: r.artist, art: r.art, page: '', audio: '', id: '', dur: r.dur }; });
+  }
+  function merge(a, b) {
+    var seen = {}, out = [];
+    a.concat(b).forEach(function (r) { var k = norm(r.title) + '|' + norm(r.artist); if (!seen[k]) { seen[k] = 1; out.push(r); } });
+    return out.slice(0, 30);
+  }
+  function songsChip() {
+    var c = qa(document, 'button,a,[role=tab],[role=button],div,span').filter(function (e) { return txt(e) === 'Songs' && visible(e); });
+    return c.length ? clickable(c[0]) : null;
+  }
+  async function waitRows(wantSongs) {
+    var end = Date.now() + 10000, last = '', stable = 0, rows = [];
+    while (Date.now() < end) {
+      rows = strictRows().rows;
+      var s = rows.map(function (r) { return r.title + '|' + r.artist; }).join('~');
+      if (rows.length) { if (s === last) { if (++stable >= 3) break; } else { stable = 0; last = s; } } else { stable = 0; last = s; }
+      await sleep(300);
+    }
+    if (rows.length < (wantSongs || 6)) {
+      var chip = songsChip();
+      if (chip) {
+        tap(chip);
+        await sleep(1300);
+        var more = strictRows().rows.concat(lenientRows());
+        rows = merge(rows, more);
+      } else if (!rows.length) {
+        rows = lenientRows();
+      }
+    }
+    pu.t2rows = rows;
+    return rows;
+  }
+
+  pu.startSearch = (function (orig) {
+    return function (text, cfg, urlBased) {
+      if (!(cfg && cfg.t2)) return orig.apply(this, arguments);
+      pu.t2 = true;
+      var job = { s: 'running' }; pu.job = job;
+      (async function () {
+        try {
+          var box = await toSearch();
+          if (!box) { job.s = 'fail'; job.err = 'no search box (the Search button and the search bar were not found)'; return; }
+          await typeQuery(box, text);
+          var rows = await waitRows(6);
+          job.items = toItems(rows); job.lists = []; job.url = location.href; job.s = 'done';
+        } catch (e) { job.s = 'fail'; job.err = String(e); }
+      })();
+      return 'ok';
+    };
+  })(pu.startSearch);
+
+  pu.startExtract = (function (orig) {
+    return function (cfg) {
+      if (!(cfg && cfg.t2)) return orig.apply(this, arguments);
+      pu.t2 = true;
+      var job = { s: 'running' }; pu.job = job;
+      waitRows(6).then(function (rows) { job.items = toItems(rows); job.lists = []; job.url = location.href; job.s = 'done'; })
+        .catch(function (e) { job.s = 'fail'; job.err = String(e); });
+      return 'ok';
+    };
+  })(pu.startExtract);
+
+  // ---- playing: search again, open the row, press Play on the song page, then the normal player watching takes over
+  var BAD = /playlist|pause|queue|next|previous|shuffle|repeat|download|library|follow/i;
+  function findPlay() {
+    var h = window.innerHeight || 800;
+    var c = qa(document, 'button,[role=button],a,div[tabindex]').filter(function (e) {
+      if (!visible(e)) return false;
+      var a = attr(e, 'aria-label') + ' ' + attr(e, 'title') + ' ' + attr(e, 'data-testid'), t = txt(e);
+      if (BAD.test(a) || BAD.test(t)) return false;
+      if (!(/^play(\b| (song|track|now))?$/i.test(t) || /^play(\b| (song|track|now))?$/i.test(attr(e, 'aria-label')) || /^play(\b| (song|track|now))?$/i.test(attr(e, 'title')) || /play-?button/i.test(attr(e, 'data-testid')))) return false;
+      var r = e.getBoundingClientRect();
+      if (r.top > h * 0.86) return false;                                    // the little player bar at the bottom plays the OLD song
+      if (e.closest && e.closest('footer,[class*="now-playing" i],[class*="nowplaying" i],[class*="player-bar" i],[class*="miniplayer" i],[class*="mini-player" i]')) return false;
+      return true;
+    });
+    if (!c.length) return null;
+    c.sort(function (a, b) { var ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect(); return rb.width * rb.height - ra.width * ra.height; });
+    return c[0];
+  }
+  function mediaPlaying() { return qa(document, 'audio,video').some(function (m) { return !m.paused && !m.ended && m.currentTime > 0; }); }
+  function pickRow(rows, want) {
+    for (var i = 0; i < rows.length; i++) if (norm(rows[i].title) === want) return rows[i];
+    for (var j = 0; j < rows.length; j++) { var n = norm(rows[j].title); if (n && (n.indexOf(want) >= 0 || want.indexOf(n) >= 0)) return rows[j]; }
+    return null;
+  }
+
+  pu.startPlay = (function (orig) {
+    return function (cfg, opt) {
+      if (!(cfg && cfg.t2) || !opt || !opt.t) return orig.apply(this, arguments);
+      pu.t2 = true;
+      var job = { s: 'running' }; pu.job = job;
+      (async function () {
+        try {
+          window.__puQuiet = !!opt.r;
+          var want = norm(opt.t), stage = '';
+          try { stage = sessionStorage.getItem('__puT2') || ''; } catch (e) {}
+          var onSong = (stage === 'clicked:' + want) && !!findPlay();         // the page was reloaded by the tap: go on from the song page
+          if (!onSong) {
+            var box = await toSearch();
+            if (!box) { job.s = 'fail'; job.err = 'no search box'; return; }
+            await typeQuery(box, opt.q || opt.t);
+            var rows = await waitRows(1);
+            var pick = pickRow(rows, want);
+            if (!pick) { job.s = 'fail'; job.err = 'song not found again'; return; }
+            try { sessionStorage.setItem('__puT2', 'clicked:' + want); } catch (e) {}
+            var href0 = location.href, rowEl = pick.row;
+            tap(pick.hit);
+            var t0 = Date.now();
+            while (Date.now() - t0 < 3000) {                                  // wait until the page has changed to the song page
+              await sleep(200);
+              if (location.href !== href0 || !document.contains(rowEl) || !visible(rowEl)) break;
+            }
+            await sleep(400);
+          }
+          var btn = null, t1 = Date.now();
+          while (Date.now() - t1 < 8000) { btn = findPlay(); if (btn || mediaPlaying()) break; await sleep(250); }
+          if (btn && !mediaPlaying()) tap(btn);
+          try { sessionStorage.removeItem('__puT2'); } catch (e) {}
+          var t2 = Date.now();
+          while (Date.now() - t2 < 6000) { var m = document.querySelector('audio,video'); if (m && (m.currentSrc || m.src)) break; await sleep(250); }
+          var o2 = {}; for (var k in opt) o2[k] = opt[k]; o2.t = ''; o2.i = '';
+          orig.call(pu, cfg, o2);                                           // the normal waiting loop; it sets pu.job itself
+        } catch (e) { job.s = 'fail'; job.err = String(e); }
+      })();
+      return 'ok';
+    };
+  })(pu.startPlay);
+
+  pu.diag = (function (orig) {
+    return function () {
+      var j = {}; try { j = JSON.parse(orig.apply(this, arguments)); } catch (e) {}
+      if (pu.t2) {
+        try {
+          var r = strictRows();
+          j.searchBox = !!realBox(); j.found = r.rows.length; j.songLines = r.subs;
+          j.firstLinks = qa(document, 'a[href]').slice(0, 4).map(function (a) { return attr(a, 'href'); }).join(' ');
+        } catch (e) {}
+      }
+      return JSON.stringify(j);
+    };
+  })(pu.diag);
+})();
+"""#
+
+    static let source: String = base + "\n" + ios + "\n" + type2
 }

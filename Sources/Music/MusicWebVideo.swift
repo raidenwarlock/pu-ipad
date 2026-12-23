@@ -74,7 +74,7 @@ struct OnlineVideoPanel: View {
                 VStack(spacing: 10) {
                     Image(systemName: "wifi.slash").font(.system(size: 30)).foregroundStyle(.white.opacity(0.7))
                     Text("Video is set to Wi-Fi only").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                    Text("You are not on Wi-Fi, so the picture stays off to save your data. The sound keeps playing.")
+                    Text("Picture off on mobile data")
                         .font(.system(size: 12)).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.7)).padding(.horizontal, 30)
                     Button { online.showVideoAnyway() } label: {
                         Text("Show anyway").font(.system(size: 13, weight: .semibold)).foregroundStyle(.black)

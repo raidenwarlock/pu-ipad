@@ -347,8 +347,6 @@ struct LyricSourcesSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Text("LRCLIB is always tried first. Add your own sources as links with {title}, {artist} or {query} in them; they are tried after it.")
-                    .font(.footnote).foregroundStyle(.secondary)
                 ForEach(st.lyricSources, id: \.self) { s in Text(s).font(.footnote) }
                     .onDelete { st.lyricSources.remove(atOffsets: $0) }
                 HStack {
@@ -480,8 +478,6 @@ struct CleanNamesSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Text("Tidies download leftovers such as “(Official Video)” or “[Lyrics]” from song names. Only how a name is shown changes; your files and tags are never touched.")
-                    .font(.footnote).foregroundStyle(.secondary)
                 if changes.isEmpty { Text("Nothing to clean.").foregroundStyle(.secondary) }
                 ForEach(changes) { c in
                     VStack(alignment: .leading, spacing: 2) {

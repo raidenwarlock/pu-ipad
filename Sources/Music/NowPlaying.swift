@@ -304,7 +304,7 @@ struct OnlineNowPlayingView: View {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
                 Text("Now playing").font(.system(size: 18)).foregroundStyle(Color.ink)
                 Spacer()
-                if online.loading { ProgressView().tint(Color.ink).padding(.trailing, 8) }
+                if online.loading { PumaLoader(size: 22).padding(.trailing, 8) }
             }
             .foregroundStyle(Color.ink)
         }
@@ -667,7 +667,7 @@ struct LyricsPicker: View {
                         .disabled(Lyrics.sidecar(song) != nil)
                     }
                 } else {
-                    HStack { ProgressView(); Text("Searching…").foregroundStyle(.secondary) }
+                    HStack { PumaLoader(size: 22); Text("Searching…").foregroundStyle(.secondary) }
                 }
                 if hasLyrics && Lyrics.sidecar(song) == nil {
                     Button("Remove lyrics from this song", role: .destructive) { _ = Lyrics.remove(song); onChanged(); dismiss() }

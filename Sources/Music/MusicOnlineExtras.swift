@@ -101,7 +101,7 @@ struct SiteHealthRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 if checking {
-                    ProgressView().controlSize(.mini).tint(.white)
+                    PumaLoader(size: 14)
                     Text("Checking…").font(.caption)
                 } else if let rec {
                     let s = SiteHealth.summary(rec)
@@ -360,7 +360,7 @@ struct BackupCard: View {
                 Button { picking = true } label: { Label("Restore…", systemImage: "square.and.arrow.down") }.disabled(busy)
             }
             .foregroundStyle(st.accentColor)
-            if busy { HStack(spacing: 6) { ProgressView().controlSize(.mini).tint(.white); Text("Working…").font(.caption) }.foregroundStyle(Color(hex: 0xB4B9C4)) }
+            if busy { HStack(spacing: 6) { PumaLoader(size: 14); Text("Working…").font(.caption) }.foregroundStyle(Color(hex: 0xB4B9C4)) }
             if let message { Text(message).font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)) }
         }
         .sheet(isPresented: $exportOpen) { BackupExportSheet().environmentObject(st) }
@@ -422,7 +422,7 @@ struct BackupExportSheet: View {
                         ShareLink(item: file) { Label("Save or share the file", systemImage: "square.and.arrow.up") }
                     } else {
                         Button { make() } label: {
-                            HStack { Text("Make the backup"); if busy { Spacer(); ProgressView() } }
+                            HStack { Text("Make the backup"); if busy { Spacer(); PumaLoader(size: 22) } }
                         }.disabled(busy)
                     }
                     if let err { Text(err).foregroundStyle(.red).font(.footnote) }

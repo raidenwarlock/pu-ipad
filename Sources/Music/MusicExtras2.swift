@@ -11,7 +11,7 @@ struct PumaLoader: View {
             let turn = UnitCurve.bezier(startControlPoint: UnitPoint(x: 0.17, y: 0.49), endControlPoint: UnitPoint(x: 0.96, y: 0.79)).value(at: t) * 360
             ZStack {
                 ForEach(1...6, id: \.self) { k in
-                    Circle().inset(by: 2.5).trim(from: 0.625, to: 0.875).stroke(.white, lineWidth: 5)
+                    Circle().inset(by: 2.5).trim(from: 0.625, to: 0.875).stroke(Color.ink, lineWidth: max(5, 225 / size))     // small ones stay visible
                         .frame(width: 150 - CGFloat(k) * 9.9 - CGFloat(k - 1) * 10)
                         .rotationEffect(.degrees(turn * Double(k)))
                 }

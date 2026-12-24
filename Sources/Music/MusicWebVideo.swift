@@ -91,7 +91,7 @@ struct OnlineVideoPanel: View {
                 Spacer()
                 HStack {
                     if online.qualityBusy {
-                        HStack(spacing: 6) { ProgressView().controlSize(.mini).tint(.white); Text("Picture quality…").font(.system(size: 11)).foregroundStyle(.white.opacity(0.8)) }
+                        HStack(spacing: 6) { PumaLoader(size: 14); Text("Picture quality…").font(.system(size: 11)).foregroundStyle(.white.opacity(0.8)) }
                             .padding(.horizontal, 10).padding(.vertical, 6).background(Capsule().fill(Color.black.opacity(0.55)))
                     }
                     Spacer()

@@ -273,7 +273,7 @@ struct WebLoginSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
-                    if model.loading || finishing { ProgressView() }
+                    if model.loading || finishing { PumaLoader(size: 22) }
                     else { Button("Done") { finish() }.bold() }
                 }
             }

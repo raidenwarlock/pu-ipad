@@ -711,7 +711,7 @@ struct MiniPlayer: View {
                 OnlineThumb(url: s.artwork, size: 44)
                 RowText(title: s.title, sub: s.artist.isEmpty ? s.source : s.artist)
                 Spacer()
-                if online.loading { ProgressView().tint(Color.ink) }
+                if online.loading { PumaLoader(size: 22) }
                 Button { online.prev() } label: { Image(systemName: "backward.fill").frame(width: 44, height: 44) }
                 Button { online.toggle() } label: { Image(systemName: online.playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44) }
                 Button { online.next() } label: { Image(systemName: "forward.fill").frame(width: 44, height: 44) }

@@ -1788,7 +1788,7 @@ struct OnlineRow: View {
                     .font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
             }
             Spacer()
-            if hot && online.loading { ProgressView().tint(Color.ink) }
+            if hot && online.loading { PumaLoader(size: 22) }
             if song.isPreview { FullVersionButton(song: song) }
             Menu {
                 Button("Play next") { online.playNext(song); ui.toast("Playing next") }
@@ -1898,7 +1898,7 @@ struct MorePage: View {
                         if !ownCopies.isEmpty { ownCopySection }
                         HStack(spacing: 8) {
                             Text("RESULTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
-                            if loading { ProgressView().controlSize(.mini).tint(Color.ink) }
+                            if loading { PumaLoader(size: 14) }
                         }.padding(.horizontal, 16).padding(.bottom, 4)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
                             ForEach(Array(results.enumerated()), id: \.element.id) { i, s in OnlineRow(song: s, list: results, index: i) }
@@ -1967,7 +1967,7 @@ struct MorePage: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("MIXES").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
-                if mixesLoading { ProgressView().controlSize(.mini).tint(Color.ink) }
+                if mixesLoading { PumaLoader(size: 14) }
                 Spacer()
                 Button { Task { await loadMixes(force: true) } } label: {
                     Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.ink.opacity(0.7))
@@ -2076,8 +2076,7 @@ struct MorePage: View {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(Array(list.enumerated()), id: \.element.id) { i, s in
                         VStack(alignment: .leading, spacing: 4) {
-                            if grid && s.artwork != nil { OnlineThumb(url: s.artwork, size: 140, corner: 0).clipShape(WavyCircle()) }
-                else { OnlineThumb(url: s.artwork, size: 112, corner: 12) }
+                            OnlineThumb(url: s.artwork, size: 112, corner: 12)
                             Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : Color.ink).lineLimit(1)
                             Text(OnlineDownloads.sizeText(saved.bytes(s.id))).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                         }
@@ -2101,7 +2100,8 @@ struct MorePage: View {
     private func recent(grid: Bool) -> some View {
         func cell(_ i: Int, _ s: OnlineSong) -> some View {
             VStack(alignment: .leading, spacing: 4) {
-                OnlineThumb(url: s.artwork, size: 112, corner: 12)
+                if grid && s.artwork != nil { OnlineThumb(url: s.artwork, size: 140, corner: 0).clipShape(WavyCircle()) }
+                else { OnlineThumb(url: s.artwork, size: 112, corner: 12) }
                 Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : Color.ink).lineLimit(1)
                 Text(s.artist.isEmpty ? s.source : s.artist).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
             }
@@ -2534,7 +2534,7 @@ struct AddSourceSheet: View {
                 }
                 Section {
                     Button(testing ? "Testing…" : "Test") { test() }.disabled(!valid || testing)
-                    if testing { ProgressView() }
+                    if testing { PumaLoader(size: 22) }
                     if let testNote { Text(testNote).font(.footnote).foregroundStyle(.secondary) }
                 }
             }
@@ -2644,7 +2644,7 @@ struct WebSiteSheet: View {
                             note = r.isEmpty ? "No \(kind) came back for “\(w)”.\n\nWhat the app saw:\n" + WebEngine.lastDiag : "Found \(r.count) \(kind), e.g. “\(r[0].title)”."
                         }
                     }.disabled(!valid || testing)
-                    if testing { ProgressView() }
+                    if testing { PumaLoader(size: 22) }
                     if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
                     if !valid && home.count > 8 { Text("Needs a public https:// address.").font(.caption).foregroundStyle(.red) }
                 }

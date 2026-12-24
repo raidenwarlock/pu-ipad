@@ -12,7 +12,7 @@ struct OrbitView: View {
     var body: some View {
         GeometryReader { geo in
             let wide = geo.size.width > geo.size.height
-            let shown: CGFloat = wide ? 5 : 7
+            let shown: CGFloat = wide ? 3 : 7
             let step = geo.size.height / shown
             OrbitRing(pos: pos, list: list, size: geo.size, step: step, wide: wide, turn: turn)
                 .contentShape(Rectangle())
@@ -55,7 +55,7 @@ private struct OrbitRing: View, Animatable {
 
     @EnvironmentObject var player: MusicPlayer
     @EnvironmentObject var ui: MusicUI
-    @ObservedObject private var sel = SelectionState.shared
+    @ObservedObject var sel = SelectionState.shared
     @EnvironmentObject var st: MusicSettings
 
     var body: some View {
@@ -63,7 +63,7 @@ private struct OrbitRing: View, Animatable {
         let pill = min(size.width - 40, 520)
         let left = wide ? size.width - pill - 12 : 40
         let base = Int(pos.rounded())
-        let radius = size.height * 0.72
+        let radius = size.height * (wide ? 0.95 : 0.72)
         ZStack {
             if wide, let s = list.indices.contains(wrap(base)) ? list[wrap(base)] : nil {
                 let big = min(left - 64, size.height * 0.7)
@@ -78,7 +78,7 @@ private struct OrbitRing: View, Animatable {
                 let d = CGFloat(k) - pos
                 let angle = d * step / radius
                 let centre = abs(d) < 0.5
-                let fade = max(0, min(1, (size.height / step / 2 + 0.3 - abs(d)) / 1.5))
+                let fade = max(0, min(1, (size.height / step / 2 + (wide ? 0.8 : 0.3) - abs(d)) / 1.5))
                 row(s, index: wrap(k), centre: centre, cover: cover, width: pill)
                     .rotationEffect(.radians(-Double(angle)), anchor: UnitPoint(x: cover / 2 / pill, y: 0.5))
                     .opacity(Double(fade))
@@ -92,10 +92,10 @@ private struct OrbitRing: View, Animatable {
 
     private func row(_ s: Song, index: Int, centre: Bool, cover: CGFloat, width: CGFloat) -> some View {
         let current = player.current?.id == s.id
-        let tint: Color = current ? .green : index == 0 ? .red : .white
+        let tint: Color = current ? Color.green : index == 0 ? .red : Color.ink
         return HStack(spacing: 14) {
             Thumb(song: s, size: cover, px: 256, corner: cover / 2)
-                .overlay(Circle().stroke(st.bgMode == 1 ? AnyShapeStyle(.white.opacity(0.25)) : AnyShapeStyle(.ultraThinMaterial), lineWidth: 4))
+                .overlay(Circle().stroke(st.bgMode == 1 ? AnyShapeStyle(Color.white.opacity(0.25)) : AnyShapeStyle(.ultraThinMaterial), lineWidth: 4))
                 .overlay { if sel.on { SelectDot(picked: sel.has(s)) } }
                 .onTapGesture { if sel.on { sel.toggle(s) } else if centre { ui.push(.now) } else { turn(index) } }
             VStack(alignment: .leading, spacing: 2) {

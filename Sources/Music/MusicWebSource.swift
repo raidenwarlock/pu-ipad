@@ -462,6 +462,8 @@ enum WebEngine {
         searchBusy += 1; defer { searchBusy -= 1 }
         let gen = searchGen
         let s = searcher()
+        // close the site afterwards, unless something newer is using the browser
+        defer { if searchBusy == 1, gen == searchGen { s.web.load(URLRequest(url: URL(string: "about:blank")!)) } }
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
         s.allowHost = site.host; s.setDesktop(site.isT2)
@@ -575,6 +577,8 @@ enum WebEngine {
         searchBusy += 1; defer { searchBusy -= 1 }
         let gen = searchGen
         let s = searcher()
+        // close the site afterwards, unless something newer is using the browser
+        defer { if searchBusy == 1, gen == searchGen { s.web.load(URLRequest(url: URL(string: "about:blank")!)) } }
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
         s.allowHost = site.host; s.setDesktop(site.isT2)

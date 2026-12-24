@@ -101,7 +101,7 @@ struct SelectDot: View {
     var body: some View {
         Image(systemName: picked ? "checkmark.circle.fill" : "circle")
             .font(.system(size: 22))
-            .foregroundStyle(picked ? st.accentColor : ColorColor.ink.opacity(0.45))
+            .foregroundStyle(picked ? st.accentColor : Color.ink.opacity(0.45))
             .frame(width: 28)
     }
 }
@@ -249,7 +249,7 @@ struct MixedDetailScreen: View {
                                         .font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                                 }
                                 Spacer()
-                                if hot && online.loading { ProgressView().tint(Color.ink) }
+                                if hot && online.loading { PumaLoader(size: 22) }
                                 Image(systemName: r.local != nil ? "internaldrive" : "globe").font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.35))
                                 Menu {
                                     Button("Play next") { online.playNext(r.song) }

@@ -108,6 +108,7 @@ struct MusicRootView: View {
             }
             .id(ui.top)
             .transition(.opacity)
+            .onAppear { MixedStore.shared.absorbOld(st) }
             .animation(.easeInOut(duration: 0.2), value: ui.top)
 
             MusicDialogs(songs: songs, sorted: sorted)
@@ -825,28 +826,24 @@ struct PlaylistsPage: View {
     @State private var mixedName = ""
 
     var body: some View {
-        GeometryReader { geo in
-            // side by side on a wide iPad, stacked in portrait or Split View
-            let layout = geo.size.width >= 700 ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) : AnyLayout(VStackLayout(spacing: 12))
-            ScrollView {
-                layout {
-                    offline
-                    online
-                    mixedBlock
-                }
+        ScrollView {
+            mixedBlock
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 24)
-            }
         }
-        .alert("New mixed playlist", isPresented: $newMixed) {
+        .alert("New playlist", isPresented: $newMixed) {
             TextField("Name", text: $mixedName)
             Button("Cancel", role: .cancel) { mixedName = "" }
             Button("Create") { mixed.create(mixedName); mixedName = "" }
         }
     }
 
-    /// Songs from this iPad and from online in one list.
+    /// Every playlist: songs from this iPad and from online in one list.
     private var mixedBlock: some View {
-        block("MIXED PLAYLISTS", new: { newMixed = true }) {
+        let have = Set(songs.map(\.id))
+        return block("PLAYLISTS", new: { newMixed = true }) {
+            row(FAVOURITES, icon: "heart.fill", count: (st.playlists[FAVOURITES] ?? []).filter { have.contains($0) }.count, kind: 2, delete: nil)
             ForEach(mixed.names, id: \.self) { n in
                 row(n, icon: "square.stack", count: mixed.lists[n]?.count ?? 0, kind: 4, delete: { mixed.delete(n) })
             }

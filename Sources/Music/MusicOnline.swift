@@ -2380,15 +2380,9 @@ struct AddToOnlinePlaylistSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Button("New online playlist…") { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { ui.newOnlinePlaylistFor = .init(song: song) } }
-                ForEach(st.onlinePlaylists.keys.sorted(), id: \.self) { n in
-                    Button { st.addToOnlinePlaylist(n, song); ui.toast("Added to \(n)"); dismiss() } label: {
-                        HStack { Image(systemName: "list.bullet"); Text(n) }
-                    }
-                }
                 MixedAddSection(items: [MixedItem(online: song)], done: { n in ui.toast("Added to \(n)"); dismiss() })
             }
-            .navigationTitle("Add to online playlist").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Add to playlist").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Cancel") { dismiss() } }
         }
         .presentationDetents([.medium])

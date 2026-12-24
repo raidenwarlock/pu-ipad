@@ -13,13 +13,15 @@ final class NetWatch: @unchecked Sendable {
     private let mon = NWPathMonitor()
     private let lock = NSLock()
     private var wifi = true
+    private var up = true
     var onWifi: Bool { lock.lock(); defer { lock.unlock() }; return wifi }
+    var connected: Bool { lock.lock(); defer { lock.unlock() }; return up }
 
     private init() {
         mon.pathUpdateHandler = { [weak self] p in
             guard let self else { return }
             let ok = p.status != .satisfied || !(p.isExpensive || p.isConstrained)
-            self.lock.lock(); self.wifi = ok; self.lock.unlock()
+            self.lock.lock(); self.wifi = ok; self.up = p.status == .satisfied; self.lock.unlock()
         }
         mon.start(queue: DispatchQueue(label: "pu.netwatch"))
     }
@@ -306,6 +308,7 @@ enum BackupKit {
             _ = MixedStore.shared.create(n)
             MixedStore.shared.add(n, l)
         }
+        MixedStore.shared.absorbOld(st)
         if let r = p.recent {
             let have = Set(st.onlineRecent.map(\.id))
             st.onlineRecent = Array((st.onlineRecent + r.filter { !have.contains($0.id) }).prefix(60))

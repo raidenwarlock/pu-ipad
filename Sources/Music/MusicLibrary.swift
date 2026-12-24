@@ -229,13 +229,11 @@ final class ArtStore: @unchecked Sendable {
         }
         lock.lock(); let folders = photoFolders; lock.unlock()
         guard let data, let img = Self.thumbnail(data, px: px) else {
-            if readOK {
-                if !folders.isEmpty, let ph = FolderCovers.pick(folders, seed: s.id, px: px) {
-                    cache.setObject(ph, forKey: k(s, px), cost: Int(ph.size.width * ph.size.height * ph.scale * ph.scale * 4))
-                    return ph
-                }
-                lock.lock(); none.insert(s.id); lock.unlock()
+            if !folders.isEmpty, let ph = FolderCovers.pick(folders, seed: s.id, px: px) {
+                if readOK { cache.setObject(ph, forKey: k(s, px), cost: Int(ph.size.width * ph.size.height * ph.scale * ph.scale * 4)) }
+                return ph                                        // a file that could not be read gets a photo too, but is looked at again next time
             }
+            if readOK { lock.lock(); none.insert(s.id); lock.unlock() }
             return nil
         }
         cache.setObject(img, forKey: k(s, px), cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4))
@@ -339,12 +337,18 @@ enum InfinityCovers {
     }
 }
 
-/// Random photos from folders the person picked (stored as security-scoped bookmarks).
+/// Photos from folders the person picked (stored as security-scoped bookmarks).
+/// Every song gets the photo that has been used the least, and keeps it, so neighbours do not share one until all photos are used.
 enum FolderCovers {
     private static var key = ""
     private static var images: [URL] = []
     private static let lock = NSLock()
     private static let imgExt: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
+    private static var assign: [String: String] = {
+        (UserDefaults.standard.dictionary(forKey: "music_photo_assign") as? [String: String]) ?? [:]
+    }()
+    private static var usage: [String: Int] = [:]
+    private static var saveQueued = false
 
     static func random(_ bookmarks: [Data]) -> UIImage? { pick(bookmarks, seed: nil, px: 256) }
 
@@ -367,16 +371,52 @@ enum FolderCovers {
                     }
                 }
             }
-            images = found; key = k
+            // the same picture saved twice counts once
+            var seen = Set<String>()
+            images = found.sorted { $0.path < $1.path }.filter { u in
+                let size = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                var head = Data()
+                if let h = try? FileHandle(forReadingFrom: u) { head = h.readData(ofLength: 4096); try? h.close() }
+                return seen.insert("\(size)-\(head.hashValue)").inserted
+            }
+            key = k
+            let have = Set(images.map { $0.path })
+            usage = [:]
+            for (_, p) in assign where have.contains(p) { usage[p, default: 0] += 1 }
         }
+        var order = images
         var chosen: URL?
-        if let seed, !images.isEmpty {
-            let sorted = images.sorted { $0.path < $1.path }
-            chosen = sorted[Int(UInt64(bitPattern: seed &* 2654435761) % UInt64(sorted.count))]
-        } else { chosen = images.randomElement() }
+        var tries = 0
+        while tries < 6 {
+            tries += 1
+            if let seed, !order.isEmpty {
+                let id = String(seed)
+                if let p = assign[id], let u = order.first(where: { $0.path == p }) { chosen = u }
+                else {
+                    let least = order.map { usage[$0.path] ?? 0 }.min() ?? 0
+                    let pool = order.filter { (usage[$0.path] ?? 0) == least }
+                    chosen = pool[Int(UInt64(bitPattern: seed &* 2654435761) % UInt64(pool.count))]
+                    assign[id] = chosen!.path
+                    usage[chosen!.path, default: 0] += 1
+                    if !saveQueued {
+                        saveQueued = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                            lock.lock(); let a = assign; saveQueued = false; lock.unlock()
+                            UserDefaults.standard.set(a, forKey: "music_photo_assign")
+                        }
+                    }
+                }
+            } else { chosen = order.randomElement() }
+            guard let c = chosen else { break }
+            if let data = try? Data(contentsOf: c), let img = ArtStore.thumbnail(data, px: px) { lock.unlock(); return img }
+            // this photo cannot be read (moved, still in iCloud …): take another one
+            if let seed { assign[String(seed)] = nil }
+            order.removeAll { $0 == c }
+            images.removeAll { $0 == c }
+            chosen = nil
+        }
         lock.unlock()
-        guard let chosen, let data = try? Data(contentsOf: chosen) else { return nil }
-        return ArtStore.thumbnail(data, px: px)
+        return nil
     }
 }
 

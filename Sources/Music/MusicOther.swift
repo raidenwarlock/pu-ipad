@@ -454,11 +454,8 @@ struct AddToPlaylistSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Button("New playlist…") { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { ui.newPlaylistFor = .init(song: song) } }
-                ForEach([FAVOURITES] + st.playlists.keys.filter { $0 != FAVOURITES }.sorted(), id: \.self) { n in
-                    Button { st.addToPlaylist(n, song.id); ui.toast("Added to \(n)"); dismiss() } label: {
-                        HStack { Image(systemName: n == FAVOURITES ? "heart" : "list.bullet"); Text(n) }
-                    }
+                Button { st.addToPlaylist(FAVOURITES, song.id); ui.toast("Added to \(FAVOURITES)"); dismiss() } label: {
+                    HStack { Image(systemName: "heart"); Text(FAVOURITES) }
                 }
                 MixedAddSection(items: [MixedItem(local: song.id)], done: { n in ui.toast("Added to \(n)"); dismiss() })
             }

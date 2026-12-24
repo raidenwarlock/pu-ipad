@@ -122,6 +122,7 @@ enum WebEngine {
     }
 
     /// The identity the pages are opened with. The audio request of "play with the app's own player" uses the same one.
+    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
     static let userAgent = "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     private static var searchS: Session?
@@ -361,7 +362,7 @@ enum WebEngine {
         if !current() { return ([], false) }
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
-        s.allowHost = site.host
+        s.allowHost = site.host; s.setDesktop(site.isT2)
         let direct = (useSearchUrl && !site.isT2) ? site.searchLink(q) : nil
         let start = direct ?? site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SecureStream.allowed(start) else { return ([], true) }
@@ -463,7 +464,7 @@ enum WebEngine {
         let s = searcher()
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
-        s.allowHost = site.host
+        s.allowHost = site.host; s.setDesktop(site.isT2)
         _ = await s.load(url, timeout: 15)
         let cfg = site.cfg()
         let end = Date().addingTimeInterval(22)
@@ -495,7 +496,7 @@ enum WebEngine {
         let s = searcher()
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
-        s.allowHost = site.host
+        s.allowHost = site.host; s.setDesktop(site.isT2)
         let home = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SecureStream.allowed(home) else { return [] }
         if !sameSite(s.web.url?.host ?? "", site.host) { _ = await s.load(home, timeout: 15) }
@@ -531,7 +532,7 @@ enum WebEngine {
         let s = searcher()
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
-        s.allowHost = site.host
+        s.allowHost = site.host; s.setDesktop(site.isT2)
         _ = await s.load(start, timeout: 15)
         let cfg = site.cfg()
         var empties = 0
@@ -576,7 +577,7 @@ enum WebEngine {
         let s = searcher()
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s)
-        s.allowHost = site.host
+        s.allowHost = site.host; s.setDesktop(site.isT2)
         _ = await s.load(start, timeout: 15)
         let cfg = site.cfg()
         let end = Date().addingTimeInterval(20)
@@ -651,7 +652,7 @@ enum WebEngine {
         let s = spare ?? player()
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s, playing: true)
-        s.allowHost = site.host
+        s.allowHost = site.host; s.setDesktop(site.isT2)
         _ = await s.load(videoPage(ref.url), timeout: 20)
         let cfg = site.cfg()
         var first = true
@@ -845,6 +846,7 @@ enum WebEngine {
     @MainActor final class Session: NSObject, WKNavigationDelegate, WKUIDelegate {
         let web: WKWebView
         var allowHost = ""
+        private(set) var desktop = false
         var navCount = 0                          // pages that started loading so far
         private var started = false               // has the page we are waiting for started loading yet?
         private var waiter: CheckedContinuation<Bool, Never>?
@@ -874,10 +876,12 @@ enum WebEngine {
         }
 
         // navigation: https only, nothing into the local network, the main page stays on the site
-        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            guard let u = navigationAction.request.url else { decisionHandler(.cancel); return }
-            if navigationAction.targetFrame == nil { decisionHandler(.cancel); return }            // a pop-up window
-            decisionHandler(WebEngine.navAllowed(self, u, mainFrame: navigationAction.targetFrame?.isMainFrame ?? true) ? .allow : .cancel)
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences,
+                     decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+            if desktop { preferences.preferredContentMode = .desktop }
+            guard let u = navigationAction.request.url else { decisionHandler(.cancel, preferences); return }
+            if navigationAction.targetFrame == nil { decisionHandler(.cancel, preferences); return }            // a pop-up window
+            decisionHandler(WebEngine.navAllowed(self, u, mainFrame: navigationAction.targetFrame?.isMainFrame ?? true) ? .allow : .cancel, preferences)
         }
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
             if navigationResponse.isForMainFrame, let t = navigationResponse.response.mimeType?.lowercased(),
@@ -926,6 +930,14 @@ enum WebEngine {
                     if let self, self.waitToken == token { self.finish(false) }
                 }
             }
+        }
+
+        /// Desktop view (a computer's browser and a wide page) for sites that refuse a mobile browser.
+        func setDesktop(_ on: Bool) {
+            if on == desktop { return }
+            desktop = on
+            web.customUserAgent = on ? WebEngine.desktopUserAgent : WebEngine.userAgent
+            web.frame = CGRect(x: 0, y: 0, width: on ? 1366 : 820, height: on ? 1024 : 1180)
         }
 
         func run(_ js: String) { web.evaluateJavaScript(js, completionHandler: nil) }

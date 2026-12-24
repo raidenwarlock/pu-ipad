@@ -214,6 +214,7 @@ final class WebLoginModel: NSObject, ObservableObject, WKNavigationDelegate, WKU
 
     func open(_ site: WebSite) {
         host = site.host
+        web.customUserAgent = site.isT2 ? WebEngine.desktopUserAgent : WebEngine.userAgent
         let home = site.home.trimmingCharacters(in: .whitespacesAndNewlines)
         if let u = URL(string: home), u.scheme?.lowercased() == "https" { web.load(URLRequest(url: u)) }
     }

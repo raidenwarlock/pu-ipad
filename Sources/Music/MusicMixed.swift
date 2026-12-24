@@ -42,6 +42,21 @@ final class MixedStore: ObservableObject {
     }
     func remove(_ name: String, _ id: String) { lists[name] = (lists[name] ?? []).filter { $0.id != id } }
     func delete(_ name: String) { lists[name] = nil }
+
+    /// There is one kind of playlist now: the offline and online playlists made before are joined into mixed ones (same name: joined into one).
+    /// Favourites stays as it is.
+    func absorbOld(_ st: MusicSettings) {
+        for n in Array(st.playlists.keys) where n != FAVOURITES {
+            create(n)
+            add(n, (st.playlists[n] ?? []).map { MixedItem(local: $0) })
+            st.deletePlaylist(n)
+        }
+        for n in Array(st.onlinePlaylists.keys) {
+            create(n)
+            add(n, (st.onlinePlaylists[n] ?? []).map { MixedItem(online: $0) })
+            st.deleteOnlinePlaylist(n)
+        }
+    }
 }
 
 extension OnlineSong {
@@ -124,18 +139,12 @@ struct SelectionBarHost: View {
     }
 }
 
-/// Adds the picked songs to an offline, online or mixed playlist.
+/// Adds the picked songs to a playlist.
 struct AddSelectedSheet: View {
     @ObservedObject private var sel = SelectionState.shared
-    @ObservedObject private var mixed = MixedStore.shared
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var ui: MusicUI
     @Environment(\.dismiss) private var dismiss
-    @State private var newKind: Int?            // 0 offline, 1 online
-    @State private var text = ""
-
-    private var allLocal: Bool { sel.online.isEmpty }
-    private var allOnline: Bool { sel.local.isEmpty }
 
     private func finish(_ n: String) {
         ui.toast("Added \(sel.count) song\(sel.count == 1 ? "" : "s") to \(n)")
@@ -146,39 +155,15 @@ struct AddSelectedSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if allLocal {
-                    Section("Offline playlists") {
-                        Button("New offline playlist…") { newKind = 0 }
-                        ForEach([FAVOURITES] + st.playlists.keys.filter { $0 != FAVOURITES }.sorted(), id: \.self) { n in
-                            Button { for s in sel.local { st.addToPlaylist(n, s.id) }; finish(n) } label: {
-                                HStack { Image(systemName: n == FAVOURITES ? "heart" : "list.bullet"); Text(n) }
-                            }
-                        }
-                    }
-                }
-                if allOnline {
-                    Section("Online playlists") {
-                        Button("New online playlist…") { newKind = 1 }
-                        ForEach(st.onlinePlaylists.keys.sorted(), id: \.self) { n in
-                            Button { for s in sel.online { st.addToOnlinePlaylist(n, s) }; finish(n) } label: {
-                                HStack { Image(systemName: "globe"); Text(n) }
-                            }
-                        }
+                if !sel.local.isEmpty {
+                    Button { for s in sel.local { st.addToPlaylist(FAVOURITES, s.id) }; finish(FAVOURITES) } label: {
+                        HStack { Image(systemName: "heart"); Text(FAVOURITES) }
                     }
                 }
                 MixedAddSection(items: sel.items, done: { n in finish(n) })
             }
             .navigationTitle("Add \(sel.count) to playlist").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Cancel") { dismiss() } }
-            .alert(newKind == 0 ? "New offline playlist" : "New online playlist", isPresented: Binding(get: { newKind != nil }, set: { if !$0 { newKind = nil } })) {
-                TextField("Name", text: $text)
-                Button("Cancel", role: .cancel) { text = "" }
-                Button("Create") {
-                    if newKind == 0, let n = st.createPlaylist(text) { for s in sel.local { st.addToPlaylist(n, s.id) }; finish(n) }
-                    else if newKind == 1, let n = st.createOnlinePlaylist(text) { for s in sel.online { st.addToOnlinePlaylist(n, s) }; finish(n) }
-                    text = ""
-                }
-            }
         }
         .presentationDetents([.medium, .large])
     }
@@ -193,9 +178,9 @@ struct MixedAddSection: View {
     @State private var text = ""
 
     var body: some View {
-        Section("Mixed playlists (this iPad + online)") {
-            Button("New mixed playlist…") { asking = true }
-                .alert("New mixed playlist", isPresented: $asking) {
+        Section("Playlists") {
+            Button("New playlist…") { asking = true }
+                .alert("New playlist", isPresented: $asking) {
                     TextField("Name", text: $text)
                     Button("Cancel", role: .cancel) { text = "" }
                     Button("Create") {
@@ -233,14 +218,20 @@ struct MixedDetailScreen: View {
         }
     }
 
+    /// With no connection, songs that are only online are left out (saved ones still play).
+    private func playable(_ l: [(item: MixedItem, song: OnlineSong, local: Song?)]) -> [OnlineSong] {
+        let off = !NetWatch.shared.connected
+        return l.filter { !off || $0.local != nil || OnlineDownloads.shared.has($0.song.id) }.map(\.song)
+    }
+
     var body: some View {
         let list = rows
         let queue = list.map(\.song)
         return VStack(spacing: 0) {
             MusicTopBar(name)
             HStack(spacing: 12) {
-                Button("Play") { online.play(queue, start: 0) }.buttonStyle(.borderedProminent).disabled(queue.isEmpty)
-                Button("Shuffle") { online.play(queue.shuffled(), start: 0) }.buttonStyle(.bordered).disabled(queue.isEmpty)
+                Button("Play") { online.play(playable(list), start: 0) }.buttonStyle(.borderedProminent).disabled(queue.isEmpty)
+                Button("Shuffle") { online.play(playable(list).shuffled(), start: 0) }.buttonStyle(.bordered).disabled(queue.isEmpty)
                 Spacer()
                 Text("\(list.count) song\(list.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color(hex: 0xB4B9C4))
             }.padding(.horizontal, 16).padding(.vertical, 4)
@@ -270,7 +261,7 @@ struct MixedDetailScreen: View {
                             }
                             .padding(.leading, 12).padding(.vertical, 6)
                             .contentShape(Rectangle())
-                            .onTapGesture { online.play(queue, start: i) }
+                            .onTapGesture { let q = playable(list); if let k = q.firstIndex(where: { $0.id == r.song.id }) { online.play(q, start: k) } }
                         }
                     }.padding(.bottom, 80)
                 }

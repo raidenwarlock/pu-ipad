@@ -21,6 +21,7 @@ struct NowPlayingScreen: View {
     @State private var seeking = false
     @State private var seekVal: Double = 0
     @State private var showLyrics = false
+    @State private var showQueue = false
     @State private var lyrics: LyricsState = .loading
     @State private var lyricDelay = 0
     @State private var lyricsReload = 0
@@ -38,7 +39,8 @@ struct NowPlayingScreen: View {
         let accent = st.accentColor
         return GeometryReader { root in
         let land = root.size.width > root.size.height
-        VStack(spacing: 0) {
+        let split = land && UIDevice.current.userInterfaceIdiom == .pad && (showLyrics || showQueue)
+        let header = VStack(spacing: 0) {
             HStack {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
                 Text("Now playing").font(.system(size: 18)).foregroundStyle(.white)
@@ -46,10 +48,8 @@ struct NowPlayingScreen: View {
             }
             .foregroundStyle(.white)
 
-            coverPager(s, land: land)
-                .padding(.vertical, 8)
-
-            NowPlayingCard(
+        }
+        let card = NowPlayingCard(
                 title: s.title, artist: s.artist,
                 art: { size, corner in AnyView(Thumb(song: s, size: size, px: 128, corner: corner)) },
                 playing: player.playing, positionMs: pos, durationMs: dur, accent: accent,
@@ -68,17 +68,12 @@ struct NowPlayingScreen: View {
                     lyricDelay = min(max(ms, -10_000), 10_000); Lyrics.setDelay(s.id, lyricDelay)
                 }) : nil
             )
-            // landscape: a narrower tray, centred under the covers
-            .frame(maxWidth: land ? min(560, root.size.width * 0.5) : .infinity)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 4)
-
-            HStack {
+        let actions = HStack {
                 actionButton("gobackward") { player.skip(by: -st.ffSecs) }
                 Spacer()
                 actionButton(st.isFav(s.id) ? "heart.fill" : "heart", tint: st.isFav(s.id) ? accent : .white.opacity(0.8)) { st.toggleFav(s.id) }
                 Spacer()
-                actionButton("list.bullet") { ui.push(.queue) }
+                actionButton("list.bullet", tint: showQueue ? st.accentColor : .white) { toggleQueue(land) }
                 Spacer()
                 actionButton("timer", tint: player.sleepAt != nil ? accent : .white) { ui.sleepDlg = true }
                 Spacer()
@@ -88,9 +83,35 @@ struct NowPlayingScreen: View {
                 Spacer()
                 actionButton("trash", tint: Color(hex: 0xFF6B6B)) { ui.deleteAsk = s }
             }
-            .padding(.top, 8).padding(.bottom, 12)
+        if split {
+            HStack(spacing: 28) {
+                VStack(spacing: 0) {
+                    header
+                    splitCover(s)
+                    card.padding(.top, 4)
+                    actions.padding(.top, 8).padding(.bottom, 12)
+                }
+                .frame(width: root.size.width * 0.44)
+                rightPane(s)
+            }
+            .padding(.horizontal, 24)
+        } else {
+        VStack(spacing: 0) {
+            header
+            coverPager(s, land: land)
+                .padding(.vertical, 8)
+
+            card
+
+            // landscape: a narrower tray, centred under the covers
+            .frame(maxWidth: land ? min(560, root.size.width * 0.5) : .infinity)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
+
+            actions.padding(.top, 8).padding(.bottom, 12)
         }
         .padding(.horizontal, 24)
+        }
         }
         .onAppear { page = player.index; lyricDelay = Lyrics.delay(for: s.id) }
         .onChange(of: s.id) { _, _ in lyricDelay = Lyrics.delay(for: s.id); lyricsReload += 1 }
@@ -105,6 +126,31 @@ struct NowPlayingScreen: View {
     }
 
     private var isTimed: Bool { if case .found(_, let synced) = lyrics { return synced }; return false }
+
+    private func toggleQueue(_ land: Bool) {
+        if land && UIDevice.current.userInterfaceIdiom == .pad { showQueue.toggle(); if showQueue { showLyrics = false } }
+        else { ui.push(.queue) }
+    }
+
+    /// Beside the lyrics or the queue: only the song that plays now.
+    private func splitCover(_ s: Song) -> some View {
+        GeometryReader { g in
+            Thumb(song: s, size: max(min(g.size.width, g.size.height), 0), px: 600, corner: 20)
+                .frame(width: g.size.width, height: g.size.height)
+        }.padding(.vertical, 8)
+    }
+
+    private func rightPane(_ s: Song) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            if showQueue { QueuePane() }
+            else {
+                LyricsPanel(song: s, posMs: Int(seeking ? seekVal : clock.position * 1000), state: lyrics, delay: lyricDelay,
+                            reload: { lyricsReload += 1 }, onSeek: { ms in player.seek(to: Double(ms) / 1000) }, side: true)
+            }
+            SidePaneButtons(lyrics: $showLyrics, queue: $showQueue)
+        }
+        .padding(.top, 8).padding(.bottom, 12)
+    }
 
     private func actionButton(_ name: String, tint: Color = .white, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: name).font(.system(size: 20)).foregroundStyle(tint).frame(width: 44, height: 44) }
@@ -158,7 +204,7 @@ struct NowPlayingScreen: View {
                         .frame(width: geo.size.width, height: geo.size.height)
                 }
                 // floating lyrics button, top left of the art area
-                Button { showLyrics.toggle() } label: {
+                Button { showLyrics.toggle(); if showLyrics { showQueue = false } } label: {
                     Image(systemName: showLyrics ? "xmark" : "text.quote")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(showLyrics ? .black : .white)
@@ -219,6 +265,7 @@ struct OnlineNowPlayingView: View {
     @State private var seeking = false
     @State private var seekVal: Double = 0
     @State private var showLyrics = false
+    @State private var showQueue = false
     @State private var showVideo = false
     @State private var fullVideo = false
     @State private var lyrics: LyricsState = .loading
@@ -250,7 +297,8 @@ struct OnlineNowPlayingView: View {
         if online.duration > 0 { proxy.duration = online.duration }
         return GeometryReader { root in
         let land = root.size.width > root.size.height
-        VStack(spacing: 0) {
+        let split = land && UIDevice.current.userInterfaceIdiom == .pad && (showLyrics || showQueue)
+        let header = VStack(spacing: 0) {
             HStack {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
                 Text("Now playing").font(.system(size: 18)).foregroundStyle(.white)
@@ -258,6 +306,8 @@ struct OnlineNowPlayingView: View {
                 if online.loading { ProgressView().tint(.white).padding(.trailing, 8) }
             }
             .foregroundStyle(.white)
+        }
+        let notes = VStack(spacing: 0) {
             if online.adsSkipped > 0 {
                 Text("\(online.adsSkipped) ad\(online.adsSkipped == 1 ? "" : "s") skipped").font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4))
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
@@ -267,10 +317,8 @@ struct OnlineNowPlayingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
             }
 
-            coverPager(s, land: land)
-                .padding(.vertical, 8)
-
-            NowPlayingCard(
+        }
+        let card = NowPlayingCard(
                 title: s.title, artist: s.artist.isEmpty ? s.source : s.artist,
                 art: { size, corner in AnyView(OnlineThumb(url: s.artwork, size: size, corner: corner / 2)) },
                 playing: online.playing, positionMs: pos, durationMs: dur, accent: st.accentColor,
@@ -289,16 +337,12 @@ struct OnlineNowPlayingView: View {
                     lyricDelay = min(max(ms, -10_000), 10_000); Lyrics.setDelay(proxy.id, lyricDelay)
                 }) : nil
             )
-            .frame(maxWidth: land ? min(560, root.size.width * 0.5) : .infinity)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 4)
-
-            HStack {
+        let actions = HStack {
                 actionButton("gobackward") { online.skip(by: -st.ffSecs) }
                 Spacer()
                 actionButton("text.badge.plus") { ui.addToOnline = s }
                 Spacer()
-                actionButton("list.bullet") { ui.push(.queue) }
+                actionButton("list.bullet", tint: showQueue ? st.accentColor : .white) { toggleQueue(land) }
                 Spacer()
                 if !s.id.hasPrefix("local:") {
                     ShareLink(item: SongLink.shareText(for: s)) {
@@ -308,9 +352,36 @@ struct OnlineNowPlayingView: View {
                 }
                 actionButton("goforward") { online.skip(by: st.ffSecs) }
             }
-            .padding(.top, 8).padding(.bottom, 12)
+        if split {
+            HStack(spacing: 28) {
+                VStack(spacing: 0) {
+                    header
+                    notes
+                    splitCover(s)
+                    card.padding(.top, 4)
+                    actions.padding(.top, 8).padding(.bottom, 12)
+                }
+                .frame(width: root.size.width * 0.44)
+                rightPane(s)
+            }
+            .padding(.horizontal, 24)
+        } else {
+        VStack(spacing: 0) {
+            header
+            notes
+            coverPager(s, land: land)
+                .padding(.vertical, 8)
+
+            card
+
+            .frame(maxWidth: land ? min(560, root.size.width * 0.5) : .infinity)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
+
+            actions.padding(.top, 8).padding(.bottom, 12)
         }
         .padding(.horizontal, 24)
+        }
         }
         .onAppear { page = online.index; lyricDelay = Lyrics.delay(for: proxy.id) }
         .onChange(of: s.id) { _, _ in lyricDelay = Lyrics.delay(for: proxy.id); lyricsReload += 1 }
@@ -325,6 +396,41 @@ struct OnlineNowPlayingView: View {
     }
 
     private var isTimed: Bool { if case .found(_, let synced) = lyrics { return synced }; return false }
+
+    private func toggleQueue(_ land: Bool) {
+        if land && UIDevice.current.userInterfaceIdiom == .pad { showQueue.toggle(); if showQueue { showLyrics = false } }
+        else { ui.push(.queue) }
+    }
+
+    private func splitCover(_ s: OnlineSong) -> some View {
+        GeometryReader { g in
+            OnlineThumb(url: s.artwork, size: max(min(g.size.width, g.size.height), 0), corner: 20)
+                .frame(width: g.size.width, height: g.size.height)
+                .overlay(alignment: .topLeading) {
+                    if !s.id.hasPrefix("local:") { DownloadButton(song: s).padding(8) }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if online.hasVideo {
+                        Button { withAnimation(.easeInOut(duration: 0.2)) { showVideo = true; showLyrics = false; showQueue = false } } label: {
+                            Image(systemName: "play.rectangle").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                                .frame(width: 44, height: 44).background(Circle().fill(Color.black.opacity(0.55)))
+                        }.padding(8)
+                    }
+                }
+        }.padding(.vertical, 8)
+    }
+
+    private func rightPane(_ s: OnlineSong) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            if showQueue { QueuePane() }
+            else {
+                LyricsPanel(song: s.asSong, posMs: Int(seeking ? seekVal : clock.position * 1000), state: lyrics, delay: lyricDelay,
+                            reload: { lyricsReload += 1 }, onSeek: { ms in online.seek(to: Double(ms) / 1000) }, side: true)
+            }
+            SidePaneButtons(lyrics: $showLyrics, queue: $showQueue)
+        }
+        .padding(.top, 8).padding(.bottom, 12)
+    }
 
     private func actionButton(_ name: String, tint: Color = .white, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: name).font(.system(size: 20)).foregroundStyle(tint).frame(width: 44, height: 44) }
@@ -380,7 +486,7 @@ struct OnlineNowPlayingView: View {
                 }
                 if !showVideo {
                     VStack(alignment: .leading, spacing: 8) {
-                        Button { showLyrics.toggle() } label: {
+                        Button { showLyrics.toggle(); if showLyrics { showQueue = false } } label: {
                             Image(systemName: showLyrics ? "xmark" : "text.quote")
                                 .font(.system(size: 18, weight: .semibold))
                                 .foregroundStyle(showLyrics ? .black : .white)
@@ -391,7 +497,7 @@ struct OnlineNowPlayingView: View {
                         if !s.id.hasPrefix("local:") { DownloadButton(song: s) }
                         // only for a song that really has a picture
                         if online.hasVideo && !showLyrics {
-                            Button { withAnimation(.easeInOut(duration: 0.2)) { showVideo = true; showLyrics = false } } label: {
+                            Button { withAnimation(.easeInOut(duration: 0.2)) { showVideo = true; showLyrics = false; showQueue = false } } label: {
                                 Image(systemName: "play.rectangle")
                                     .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
                                     .frame(width: 44, height: 44)
@@ -444,12 +550,13 @@ struct LyricsPanel: View {
     let delay: Int
     let reload: () -> Void
     let onSeek: (Int) -> Void
+    var side = false                      // beside the player: left-aligned and bigger, no box
     @EnvironmentObject var st: MusicSettings
     @State private var picker = false
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.black.opacity(0.94))
+            if !side { RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.black.opacity(0.94)) }
             switch state {
             case .loading:
                 Text("Looking for lyrics…").foregroundStyle(.white.opacity(0.6)).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -466,17 +573,17 @@ struct LyricsPanel: View {
                                 ForEach(Array(lines.enumerated()), id: \.offset) { i, l in
                                     let isCur = i == cur
                                     Text(l.text.isEmpty ? "♪" : l.text)
-                                        .font(.system(size: isCur ? 22 : 18, weight: isCur ? .bold : .medium))
-                                        .multilineTextAlignment(.center)
+                                        .font(.system(size: side ? (isCur ? 34 : 30) : (isCur ? 22 : 18), weight: isCur ? .bold : .semibold))
+                                        .multilineTextAlignment(side ? .leading : .center)
                                         .foregroundStyle(lineColor(synced: synced, isCur: isCur))
-                                        .frame(maxWidth: .infinity)
+                                        .frame(maxWidth: .infinity, alignment: side ? .leading : .center)
                                         .padding(.vertical, 7)
                                         .contentShape(Rectangle())
                                         .onTapGesture { if synced { onSeek(l.timeMs + delay) } }
                                         .id(i)
                                 }
                             }
-                            .padding(.horizontal, 24)
+                            .padding(.horizontal, side ? 8 : 24)
                             .padding(.vertical, geo.size.height * 0.38)
                             .animation(.easeOut(duration: 0.25), value: cur)
                         }
@@ -801,5 +908,80 @@ struct NowPlayingCard: View {
                 .onChanged { v in onSeek(min(max(v.location.x / geo.size.width, 0), 1)) }
                 .onEnded { v in onSeek(min(max(v.location.x / geo.size.width, 0), 1)); onSeekDone() })
         }
+    }
+}
+
+
+// MARK: - the queue beside the player (landscape iPad)
+
+struct QueuePane: View {
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var online: OnlinePlayer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Queue · \(online.active ? online.queue.count : player.queue.count)")
+                .font(.system(size: 22, weight: .bold)).foregroundStyle(.white).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        if online.active {
+                            ForEach(Array(online.queue.enumerated()), id: \.offset) { i, s in
+                                HStack(spacing: 12) {
+                                    OnlineThumb(url: s.artwork, size: 48)
+                                    RowText(title: s.title, sub: s.artist.isEmpty ? s.source : s.artist, hot: i == online.index)
+                                    Spacer()
+                                    Button { online.removeAt(i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44) }
+                                }
+                                .padding(.leading, 12).padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                                .onTapGesture { online.playAt(i) }
+                                .id(i)
+                            }
+                        } else {
+                            ForEach(Array(player.queue.enumerated()), id: \.offset) { i, s in
+                                HStack(spacing: 12) {
+                                    Thumb(song: s, size: 48, px: 128)
+                                    RowText(title: s.title, sub: s.artist, hot: i == player.index)
+                                    Spacer()
+                                    SongMenu(song: s)
+                                    Button { player.removeAt(i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44) }
+                                }
+                                .padding(.leading, 12).padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                                .onTapGesture { player.playAt(i) }
+                                .id(i)
+                            }
+                        }
+                    }
+                    .padding(.bottom, 80)
+                }
+                .onAppear { proxy.scrollTo(max((online.active ? online.index : player.index) - 2, 0), anchor: .top) }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.white.opacity(0.06)))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+/// The round buttons at the bottom right of the right side: lyrics and queue.
+struct SidePaneButtons: View {
+    @Binding var lyrics: Bool
+    @Binding var queue: Bool
+    @EnvironmentObject var st: MusicSettings
+
+    private func dot(_ name: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: 18, weight: .semibold)).foregroundStyle(on ? .black : .white)
+                .frame(width: 44, height: 44).background(Circle().fill(on ? st.accentColor : Color.black.opacity(0.55)))
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            dot("text.quote", lyrics) { lyrics.toggle(); if lyrics { queue = false } }
+            dot("list.bullet", queue) { queue.toggle(); if queue { lyrics = false } }
+        }
+        .padding(16)
     }
 }

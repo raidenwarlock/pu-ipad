@@ -64,6 +64,9 @@ final class MusicSettings: ObservableObject {
     @Published var onlineRecent: [OnlineSong] { didSet { saveJSON(onlineRecent, "online_recent") } }
     @Published var onlinePlaylists: [String: [OnlineSong]] { didSet { saveJSON(onlinePlaylists, "online_playlists") } }
     @Published var songsGrid: Bool { didSet { d.set(songsGrid, forKey: key("songs_grid")) } }       // Songs tab: grid or list
+    @Published var songsOrbit: Bool { didSet { d.set(songsOrbit, forKey: key("songs_orbit")) } }
+    @Published var bgMode: Int { didSet { d.set(bgMode, forKey: key("bg_mode")) } }   // 0 album art, 1 black, 2 picture
+    @Published var bgImage: Data? { didSet { d.set(bgImage, forKey: key("bg_image")) } }
     @Published var sinsFound: Bool { didSet { d.set(sinsFound, forKey: "sins_found") } }
     @Published var hubSins: Bool { didSet { d.set(hubSins, forKey: "hub_sins") } }
 
@@ -86,6 +89,9 @@ final class MusicSettings: ObservableObject {
         onlineRecent = d.data(forKey: "music_online_recent").flatMap { try? JSONDecoder().decode([OnlineSong].self, from: $0) } ?? []
         onlinePlaylists = d.data(forKey: "music_online_playlists").flatMap { try? JSONDecoder().decode([String: [OnlineSong]].self, from: $0) } ?? [:]
         songsGrid = d.bool(forKey: "music_songs_grid")
+        songsOrbit = d.bool(forKey: "music_songs_orbit")
+        bgMode = d.integer(forKey: "music_bg_mode")
+        bgImage = d.data(forKey: "music_bg_image")
         sinsFound = d.bool(forKey: "sins_found")
         hubSins = d.bool(forKey: "hub_sins")
         var pl: [String: [Int64]] = [:]

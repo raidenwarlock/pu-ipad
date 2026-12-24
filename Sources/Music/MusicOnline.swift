@@ -1754,7 +1754,7 @@ struct OnlineThumb: View {
         ZStack {
             LinearGradient(colors: [Color(hue: 0.62, saturation: 0.45, brightness: 0.40), Color(hue: 0.75, saturation: 0.55, brightness: 0.22)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            Image(systemName: "music.note").font(.system(size: size / 2.4)).foregroundStyle(.white.opacity(0.55))
+            Image(systemName: "music.note").font(.system(size: size / 2.4)).foregroundStyle(Color.ink.opacity(0.55))
             if let s = url, let u = URL(string: s), SecureStream.allowed(u) {
                 AsyncImage(url: u) { phase in
                     if let img = phase.image { img.resizable().aspectRatio(contentMode: .fill).frame(width: size, height: size).clipped() }
@@ -1783,12 +1783,12 @@ struct OnlineRow: View {
             if sel.on { SelectDot(picked: sel.has(song)) }
             OnlineThumb(url: song.artwork)
             VStack(alignment: .leading, spacing: 1) {
-                Text(song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : .white).lineLimit(1)
+                Text(song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : Color.ink).lineLimit(1)
                 Text((song.artist.isEmpty ? song.source : "\(song.artist) · \(song.source)") + (song.isPreview ? " · 30 s preview" : ""))
                     .font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
             }
             Spacer()
-            if hot && online.loading { ProgressView().tint(.white) }
+            if hot && online.loading { ProgressView().tint(Color.ink) }
             if song.isPreview { FullVersionButton(song: song) }
             Menu {
                 Button("Play next") { online.playNext(song); ui.toast("Playing next") }
@@ -1796,7 +1796,7 @@ struct OnlineRow: View {
                 Button("Add to playlist") { ui.addToOnline = song }
                 if let playlist { Button("Remove from playlist", role: .destructive) { st.removeFromOnlinePlaylist(playlist, song.id) } }
             } label: {
-                Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(.white.opacity(0.6)).frame(width: 48, height: 48)
+                Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(Color.ink.opacity(0.6)).frame(width: 48, height: 48)
             }
         }
         .padding(.leading, 12).padding(.vertical, 6)
@@ -1857,22 +1857,22 @@ struct MorePage: View {
         let _ = (pAudius, pArchive, pCC, pJam, pItunes, jamId, webData)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.5))
+                Image(systemName: "magnifyingglass").foregroundStyle(Color.ink.opacity(0.5))
                 TextField("Search songs online", text: $q)
                     .focused($focused).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.search).onSubmit { suggestions = []; run() }
                 if q.isEmpty, UIPasteboard.general.hasStrings {
                     Button {
                         if let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { q = s; run() }
-                    } label: { Image(systemName: "doc.on.clipboard").foregroundStyle(.white.opacity(0.5)) }
+                    } label: { Image(systemName: "doc.on.clipboard").foregroundStyle(Color.ink.opacity(0.5)) }
                 }
                 if !q.isEmpty {
                     Button { q = ""; results = []; collections = []; searched = false; task?.cancel(); loading = false; lastQuery = ""; suggestions = []; suggestTask?.cancel() } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.5))
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Color.ink.opacity(0.5))
                     }
                 }
             }
-            .foregroundStyle(.white).padding(12)
+            .foregroundStyle(Color.ink).padding(12)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
             .padding(.horizontal, 16).padding(.top, 8)
 
@@ -1892,13 +1892,13 @@ struct MorePage: View {
                     if !searching && !st.onlineRecent.isEmpty { recent(grid: true) }
                     if !searching && !saved.entries.isEmpty { savedShelf }
                     if loading && results.isEmpty {
-                        HStack { Spacer(); ProgressView().tint(.white); Spacer() }.padding(24)
+                        HStack { Spacer(); PumaLoader(); Spacer() }.padding(24)
                     } else if !results.isEmpty || !collections.isEmpty {
                         if !collections.isEmpty { collectionsStrip }
                         if !ownCopies.isEmpty { ownCopySection }
                         HStack(spacing: 8) {
                             Text("RESULTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
-                            if loading { ProgressView().controlSize(.mini).tint(.white) }
+                            if loading { ProgressView().controlSize(.mini).tint(Color.ink) }
                         }.padding(.horizontal, 16).padding(.bottom, 4)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
                             ForEach(Array(results.enumerated()), id: \.element.id) { i, s in OnlineRow(song: s, list: results, index: i) }
@@ -1919,7 +1919,12 @@ struct MorePage: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .onChange(of: q) { _, v in schedule(v); fetchSuggestions(v) }
-        .task { await loadMixes(force: false) }
+        // the pager builds this page early: load websites only once it is really on screen
+        .task(id: ui.mainPage == 5) {
+            guard ui.mainPage == 5 else { return }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if !Task.isCancelled { await loadMixes(force: false) }
+        }
         // signing in or out changes what the site shows: forget what was kept and look again
         .onReceive(NotificationCenter.default.publisher(for: WebAccount.changed)) { _ in
             results = []; collections = []; searched = false; lastQuery = ""
@@ -1951,7 +1956,7 @@ struct MorePage: View {
         let sel = id == "all" ? filter == "all" : (filter != "all" && includes(id))
         return Button { if id == "all" { filter = "all"; if searched { run() } } else { toggle(id) } } label: {
             Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                .foregroundStyle(sel ? Color.black : .white)
+                .foregroundStyle(sel ? Color.black : Color.ink)
                 .padding(.horizontal, 14).padding(.vertical, 7)
                 .background(Capsule().fill(sel ? st.accentColor : Color.white.opacity(0.10)))
         }
@@ -1962,10 +1967,10 @@ struct MorePage: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("MIXES").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
-                if mixesLoading { ProgressView().controlSize(.mini).tint(.white) }
+                if mixesLoading { ProgressView().controlSize(.mini).tint(Color.ink) }
                 Spacer()
                 Button { Task { await loadMixes(force: true) } } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.7))
+                    Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.ink.opacity(0.7))
                 }.disabled(mixesLoading)
             }.padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1973,7 +1978,7 @@ struct MorePage: View {
                     ForEach(mixes) { c in
                         VStack(alignment: .leading, spacing: 4) {
                             OnlineThumb(url: c.artwork, size: 112, corner: 12)
-                            Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                            Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(Color.ink).lineLimit(1)
                             Text(c.subtitle).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                         }
                         .frame(width: 112)
@@ -1992,7 +1997,8 @@ struct MorePage: View {
         var shown: [OnlineCollection] = []
         var stale: [WebSite] = []
         for w in sites {
-            if force { MixCache.expire(w.id) }
+            if force { MixCache.expire(w.id); EmptyMixes.seen[w.home] = nil }
+            else if let at = EmptyMixes.seen[w.home], Date().timeIntervalSince(at) < 120 { continue }
             if let c = MixCache.load(w.id) { shown += c.items; if !c.fresh { stale.append(w) } } else { stale.append(w) }
         }
         mixes = shown
@@ -2001,6 +2007,7 @@ struct MorePage: View {
         defer { mixesLoading = false }
         for w in stale {
             let got = await WebEngine.homeMixes(w)
+            if got.isEmpty { EmptyMixes.seen[w.home] = Date() }
             if !got.isEmpty { MixCache.save(w.id, got) }
         }
         var again: [OnlineCollection] = []
@@ -2017,7 +2024,7 @@ struct MorePage: View {
                     ForEach(collections) { c in
                         VStack(alignment: .leading, spacing: 4) {
                             OnlineThumb(url: c.artwork, size: 112, corner: c.kind == .artist ? 56 : 12)
-                            Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                            Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(Color.ink).lineLimit(1)
                             Text(c.kind == .artist ? "Artist · \(c.subtitle)" : (c.kind == .album ? "Album · \(c.subtitle)" : c.subtitle)).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                         }
                         .frame(width: 112)
@@ -2042,11 +2049,11 @@ struct MorePage: View {
                 HStack(spacing: 12) {
                     OnlineThumb(url: nil)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(s.title).font(.system(size: 17)).foregroundStyle(.white).lineLimit(1)
+                        Text(s.title).font(.system(size: 17)).foregroundStyle(Color.ink).lineLimit(1)
                         Text("\(s.artist.isEmpty ? "" : s.artist + " · ")On this iPad").font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                     }
                     Spacer()
-                    Image(systemName: "play.fill").foregroundStyle(.white.opacity(0.7)).padding(.trailing, 16)
+                    Image(systemName: "play.fill").foregroundStyle(Color.ink.opacity(0.7)).padding(.trailing, 16)
                 }
                 .padding(.leading, 12).padding(.vertical, 6)
                 .contentShape(Rectangle())
@@ -2063,14 +2070,15 @@ struct MorePage: View {
             HStack {
                 Text("SAVED ON THIS IPAD · \(OnlineDownloads.sizeText(saved.totalBytes))").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
                 Spacer()
-                Button("Remove all") { saved.removeAll() }.font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
+                Button("Remove all") { saved.removeAll() }.font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.6))
             }.padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(Array(list.enumerated()), id: \.element.id) { i, s in
                         VStack(alignment: .leading, spacing: 4) {
-                            OnlineThumb(url: s.artwork, size: 112, corner: 12)
-                            Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : .white).lineLimit(1)
+                            if grid && s.artwork != nil { OnlineThumb(url: s.artwork, size: 140, corner: 0).clipShape(WavyCircle()) }
+                else { OnlineThumb(url: s.artwork, size: 112, corner: 12) }
+                            Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : Color.ink).lineLimit(1)
                             Text(OnlineDownloads.sizeText(saved.bytes(s.id))).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                         }
                         .frame(width: 112)
@@ -2094,10 +2102,10 @@ struct MorePage: View {
         func cell(_ i: Int, _ s: OnlineSong) -> some View {
             VStack(alignment: .leading, spacing: 4) {
                 OnlineThumb(url: s.artwork, size: 112, corner: 12)
-                Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : .white).lineLimit(1)
+                Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : Color.ink).lineLimit(1)
                 Text(s.artist.isEmpty ? s.source : s.artist).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
             }
-            .frame(width: 112, alignment: .leading)
+            .frame(width: grid ? 140 : 112, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture { online.play(st.onlineRecent, start: i) }
             .contextMenu { Button("Add to playlist") { ui.addToOnline = s } }
@@ -2106,10 +2114,10 @@ struct MorePage: View {
             HStack {
                 Text("RECENTLY PLAYED").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
                 Spacer()
-                Button("Clear") { st.clearRecent() }.font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
+                Button("Clear") { st.clearRecent() }.font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.6))
             }.padding(.horizontal, 16)
             if grid {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 14, alignment: .top)], alignment: .leading, spacing: 14) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14, alignment: .top)], alignment: .leading, spacing: 14) {
                     ForEach(Array(st.onlineRecent.enumerated()), id: \.element.id) { i, s in cell(i, s) }
                 }.padding(.horizontal, 16)
             } else {
@@ -2137,10 +2145,10 @@ struct MorePage: View {
             ForEach(suggestions.prefix(8), id: \.self) { s in
                 Button { q = s; suggestions = []; run() } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
-                        Text(s).font(.system(size: 15)).foregroundStyle(.white).lineLimit(1)
+                        Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.45))
+                        Text(s).font(.system(size: 15)).foregroundStyle(Color.ink).lineLimit(1)
                         Spacer()
-                        Image(systemName: "arrow.up.left").font(.system(size: 12)).foregroundStyle(.white.opacity(0.35))
+                        Image(systemName: "arrow.up.left").font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.35))
                             .onTapGesture { q = s }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10).contentShape(Rectangle())
@@ -2159,19 +2167,19 @@ struct MorePage: View {
             HStack {
                 Text("RECENT SEARCHES").font(.system(size: 11, weight: .semibold)).foregroundStyle(st.accentColor)
                 Spacer()
-                Button("Clear") { RecentSearches.clear(); recentSearches = [] }.font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
+                Button("Clear") { RecentSearches.clear(); recentSearches = [] }.font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.6))
             }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 4)
             ForEach(recentSearches.prefix(6), id: \.self) { s in
                 HStack(spacing: 10) {
                     Button { q = s; suggestions = []; run() } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: "clock.arrow.circlepath").font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
-                            Text(s).font(.system(size: 15)).foregroundStyle(.white).lineLimit(1)
+                            Image(systemName: "clock.arrow.circlepath").font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.45))
+                            Text(s).font(.system(size: 15)).foregroundStyle(Color.ink).lineLimit(1)
                             Spacer()
                         }.contentShape(Rectangle())
                     }
                     Button { RecentSearches.remove(s); recentSearches = RecentSearches.list } label: {
-                        Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(.white.opacity(0.4)).frame(width: 28, height: 28)
+                        Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Color.ink.opacity(0.4)).frame(width: 28, height: 28)
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 4)
@@ -2305,7 +2313,7 @@ struct OnlineCollectionSheet: View {
                     HStack(spacing: 14) {
                         OnlineThumb(url: coll.artwork, size: 96, corner: coll.kind == .artist ? 48 : 14)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(name).font(.system(size: 20, weight: .bold)).foregroundStyle(.white).lineLimit(2)
+                            Text(name).font(.system(size: 20, weight: .bold)).foregroundStyle(Color.ink).lineLimit(2)
                             Text(coll.subtitle).font(.system(size: 13)).foregroundStyle(Color(hex: 0xB4B9C4))
                         }
                         Spacer()
@@ -2319,7 +2327,7 @@ struct OnlineCollectionSheet: View {
                         }.buttonStyle(.bordered).disabled(songs.isEmpty)
                         Spacer()
                     }.padding(.horizontal, 16).padding(.bottom, 8)
-                    if loading { ProgressView().tint(.white).padding(30) }
+                    if loading { PumaLoader().padding(30) }
                     else if songs.isEmpty { Text("Nothing to play here.").font(.footnote).foregroundStyle(Color(hex: 0xB4B9C4)).padding(30) }
                     else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
@@ -2439,7 +2447,7 @@ struct OnlineSourcesPage: View {
                             HStack {
                                 Text(src).font(.system(size: 13)).lineLimit(2)
                                 Spacer()
-                                Button { st.onlineSources.removeAll { $0 == src } } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
+                                Button { st.onlineSources.removeAll { $0 == src } } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)) }
                             }
                         }
                         Button { addSource = true } label: { Label("Add a source", systemImage: "plus.circle") }.foregroundStyle(st.accentColor)
@@ -2458,7 +2466,7 @@ struct OnlineSourcesPage: View {
                                         }
                                     }.buttonStyle(.plain)
                                     Spacer()
-                                    Button { OnlinePrefs.removeWebSite(w.id); rev += 1 } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
+                                    Button { OnlinePrefs.removeWebSite(w.id); rev += 1 } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)) }
                                 }
                                 WebLoginRow(site: w) { loginSite = w }
                                 SiteHealthRow(site: w)
@@ -2493,7 +2501,7 @@ struct OnlineSourcesPage: View {
                     }
                 }
                 .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 100)
-                .foregroundStyle(.white)
+                .foregroundStyle(Color.ink)
             }
             MiniPlayer()
         }

@@ -268,6 +268,8 @@ struct Thumb: View {
                                     Color(hue: (hue + 40).truncatingRemainder(dividingBy: 360) / 360, saturation: 0.55, brightness: 0.22)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
             if let img {
+                // a soft copy of the cover fills the bands above and below a non-square picture
+                if size >= 140 { Image(uiImage: img).resizable().scaledToFill().frame(width: size, height: size).blur(radius: 30, opaque: true).clipped() }
                 Image(uiImage: img).resizable().aspectRatio(contentMode: size >= 140 ? .fit : .fill)
                     .frame(width: size, height: size).clipped()
             } else {

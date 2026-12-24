@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 
 // MARK: - queue
@@ -26,7 +27,7 @@ struct QueueScreen: View {
                                 RowText(title: s.title, sub: s.artist.isEmpty ? s.source : s.artist, hot: i == online.index)
                                 Spacer()
                                 Button { online.removeAt(i) } label: {
-                                    Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44)
+                                    Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)).frame(width: 44, height: 44)
                                 }
                             }
                             .padding(.leading, 12).padding(.vertical, 6)
@@ -57,7 +58,7 @@ struct QueueScreen: View {
                                     Spacer()
                                     SongMenu(song: s)
                                     Button { player.removeAt(i) } label: {
-                                        Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44)
+                                        Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)).frame(width: 44, height: 44)
                                     }
                                 }
                                 .padding(.leading, 12).padding(.vertical, 6)
@@ -81,6 +82,9 @@ struct SearchScreen: View {
     let songs: [Song]
     @State private var q = ""
     @FocusState private var focused: Bool
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var ui: MusicUI
 
     var body: some View {
         let t = q.trimmingCharacters(in: .whitespaces)
@@ -93,10 +97,12 @@ struct SearchScreen: View {
                 .padding(.horizontal, 16)
             if q.isEmpty || t.isEmpty { EmptyNote("Type to search your music.") }
             else if hits.isEmpty { EmptyNote("No matches.") }
-            else { SongList(list: hits) }
+            else { SongList(list: hits, queue: songs) }
             MiniPlayer()
         }
         .onAppear { focused = true }
+        // Orbit: go back to Songs so the wheel turns to the picked song
+        .onChange(of: player.current?.id) { _, _ in if st.songsOrbit { ui.mainPage = 1; ui.pop() } }
     }
 }
 
@@ -142,7 +148,7 @@ struct EqualizerScreen: View {
                 ForEach(Array(MusicPlayer.presets.enumerated()), id: \.offset) { i, p in Button(p.0) { player.setPreset(i) } }
             } label: {
                 Text(MusicPlayer.presets.indices.contains(player.eqPreset) ? MusicPlayer.presets[player.eqPreset].0 : "Custom")
-                    .font(.system(size: 20)).foregroundStyle(.white).frame(maxWidth: .infinity).frame(height: 56)
+                    .font(.system(size: 20)).foregroundStyle(Color.ink).frame(maxWidth: .infinity).frame(height: 56)
                     .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color(hex: 0x5A6070), lineWidth: 1))
             }
             .padding(.horizontal, 24).padding(.vertical, 12)
@@ -168,7 +174,7 @@ struct EqualizerScreen: View {
 
     private func effect(_ label: String, value: Int, _ set: @escaping (Int) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.system(size: 15)).foregroundStyle(.white)
+            Text(label).font(.system(size: 15)).foregroundStyle(Color.ink)
                 .padding(.horizontal, 14).padding(.vertical, 5)
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(hex: 0x5A6070), lineWidth: 1))
             HStack {
@@ -190,6 +196,8 @@ struct SettingsScreen: View {
     @State private var sheet: SettingSheet?
     @State private var pickFolder = false
     @State private var newSource = ""
+    @AppStorage("music_volume_swipe") private var volumeSwipe = true
+    @State private var photo: PhotosPickerItem?
 
     enum SettingSheet: String, Identifiable { case folders, about, lyrics; var id: String { rawValue } }
 
@@ -208,6 +216,14 @@ struct SettingsScreen: View {
                             }
                         }
                     }
+                    row("Background") {
+                        Picker("", selection: $st.bgMode) { Text("Album art").tag(0); Text("Black").tag(1); Text("Picture").tag(2); Text("White").tag(3) }.labelsHidden()
+                    }
+                    if st.bgMode == 2 {
+                        PhotosPicker("Choose picture", selection: $photo, matching: .images).padding(.vertical, 8)
+                            .onChange(of: photo) { _, p in Task { if let d = try? await p?.loadTransferable(type: Data.self) { st.bgImage = UIImage(data: d)?.preparingThumbnail(of: CGSize(width: 2420, height: 2420))?.jpegData(compressionQuality: 0.85) } } }
+                    }
+                    row("Volume swipe, right edge") { Toggle("", isOn: $volumeSwipe).labelsHidden() }
                     row("Start screen") {
                         Picker("", selection: $st.startScreen) {
                             Text("Playlists").tag(0); Text("Songs").tag(1); Text("Artists").tag(2); Text("Folders").tag(3)
@@ -235,9 +251,9 @@ struct SettingsScreen: View {
                     if st.useInfinityPhotos {
                         ForEach(Array(st.infinityFolders.enumerated()), id: \.offset) { i, d in
                             HStack {
-                                Text(folderName(d)).foregroundStyle(.white).lineLimit(1)
+                                Text(folderName(d)).foregroundStyle(Color.ink).lineLimit(1)
                                 Spacer()
-                                Button { st.infinityFolders.remove(at: i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)) }
+                                Button { st.infinityFolders.remove(at: i) } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)) }
                             }.padding(.horizontal, 24).padding(.vertical, 8)
                         }
                         tap("Add photo folder") { pickFolder = true }
@@ -286,12 +302,12 @@ struct SettingsScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 4)
     }
     private func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        HStack { Text(title).font(.system(size: 17)).foregroundStyle(.white); Spacer(); content() }
+        HStack { Text(title).font(.system(size: 17)).foregroundStyle(Color.ink); Spacer(); content() }
             .padding(.horizontal, 24).padding(.vertical, 10)
     }
     private func tap(_ title: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack { Text(title).font(.system(size: 17)).foregroundStyle(.white); Spacer(); Image(systemName: "chevron.right").foregroundStyle(.white.opacity(0.4)) }
+            HStack { Text(title).font(.system(size: 17)).foregroundStyle(Color.ink); Spacer(); Image(systemName: "chevron.right").foregroundStyle(Color.ink.opacity(0.4)) }
                 .padding(.horizontal, 24).padding(.vertical, 12)
         }
     }
@@ -471,20 +487,36 @@ struct CleanNamesSheet: View {
     @EnvironmentObject var ui: MusicUI
     @Environment(\.dismiss) private var dismiss
     @State private var changes: [TitleCleaner.Change] = []
+    @State private var looking = false
+    @State private var skipped: Set<Int64> = []
 
     var body: some View {
         NavigationStack {
             List {
+                if looking { HStack { Spacer(); PumaLoader(size: 60); Spacer() } }
+                else { Button("Find real names online (Deezer)") { Task {
+                    looking = true
+                    for s in lib.songs {
+                        let shown = TitleCleaner.displayTitle(s, clean: TitleCleaner.saved(), manual: TitleCleaner.savedManual())
+                        if TitleCleaner.savedManual()[s.id] == nil, let to = await OnlineNames.find(shown, artist: s.artist), to != shown {
+                            changes.removeAll { $0.id == s.id }
+                            changes.append(TitleCleaner.Change(id: s.id, from: shown, to: to))
+                        }
+                    }
+                    looking = false
+                } } }
                 if changes.isEmpty { Text("Nothing to clean.").foregroundStyle(.secondary) }
                 ForEach(changes) { c in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(c.from).font(.footnote).strikethrough().foregroundStyle(.secondary)
-                        Text(c.to)
+                    Toggle(isOn: Binding(get: { !skipped.contains(c.id) }, set: { if $0 { skipped.remove(c.id) } else { skipped.insert(c.id) } })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.from).font(.footnote).strikethrough().foregroundStyle(.secondary)
+                            Text(c.to)
+                        }
                     }
                 }
                 if !changes.isEmpty {
-                    Button("Clean \(changes.count) name\(changes.count == 1 ? "" : "s")") {
-                        TitleCleaner.apply(changes); lib.refreshNames(); ui.toast("Names cleaned"); dismiss()
+                    Button("Clean ticked names") {
+                        TitleCleaner.apply(changes.filter { !skipped.contains($0.id) }); lib.refreshNames(); ui.toast("Names cleaned"); dismiss()
                     }
                 }
                 if TitleCleaner.count > 0 {

@@ -43,10 +43,10 @@ struct NowPlayingScreen: View {
         let header = VStack(spacing: 0) {
             HStack {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
-                Text("Now playing").font(.system(size: 18)).foregroundStyle(.white)
+                Text("Now playing").font(.system(size: 18)).foregroundStyle(Color.ink)
                 Spacer()
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(Color.ink)
 
         }
         let card = NowPlayingCard(
@@ -168,6 +168,7 @@ struct NowPlayingScreen: View {
                         ForEach(Array(player.queue.enumerated()), id: \.offset) { i, song in
                             Thumb(song: song, size: cover, px: 600, corner: 20)
                                 .frame(width: cover, height: cover)
+                                .padding(2).drawingGroup().padding(-2)     // smooths the tilted edges
                                 .id(i)
                                 .onTapGesture { if i != page { withAnimation { page = i } } }
                                 .visualEffect { content, proxy in
@@ -207,9 +208,9 @@ struct NowPlayingScreen: View {
                 Button { showLyrics.toggle(); if showLyrics { showQueue = false } } label: {
                     Image(systemName: showLyrics ? "xmark" : "text.quote")
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(showLyrics ? .black : .white)
+                        .foregroundStyle(showLyrics ? .black : Color.ink)
                         .frame(width: 44, height: 44)
-                        .background(Circle().fill(showLyrics ? st.accentColor : Color.black.opacity(0.55)))
+                        .background(Circle().fill(showLyrics ? st.accentColor : Color.clear))
                 }
                 .padding(.top, 4)
             }
@@ -301,11 +302,11 @@ struct OnlineNowPlayingView: View {
         let header = VStack(spacing: 0) {
             HStack {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
-                Text("Now playing").font(.system(size: 18)).foregroundStyle(.white)
+                Text("Now playing").font(.system(size: 18)).foregroundStyle(Color.ink)
                 Spacer()
-                if online.loading { ProgressView().tint(.white).padding(.trailing, 8) }
+                if online.loading { ProgressView().tint(Color.ink).padding(.trailing, 8) }
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(Color.ink)
         }
         let notes = VStack(spacing: 0) {
             if online.adsSkipped > 0 {
@@ -346,7 +347,7 @@ struct OnlineNowPlayingView: View {
                 Spacer()
                 if !s.id.hasPrefix("local:") {
                     ShareLink(item: SongLink.shareText(for: s)) {
-                        Image(systemName: "square.and.arrow.up").font(.system(size: 20)).foregroundStyle(.white).frame(width: 44, height: 44)
+                        Image(systemName: "square.and.arrow.up").font(.system(size: 20)).foregroundStyle(Color.ink).frame(width: 44, height: 44)
                     }
                     Spacer()
                 }
@@ -412,8 +413,8 @@ struct OnlineNowPlayingView: View {
                 .overlay(alignment: .topTrailing) {
                     if online.hasVideo {
                         Button { withAnimation(.easeInOut(duration: 0.2)) { showVideo = true; showLyrics = false; showQueue = false } } label: {
-                            Image(systemName: "play.rectangle").font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
-                                .frame(width: 44, height: 44).background(Circle().fill(Color.black.opacity(0.55)))
+                            Image(systemName: "play.rectangle").font(.system(size: 18, weight: .semibold)).foregroundStyle(Color.ink)
+                                .frame(width: 44, height: 44).background(Circle().fill(Color.clear))
                         }.padding(8)
                     }
                 }
@@ -489,9 +490,9 @@ struct OnlineNowPlayingView: View {
                         Button { showLyrics.toggle(); if showLyrics { showQueue = false } } label: {
                             Image(systemName: showLyrics ? "xmark" : "text.quote")
                                 .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(showLyrics ? .black : .white)
+                                .foregroundStyle(showLyrics ? .black : Color.ink)
                                 .frame(width: 44, height: 44)
-                                .background(Circle().fill(showLyrics ? st.accentColor : Color.black.opacity(0.55)))
+                                .background(Circle().fill(showLyrics ? st.accentColor : Color.clear))
                         }
                         // save the song on this iPad (a song already from this iPad has nothing to save)
                         if !s.id.hasPrefix("local:") { DownloadButton(song: s) }
@@ -499,9 +500,9 @@ struct OnlineNowPlayingView: View {
                         if online.hasVideo && !showLyrics {
                             Button { withAnimation(.easeInOut(duration: 0.2)) { showVideo = true; showLyrics = false; showQueue = false } } label: {
                                 Image(systemName: "play.rectangle")
-                                    .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                                    .font(.system(size: 18, weight: .semibold)).foregroundStyle(Color.ink)
                                     .frame(width: 44, height: 44)
-                                    .background(Circle().fill(Color.black.opacity(0.55)))
+                                    .background(Circle().fill(Color.clear))
                             }
                         }
                     }
@@ -559,10 +560,10 @@ struct LyricsPanel: View {
             if !side { RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.black.opacity(0.94)) }
             switch state {
             case .loading:
-                Text("Looking for lyrics…").foregroundStyle(.white.opacity(0.6)).frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text("Looking for lyrics…").foregroundStyle(Color.ink.opacity(0.6)).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .none:
                 Text("No lyrics found for this song.\nPut a .lrc file with the same name next to it, add a lyrics source in Settings, or check your internet.")
-                    .font(.system(size: 14)).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.6))
+                    .font(.system(size: 14)).multilineTextAlignment(.center).foregroundStyle(Color.ink.opacity(0.6))
                     .padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .found(let lines, let synced):
                 let cur = synced ? Lyrics.currentIndex(lines, posMs - delay) : -1
@@ -595,8 +596,8 @@ struct LyricsPanel: View {
             if case .loading = state {} else {
                 Button { picker = true } label: {
                     Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 14))
-                        .foregroundStyle(.white.opacity(0.85)).frame(width: 34, height: 34)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
+                        .foregroundStyle(Color.ink.opacity(0.85)).frame(width: 34, height: 34)
+                        
                 }
                 .padding(10)
             }
@@ -613,11 +614,11 @@ struct DelayPill: View {
             Button { onChange(delay - 500) } label: { Text("−").font(.system(size: 16)).padding(.horizontal, 10).padding(.vertical, 3) }
             Button { onChange(0) } label: {
                 Text((delay > 0 ? "+" : "") + String(format: "%.1f", Double(delay) / 1000) + "s").font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(delay == 0 ? 0.5 : 0.85))
+                    .foregroundStyle(Color.ink.opacity(delay == 0 ? 0.5 : 0.85))
             }.disabled(delay == 0)
             Button { onChange(delay + 500) } label: { Text("+").font(.system(size: 16)).padding(.horizontal, 10).padding(.vertical, 3) }
         }
-        .foregroundStyle(.white.opacity(0.85))
+        .foregroundStyle(Color.ink.opacity(0.85))
         .background(Capsule().fill(Color.white.opacity(0.12)))
     }
 }
@@ -735,9 +736,8 @@ struct NowPlayingCard: View {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 8) {
                             levelBars(tl.date.timeIntervalSinceReferenceDate)
-                            Text("NOW PLAYING").font(.system(size: 11, weight: .medium)).tracking(1).foregroundStyle(muted)
                         }
-                        Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color(hex: 0xFAFAFA))
+                        Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.ink)
                             .lineLimit(2).padding(.top, 8)
                         Text(artist).font(.system(size: 14)).foregroundStyle(muted).lineLimit(1)
                         HStack(spacing: 10) {
@@ -766,8 +766,8 @@ struct NowPlayingCard: View {
                 Button(action: onPrev) { Image(systemName: "backward.fill").font(.system(size: 22)).foregroundStyle(muted).frame(width: 48, height: 48) }
                 Spacer()
                 Button(action: onToggle) {
-                    Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: 24)).foregroundStyle(Color(hex: 0x18181B))
-                        .frame(width: 56, height: 56).background(Circle().fill(Color(hex: 0xF4F4F5)))
+                    Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: 30)).foregroundStyle(Color.ink)
+                        .frame(width: 56, height: 56)
                 }
                 Spacer()
                 Button(action: onNext) { Image(systemName: "forward.fill").font(.system(size: 22)).foregroundStyle(muted).frame(width: 48, height: 48) }
@@ -777,8 +777,6 @@ struct NowPlayingCard: View {
             .padding(.top, 8)
         }
         .padding(20)
-        .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(cardBg.opacity(0.92)))
-        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(cardBorder, lineWidth: 1))
     }
 
     /// Vinyl spins at 33⅓ rpm (200°/s) while playing and coasts to a stop on pause; a finger on it stops it.
@@ -921,7 +919,7 @@ struct QueuePane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Queue · \(online.active ? online.queue.count : player.queue.count)")
-                .font(.system(size: 22, weight: .bold)).foregroundStyle(.white).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
+                .font(.system(size: 22, weight: .bold)).foregroundStyle(Color.ink).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -931,7 +929,7 @@ struct QueuePane: View {
                                     OnlineThumb(url: s.artwork, size: 48)
                                     RowText(title: s.title, sub: s.artist.isEmpty ? s.source : s.artist, hot: i == online.index)
                                     Spacer()
-                                    Button { online.removeAt(i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44) }
+                                    Button { online.removeAt(i) } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)).frame(width: 44, height: 44) }
                                 }
                                 .padding(.leading, 12).padding(.vertical, 6)
                                 .contentShape(Rectangle())
@@ -945,7 +943,7 @@ struct QueuePane: View {
                                     RowText(title: s.title, sub: s.artist, hot: i == player.index)
                                     Spacer()
                                     SongMenu(song: s)
-                                    Button { player.removeAt(i) } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.6)).frame(width: 44, height: 44) }
+                                    Button { player.removeAt(i) } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)).frame(width: 44, height: 44) }
                                 }
                                 .padding(.leading, 12).padding(.vertical, 6)
                                 .contentShape(Rectangle())
@@ -972,8 +970,8 @@ struct SidePaneButtons: View {
 
     private func dot(_ name: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: name).font(.system(size: 18, weight: .semibold)).foregroundStyle(on ? .black : .white)
-                .frame(width: 44, height: 44).background(Circle().fill(on ? st.accentColor : Color.black.opacity(0.55)))
+            Image(systemName: name).font(.system(size: 18, weight: .semibold)).foregroundStyle(on ? .black : Color.ink)
+                .frame(width: 44, height: 44).background(Circle().fill(on ? st.accentColor : Color.clear))
         }
     }
 

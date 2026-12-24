@@ -101,7 +101,7 @@ struct SelectDot: View {
     var body: some View {
         Image(systemName: picked ? "checkmark.circle.fill" : "circle")
             .font(.system(size: 22))
-            .foregroundStyle(picked ? st.accentColor : Color.white.opacity(0.45))
+            .foregroundStyle(picked ? st.accentColor : ColorColor.ink.opacity(0.45))
             .frame(width: 28)
     }
 }
@@ -126,7 +126,7 @@ struct SelectionBarHost: View {
                             .background(Capsule().fill(st.accentColor)).foregroundStyle(.black)
                     }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(Color.ink)
                 .padding(.leading, 10).padding(.trailing, 10).padding(.vertical, 6)
                 .background(Capsule().fill(.ultraThinMaterial))
                 .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
@@ -244,19 +244,19 @@ struct MixedDetailScreen: View {
                             HStack(spacing: 12) {
                                 if let s = r.local { Thumb(song: s, size: 56, px: 128) } else { OnlineThumb(url: r.song.artwork) }
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(r.song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : .white).lineLimit(1)
+                                    Text(r.song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : Color.ink).lineLimit(1)
                                     Text(r.local != nil ? (r.song.artist.isEmpty ? "This iPad" : "\(r.song.artist) · This iPad") : (r.song.artist.isEmpty ? r.song.source : "\(r.song.artist) · \(r.song.source)"))
                                         .font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
                                 }
                                 Spacer()
-                                if hot && online.loading { ProgressView().tint(.white) }
-                                Image(systemName: r.local != nil ? "internaldrive" : "globe").font(.system(size: 12)).foregroundStyle(.white.opacity(0.35))
+                                if hot && online.loading { ProgressView().tint(Color.ink) }
+                                Image(systemName: r.local != nil ? "internaldrive" : "globe").font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.35))
                                 Menu {
                                     Button("Play next") { online.playNext(r.song) }
                                     Button("Add to queue") { online.addToQueue(r.song) }
                                     Button("Remove from playlist", role: .destructive) { mixed.remove(name, r.item.id) }
                                 } label: {
-                                    Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(.white.opacity(0.6)).frame(width: 48, height: 48)
+                                    Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(Color.ink.opacity(0.6)).frame(width: 48, height: 48)
                                 }
                             }
                             .padding(.leading, 12).padding(.vertical, 6)

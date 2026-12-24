@@ -304,6 +304,9 @@ final class MusicPlayer: ObservableObject {
     func playAt(_ i: Int) { load(i, manual: true) }
 
     private func trackEnded() {
+        // keep the app awake while the next song is opened with the screen off
+        let task = UIApplication.shared.beginBackgroundTask()
+        defer { DispatchQueue.main.asyncAfter(deadline: .now() + 3) { UIApplication.shared.endBackgroundTask(task) } }
         if repeatMode == 2 { load(index); return }
         if index + 1 < queue.count || repeatMode == 1 { next(); return }
         // end of queue: stop on the first song, paused

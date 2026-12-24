@@ -1785,7 +1785,7 @@ struct OnlineRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : Color.ink).lineLimit(1)
                 Text((song.artist.isEmpty ? song.source : "\(song.artist) · \(song.source)") + (song.isPreview ? " · 30 s preview" : ""))
-                    .font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                    .font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
             }
             Spacer()
             if hot && online.loading { PumaLoader(size: 22) }
@@ -1873,7 +1873,7 @@ struct MorePage: View {
                 }
             }
             .foregroundStyle(Color.ink).padding(12)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.ink.opacity(0.08)))
             .padding(.horizontal, 16).padding(.top, 8)
 
             if !suggestions.isEmpty && focused { suggestionList }
@@ -1904,12 +1904,12 @@ struct MorePage: View {
                             ForEach(Array(results.enumerated()), id: \.element.id) { i, s in OnlineRow(song: s, list: results, index: i) }
                         }
                         if hiddenAds > 0 {
-                            Text("\(hiddenAds) ad\(hiddenAds == 1 ? "" : "s") hidden").font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4))
+                            Text("\(hiddenAds) ad\(hiddenAds == 1 ? "" : "s") hidden").font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.65))
                                 .frame(maxWidth: .infinity).padding(.top, 10)
                         }
                     } else if searched {
                         Text("No results. Try another search or source.")
-                            .font(.footnote).multilineTextAlignment(.center).foregroundStyle(Color(hex: 0xB4B9C4))
+                            .font(.footnote).multilineTextAlignment(.center).foregroundStyle(Color.ink.opacity(0.65))
                             .frame(maxWidth: .infinity).padding(28)
                     }
                     if searching && !st.onlineRecent.isEmpty { recent(grid: false).padding(.top, 14) }
@@ -1958,7 +1958,7 @@ struct MorePage: View {
             Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 .foregroundStyle(sel ? Color.black : Color.ink)
                 .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(Capsule().fill(sel ? st.accentColor : Color.white.opacity(0.10)))
+                .background(Capsule().fill(sel ? st.accentColor : Color.ink.opacity(0.10)))
         }
     }
 
@@ -1979,7 +1979,7 @@ struct MorePage: View {
                         VStack(alignment: .leading, spacing: 4) {
                             OnlineThumb(url: c.artwork, size: 112, corner: 12)
                             Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(Color.ink).lineLimit(1)
-                            Text(c.subtitle).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                            Text(c.subtitle).font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
                         }
                         .frame(width: 112)
                         .contentShape(Rectangle())
@@ -2025,7 +2025,7 @@ struct MorePage: View {
                         VStack(alignment: .leading, spacing: 4) {
                             OnlineThumb(url: c.artwork, size: 112, corner: c.kind == .artist ? 56 : 12)
                             Text(c.title).font(.system(size: 14, weight: .medium)).foregroundStyle(Color.ink).lineLimit(1)
-                            Text(c.kind == .artist ? "Artist · \(c.subtitle)" : (c.kind == .album ? "Album · \(c.subtitle)" : c.subtitle)).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                            Text(c.kind == .artist ? "Artist · \(c.subtitle)" : (c.kind == .album ? "Album · \(c.subtitle)" : c.subtitle)).font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
                         }
                         .frame(width: 112)
                         .contentShape(Rectangle())
@@ -2050,7 +2050,7 @@ struct MorePage: View {
                     OnlineThumb(url: nil)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(s.title).font(.system(size: 17)).foregroundStyle(Color.ink).lineLimit(1)
-                        Text("\(s.artist.isEmpty ? "" : s.artist + " · ")On this iPad").font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                        Text("\(s.artist.isEmpty ? "" : s.artist + " · ")On this iPad").font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
                     }
                     Spacer()
                     Image(systemName: "play.fill").foregroundStyle(Color.ink.opacity(0.7)).padding(.trailing, 16)
@@ -2078,7 +2078,7 @@ struct MorePage: View {
                         VStack(alignment: .leading, spacing: 4) {
                             OnlineThumb(url: s.artwork, size: 112, corner: 12)
                             Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : Color.ink).lineLimit(1)
-                            Text(OnlineDownloads.sizeText(saved.bytes(s.id))).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                            Text(OnlineDownloads.sizeText(saved.bytes(s.id))).font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
                         }
                         .frame(width: 112)
                         .contentShape(Rectangle())
@@ -2092,7 +2092,7 @@ struct MorePage: View {
             }
         }
         .padding(.vertical, 12)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.05)))
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.05)))
         .padding(.horizontal, 12).padding(.bottom, 14)
     }
 
@@ -2100,12 +2100,11 @@ struct MorePage: View {
     private func recent(grid: Bool) -> some View {
         func cell(_ i: Int, _ s: OnlineSong) -> some View {
             VStack(alignment: .leading, spacing: 4) {
-                if grid && s.artwork != nil { OnlineThumb(url: s.artwork, size: 140, corner: 0).clipShape(WavyCircle()) }
-                else { OnlineThumb(url: s.artwork, size: 112, corner: 12) }
+                OnlineThumb(url: s.artwork, size: 112, corner: 12)
                 Text(s.title).font(.system(size: 14, weight: .medium)).foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : Color.ink).lineLimit(1)
-                Text(s.artist.isEmpty ? s.source : s.artist).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                Text(s.artist.isEmpty ? s.source : s.artist).font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
             }
-            .frame(width: grid ? 140 : 112, alignment: .leading)
+            .frame(width: 112, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture { online.play(st.onlineRecent, start: i) }
             .contextMenu { Button("Add to playlist") { ui.addToOnline = s } }
@@ -2117,8 +2116,16 @@ struct MorePage: View {
                 Button("Clear") { st.clearRecent() }.font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.6))
             }.padding(.horizontal, 16)
             if grid {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14, alignment: .top)], alignment: .leading, spacing: 14) {
-                    ForEach(Array(st.onlineRecent.enumerated()), id: \.element.id) { i, s in cell(i, s) }
+                RecentCluster(songs: st.onlineRecent) { i, s, d in
+                    VStack(spacing: 6) {
+                        OnlineThumb(url: s.artwork, size: d, corner: 0).clipShape(WavyCircle())
+                        Text(s.title).font(.system(size: d > 200 ? 17 : 13, weight: .medium)).lineLimit(1)
+                            .foregroundStyle(online.active && online.current?.id == s.id ? st.accentColor : Color.ink)
+                    }
+                    .frame(width: d)
+                    .contentShape(Rectangle())
+                    .onTapGesture { online.play(st.onlineRecent, start: i) }
+                    .contextMenu { Button("Add to playlist") { ui.addToOnline = s } }
                 }.padding(.horizontal, 16)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -2129,7 +2136,7 @@ struct MorePage: View {
             }
         }
         .padding(.vertical, 12)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.05)))
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.05)))
         .padding(.horizontal, 12).padding(.bottom, 14)
     }
 
@@ -2153,10 +2160,10 @@ struct MorePage: View {
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10).contentShape(Rectangle())
                 }
-                if s != suggestions.prefix(8).last { Divider().overlay(Color.white.opacity(0.08)) }
+                if s != suggestions.prefix(8).last { Divider().overlay(Color.ink.opacity(0.08)) }
             }
         }
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.10)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.ink.opacity(0.10)))
         .padding(.horizontal, 16).padding(.top, 6)
         .transition(.opacity)
     }
@@ -2185,7 +2192,7 @@ struct MorePage: View {
                 .padding(.horizontal, 14).padding(.vertical, 4)
             }
         }
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.07)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.ink.opacity(0.07)))
         .padding(.horizontal, 16).padding(.top, 6)
     }
 
@@ -2314,7 +2321,7 @@ struct OnlineCollectionSheet: View {
                         OnlineThumb(url: coll.artwork, size: 96, corner: coll.kind == .artist ? 48 : 14)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(name).font(.system(size: 20, weight: .bold)).foregroundStyle(Color.ink).lineLimit(2)
-                            Text(coll.subtitle).font(.system(size: 13)).foregroundStyle(Color(hex: 0xB4B9C4))
+                            Text(coll.subtitle).font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.65))
                         }
                         Spacer()
                     }.padding(16)
@@ -2328,7 +2335,7 @@ struct OnlineCollectionSheet: View {
                         Spacer()
                     }.padding(.horizontal, 16).padding(.bottom, 8)
                     if loading { PumaLoader().padding(30) }
-                    else if songs.isEmpty { Text("Nothing to play here.").font(.footnote).foregroundStyle(Color(hex: 0xB4B9C4)).padding(30) }
+                    else if songs.isEmpty { Text("Nothing to play here.").font(.footnote).foregroundStyle(Color.ink.opacity(0.65)).padding(30) }
                     else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
                             ForEach(Array(songs.enumerated()), id: \.element.id) { i, s in OnlineRow(song: s, list: songs, index: i) }
@@ -2415,9 +2422,9 @@ struct OnlineSourcesPage: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.06)))
     }
-    private func note(_ t: String) -> some View { Text(t).font(.system(size: 12)).foregroundStyle(Color(hex: 0xB4B9C4)) }
+    private func note(_ t: String) -> some View { Text(t).font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.65)) }
 
     var body: some View {
         let _ = rev
@@ -2434,7 +2441,7 @@ struct OnlineSourcesPage: View {
                                 if p.id == "jamendo" {
                                     TextField("Jamendo client ID", text: Binding(get: { OnlinePrefs.jamendoId }, set: { OnlinePrefs.jamendoId = $0; rev += 1 }))
                                         .textInputAutocapitalization(.never).autocorrectionDisabled().font(.footnote)
-                                        .padding(8).background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.08)))
+                                        .padding(8).background(RoundedRectangle(cornerRadius: 8).fill(Color.ink.opacity(0.08)))
                                 }
                             }
                             .padding(.vertical, 2)
@@ -2461,8 +2468,8 @@ struct OnlineSourcesPage: View {
                                     Button { editSite = w } label: {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(w.name)
-                                            Text(w.home).font(.caption).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
-                                            if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1) }
+                                            Text(w.home).font(.caption).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
+                                            if !w.searchUrl.isEmpty { Text("search page: " + w.searchUrl).font(.caption2).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1) }
                                         }
                                     }.buttonStyle(.plain)
                                     Spacer()
@@ -2474,7 +2481,7 @@ struct OnlineSourcesPage: View {
                             .padding(.vertical, 4)
                         }
                         Button { addSite = true } label: { Label("Add a website", systemImage: "plus.circle") }.foregroundStyle(st.accentColor)
-                        Divider().overlay(Color.white.opacity(0.1))
+                        Divider().overlay(Color.ink.opacity(0.1))
                         Toggle("Play with the app's own player", isOn: Binding(get: { OnlinePrefs.webNative }, set: { OnlinePrefs.webNative = $0; rev += 1 })).tint(st.accentColor)
                         note("On: the app reads the audio address from your page and plays it itself, so it keeps going with the screen off and the lock screen controls work like for any song (and a song can be saved on this iPad). If it cannot play an address, your page plays the song instead. Off: your page always plays the song.")
                     }

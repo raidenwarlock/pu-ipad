@@ -129,7 +129,7 @@ struct SelectionBarHost: View {
                 .foregroundStyle(Color.ink)
                 .padding(.leading, 10).padding(.trailing, 10).padding(.vertical, 6)
                 .background(Capsule().fill(.ultraThinMaterial))
-                .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+                .overlay(Capsule().stroke(Color.ink.opacity(0.12), lineWidth: 1))
                 .padding(.horizontal, 16).padding(.bottom, 74)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -233,7 +233,7 @@ struct MixedDetailScreen: View {
                 Button("Play") { online.play(playable(list), start: 0) }.buttonStyle(.borderedProminent).disabled(queue.isEmpty)
                 Button("Shuffle") { online.play(playable(list).shuffled(), start: 0) }.buttonStyle(.bordered).disabled(queue.isEmpty)
                 Spacer()
-                Text("\(list.count) song\(list.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color(hex: 0xB4B9C4))
+                Text("\(list.count) song\(list.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.65))
             }.padding(.horizontal, 16).padding(.vertical, 4)
             if list.isEmpty { EmptyNote("Nothing here yet.\nHold a song, pick some, and add them to this playlist.") }
             else {
@@ -246,7 +246,7 @@ struct MixedDetailScreen: View {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(r.song.title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : Color.ink).lineLimit(1)
                                     Text(r.local != nil ? (r.song.artist.isEmpty ? "This iPad" : "\(r.song.artist) · This iPad") : (r.song.artist.isEmpty ? r.song.source : "\(r.song.artist) · \(r.song.source)"))
-                                        .font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+                                        .font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
                                 }
                                 Spacer()
                                 if hot && online.loading { PumaLoader(size: 22) }

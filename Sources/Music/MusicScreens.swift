@@ -131,6 +131,7 @@ struct MusicRootView: View {
         .environmentObject(OnlinePlayer.shared)
         .tint(st.accentColor)
         .preferredColorScheme(st.bgMode == 3 ? .light : .dark)
+        .environment(\.colorScheme, st.bgMode == 3 ? .light : .dark)
         .onAppear { OnlinePlayer.shared.bind(local: player, settings: st); rebuild(); lib.reload(); linkSong = SongLink.pending; SongLink.pending = nil }
         // a song shared as a link opened in the app: ask first, then play it
         .onReceive(NotificationCenter.default.publisher(for: .puSongLink)) { _ in linkSong = SongLink.pending; SongLink.pending = nil }
@@ -242,7 +243,7 @@ struct MainScreen: View {
                     VStack { Spacer(); HStack { Spacer()
                         Button { player.shuffleAll(sorted) } label: {
                             Image(systemName: "shuffle").font(.system(size: 22)).foregroundStyle(Color.ink)
-                                .frame(width: 56, height: 56).background(Circle().fill(Color.white.opacity(0.18)))
+                                .frame(width: 56, height: 56).background(Circle().fill(Color.ink.opacity(0.18)))
                         }.padding(16)
                     } }
                 }
@@ -296,6 +297,14 @@ struct MainScreen: View {
             moreMenu
         }
         .padding(.leading, 20).padding(.trailing, 8)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 30).onEnded { v in step(v.translation.width < 0 ? 1 : -1) })
+        .onReceive(NotificationCenter.default.publisher(for: .orbitSwipe)) { n in if current == 1, let d = n.object as? Int { step(d) } }
+    }
+
+    private func step(_ d: Int) {
+        guard let i = pages.firstIndex(of: current), pages.indices.contains(i + d) else { return }
+        withAnimation(.easeInOut(duration: 0.3)) { pageId = pages[i + d] }
     }
 
     private var moreMenu: some View {
@@ -368,7 +377,7 @@ struct MainScreen: View {
                 }
                 .scrollTargetBehavior(.paging)
                 .scrollPosition(id: $pageId)
-                .scrollDisabled(onInf)       // ∞ uses left/right swipes itself; leave it via the tab row
+                .scrollDisabled(onInf || (current == 1 && st.songsOrbit))       // ∞ uses left/right swipes itself; leave it via the tab row
         }
     }
 
@@ -437,7 +446,7 @@ struct MainScreen: View {
                         }
                         ctl("magnifyingglass") { infSearch = true }
                     }
-                    .background(Capsule().fill(Color.white.opacity(0.10)))
+                    .background(Capsule().fill(Color.ink.opacity(0.10)))
                     .padding(.bottom, 16)
                 }
                 .transition(.opacity)
@@ -547,7 +556,7 @@ struct InfinitySearch: View {
                 TextField(onlineMode ? "Search your songs and the internet" : "Search songs, artists, albums", text: $q)
                     .focused($focused).textFieldStyle(.plain).padding(10)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.ink.opacity(0.08)))
                     .padding(.trailing, 12)
                 if onlineMode { Image(systemName: "globe").foregroundStyle(st.accentColor).padding(.trailing, 14) }
             }
@@ -666,7 +675,7 @@ struct RowText: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(title).font(.system(size: 17)).foregroundStyle(hot ? st.accentColor : Color.ink).lineLimit(1)
-            Text(sub).font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4)).lineLimit(1)
+            Text(sub).font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65)).lineLimit(1)
         }
     }
 }
@@ -696,7 +705,7 @@ struct EmptyNote: View {
     let text: String
     init(_ t: String) { text = t }
     var body: some View {
-        Text(text).foregroundStyle(Color(hex: 0xB4B9C4)).multilineTextAlignment(.center).padding(32)
+        Text(text).foregroundStyle(Color.ink.opacity(0.65)).multilineTextAlignment(.center).padding(32)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -904,7 +913,7 @@ struct PlaylistsPage: View {
     private var newCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.07))
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.ink.opacity(0.07))
                 RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(st.accentColor.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
                 Image(systemName: "plus").font(.system(size: 34, weight: .light)).foregroundStyle(st.accentColor)
             }.aspectRatio(1, contentMode: .fit)
@@ -987,7 +996,7 @@ struct PlaylistsPage: View {
         }
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.05)))
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.05)))
     }
 
     private func row(_ n: String, icon: String, count: Int, kind: Int, delete: (() -> Void)?) -> some View {

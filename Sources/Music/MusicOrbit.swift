@@ -1,6 +1,6 @@
 import SwiftUI
 
-extension Notification.Name { static let orbitTop = Notification.Name("pu.orbitTop") }
+extension Notification.Name { static let orbitTop = Notification.Name("pu.orbitTop"); static let orbitSwipe = Notification.Name("pu.orbitSwipe") }
 
 /// Songs on a looping arc; the middle one sits in a pill.
 struct OrbitView: View {
@@ -22,6 +22,10 @@ struct OrbitView: View {
                         pos = dragStart! - v.translation.height / step
                     }
                     .onEnded { v in
+                        // a sideways swipe on the deck side (landscape) still changes tab
+                        if wide && dragStart == nil && v.startLocation.x < geo.size.width - 540 && abs(v.translation.width) > 60 {
+                            NotificationCenter.default.post(name: .orbitSwipe, object: v.translation.width < 0 ? 1 : -1)
+                        }
                         guard let from = dragStart else { return }
                         let end = from - v.predictedEndTranslation.height / step
                         dragStart = nil
@@ -59,18 +63,16 @@ private struct OrbitRing: View, Animatable {
     @EnvironmentObject var st: MusicSettings
 
     var body: some View {
-        let cover = min(step * 0.82, 130)
-        let pill = min(size.width - 40, 520)
-        let left = wide ? size.width - pill - 12 : 40
+        let cover = min(step * 0.82, wide ? 130 : 160)
+        let pill = wide ? min(size.width - 40, 520) : size.width - 48
+        let left: CGFloat = wide ? size.width - pill - 12 : 36
         let base = Int(pos.rounded())
-        let radius = size.height * (wide ? 0.95 : 0.72)
+        let radius = size.height * (wide ? 0.95 : 0.47)
         ZStack {
             if wide, let s = list.indices.contains(wrap(base)) ? list[wrap(base)] : nil {
-                let big = min(left - 64, size.height * 0.7)
-                if big > 120 {
-                    Thumb(song: s, size: big, px: 800, corner: 24)
+                if left > 300 {
+                    OrbitDeck(song: s, size: CGSize(width: left, height: size.height))
                         .position(x: left / 2, y: size.height / 2)
-                        .onTapGesture { ui.push(.now) }
                 }
             }
             ForEach(base - 4 ... base + 4, id: \.self) { k in
@@ -113,7 +115,8 @@ private struct OrbitRing: View, Animatable {
                 SongMenu(song: s)
             }
         }
-        .frame(width: width, height: cover)
+        .frame(width: centre || wide ? width : width * 0.72, height: cover, alignment: .leading)
+        .frame(width: width, alignment: .leading)
         .background(alignment: .trailing) {
             // fades out before it reaches the cover, so no rounded left end shows
             if centre {

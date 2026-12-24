@@ -93,7 +93,7 @@ struct SearchScreen: View {
             MusicTopBar("Search")
             TextField("Songs, artists, albums", text: $q)
                 .focused($focused).padding(12)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.ink.opacity(0.08)))
                 .padding(.horizontal, 16)
             if q.isEmpty || t.isEmpty { EmptyNote("Type to search your music.") }
             else if hits.isEmpty { EmptyNote("No matches.") }
@@ -121,7 +121,7 @@ struct VSlider: View {
             let f = CGFloat((value - min) / (max - min))
             let ty = r + (1 - Swift.min(Swift.max(f, 0), 1)) * (geo.size.height - 2 * r)
             ZStack {
-                Capsule().fill(Color.white.opacity(0.16)).frame(width: 6, height: geo.size.height - 2 * r)
+                Capsule().fill(Color.ink.opacity(0.16)).frame(width: 6, height: geo.size.height - 2 * r)
                 Capsule().fill(color).frame(width: 6, height: Swift.max(geo.size.height - r - ty, 0))
                     .position(x: geo.size.width / 2, y: ty + (geo.size.height - r - ty) / 2)
                 Circle().fill(color).frame(width: r * 2, height: r * 2).position(x: geo.size.width / 2, y: ty)
@@ -156,16 +156,16 @@ struct EqualizerScreen: View {
             HStack(spacing: 0) {
                 ForEach(0..<5, id: \.self) { b in
                     VStack {
-                        Text(String(format: "%.1f", player.eqLevels[b])).font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4))
+                        Text(String(format: "%.1f", player.eqLevels[b])).font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65))
                         VSlider(value: player.eqLevels[b], min: -12, max: 12, color: st.accentColor) { player.setBand(b, $0) }
                             .padding(.vertical, 8)
-                        Text(MusicPlayer.eqLabels[b]).font(.system(size: 14)).foregroundStyle(Color(hex: 0xB4B9C4))
+                        Text(MusicPlayer.eqLabels[b]).font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65))
                     }
                     .frame(maxWidth: .infinity)
                 }
             }
             .padding(.horizontal, 8)
-            Divider().overlay(Color.white.opacity(0.15)).padding(.top, 12)
+            Divider().overlay(Color.ink.opacity(0.15)).padding(.top, 12)
             effect("Bass", value: player.bass) { player.setBass($0) }
             effect("3D", value: player.virt) { player.setVirt($0) }
             Spacer().frame(height: 8)
@@ -179,7 +179,7 @@ struct EqualizerScreen: View {
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(hex: 0x5A6070), lineWidth: 1))
             HStack {
                 Slider(value: Binding(get: { Double(value) }, set: { set(Int($0)) }), in: 0...100)
-                Text("\(value)").font(.system(size: 15)).foregroundStyle(Color(hex: 0xB4B9C4)).frame(width: 36)
+                Text("\(value)").font(.system(size: 15)).foregroundStyle(Color.ink.opacity(0.65)).frame(width: 36)
             }
         }
         .padding(.horizontal, 20).padding(.vertical, 4)

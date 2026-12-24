@@ -827,16 +827,90 @@ struct PlaylistsPage: View {
 
     var body: some View {
         ScrollView {
-            mixedBlock
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 24)
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Playlists").font(.system(size: 32, weight: .bold)).foregroundStyle(.white)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16, alignment: .top)], spacing: 22) {
+                    newCard
+                    let byId = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                    let fav = (st.playlists[FAVOURITES] ?? []).compactMap { byId[$0] }
+                    card(FAVOURITES, kind: 2, count: fav.count, covers: fav.prefix(4).map { .local($0) }, icon: "heart.fill", delete: nil)
+                    ForEach(mixed.names, id: \.self) { n in
+                        let items = mixed.lists[n] ?? []
+                        card(n, kind: 4, count: items.count, covers: covers(items, byId), icon: "square.stack", delete: { mixed.delete(n) })
+                    }
+                }
+            }
+            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
         }
         .alert("New playlist", isPresented: $newMixed) {
             TextField("Name", text: $mixedName)
             Button("Cancel", role: .cancel) { mixedName = "" }
             Button("Create") { mixed.create(mixedName); mixedName = "" }
         }
+    }
+
+    private enum Cov { case local(Song), online(String?) }
+
+    private func covers(_ items: [MixedItem], _ byId: [Int64: Song]) -> [Cov] {
+        var out: [Cov] = []
+        for it in items {
+            if let id = it.localId, let s = byId[id] { out.append(.local(s)) }
+            else if let o = it.online { out.append(.online(o.artwork)) }
+            if out.count == 4 { break }
+        }
+        return out
+    }
+
+    @ViewBuilder private func cover(_ c: Cov, _ side: CGFloat) -> some View {
+        switch c {
+        case .local(let s): Thumb(song: s, size: side, px: 220, corner: 0)
+        case .online(let u): OnlineThumb(url: u, size: side, corner: 0)
+        }
+    }
+
+    private var newCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.07))
+                RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(st.accentColor.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                Image(systemName: "plus").font(.system(size: 34, weight: .light)).foregroundStyle(st.accentColor)
+            }.aspectRatio(1, contentMode: .fit)
+            Text("New playlist").font(.system(size: 15, weight: .semibold)).foregroundStyle(st.accentColor).lineLimit(1)
+            Text(" ").font(.system(size: 13))
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { newMixed = true }
+    }
+
+    private func card(_ n: String, kind: Int, count: Int, covers cv: [Cov], icon: String, delete: (() -> Void)?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GeometryReader { g in
+                let w = g.size.width
+                ZStack {
+                    LinearGradient(colors: [Color(hue: 0.62, saturation: 0.45, brightness: 0.40), Color(hue: 0.75, saturation: 0.55, brightness: 0.22)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                    if cv.isEmpty {
+                        Image(systemName: icon).font(.system(size: w / 3)).foregroundStyle(.white.opacity(0.55))
+                    } else if cv.count < 4 {
+                        cover(cv[0], w)
+                    } else {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 0) { cover(cv[0], w / 2); cover(cv[1], w / 2) }
+                            HStack(spacing: 0) { cover(cv[2], w / 2); cover(cv[3], w / 2) }
+                        }
+                    }
+                }
+                .frame(width: w, height: w)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+            }
+            .aspectRatio(1, contentMode: .fit)
+            Text(n).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+            Text("\(count) song\(count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(.white.opacity(0.55))
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { ui.push(.detail(kind: kind, key: n)) }
+        .contextMenu { if let delete { Button("Delete playlist", role: .destructive, action: delete) } }
     }
 
     /// Every playlist: songs from this iPad and from online in one list.

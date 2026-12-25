@@ -118,6 +118,18 @@ struct SelectionBarHost: View {
             if sel.on {
                 HStack(spacing: 14) {
                     Button { sel.clear() } label: { Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).frame(width: 36, height: 36) }
+                    ZStack {
+                        ForEach(Array(sel.local.suffix(3).enumerated()), id: \.element.id) { i, s in
+                            Thumb(song: s, size: 30, px: 64, corner: 8).offset(x: CGFloat(i) * 12)
+                                .transition(.scale.combined(with: .move(edge: .bottom)))
+                        }
+                        ForEach(Array(sel.online.suffix(max(0, 3 - sel.local.count)).enumerated()), id: \.element.id) { i, s in
+                            OnlineThumb(url: s.artwork, size: 30, corner: 8).offset(x: CGFloat(min(sel.local.count, 3) + i) * 12)
+                                .transition(.scale.combined(with: .move(edge: .bottom)))
+                        }
+                    }
+                    .frame(width: 30 + 24, height: 30, alignment: .leading)
+                    .animation(.spring(response: 0.35, dampingFraction: 0.65), value: sel.count)
                     Text("\(sel.count) selected").font(.system(size: 15, weight: .semibold))
                     Spacer()
                     Button { showAdd = true } label: {
@@ -227,15 +239,34 @@ struct MixedDetailScreen: View {
     var body: some View {
         let list = rows
         let queue = list.map(\.song)
-        return VStack(spacing: 0) {
-            MusicTopBar(name)
-            HStack(spacing: 12) {
-                Button("Play") { online.play(playable(list), start: 0) }.buttonStyle(.borderedProminent).disabled(queue.isEmpty)
-                Button("Shuffle") { online.play(playable(list).shuffled(), start: 0) }.buttonStyle(.bordered).disabled(queue.isEmpty)
-                Spacer()
-                Text("\(list.count) song\(list.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.65))
-            }.padding(.horizontal, 16).padding(.vertical, 4)
+        return ZStack(alignment: .bottomTrailing) { VStack(spacing: 0) {
+            MusicTopBar(name) { ViewMenu(allowGrid: false) }
+            HStack { Spacer(); Text("\(list.count) song\(list.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.65)) }.padding(.horizontal, 16).padding(.vertical, 4)
             if list.isEmpty { EmptyNote("Nothing here yet.\nHold a song, pick some, and add them to this playlist.") }
+            else if st.songsOrbit {
+                OrbitCore(
+                    items: list.map { r in
+                        OrbitItem(key: r.song.id, title: r.song.title, artist: r.song.artist.isEmpty ? r.song.source : r.song.artist,
+                                  art: { d in
+                                    if let s = r.local { return AnyView(Thumb(song: s, size: d, px: 256, corner: d / 2)) }
+                                    return AnyView(OnlineThumb(url: r.song.artwork, size: d, corner: d / 2))
+                                  },
+                                  menu: AnyView(Menu {
+                                      Button("Play next") { online.playNext(r.song) }
+                                      Button("Add to queue") { online.addToQueue(r.song) }
+                                      Button("Remove from playlist", role: .destructive) { mixed.remove(name, r.item.id) }
+                                  } label: { Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(Color.ink.opacity(0.6)).frame(width: 44, height: 44) }),
+                                  picked: { false }, toggleSel: {}, beginSel: {})
+                    },
+                    currentKey: online.active ? online.current?.id : nil,
+                    playing: online.playing,
+                    onPlay: { k in
+                        let q = playable(list)
+                        if let j = q.firstIndex(where: { $0.id == list[k].song.id }) { online.play(q, start: j) }
+                    },
+                    onToggle: { online.toggle() },
+                    deck: nil)
+            }
             else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -262,11 +293,16 @@ struct MixedDetailScreen: View {
                             .padding(.leading, 12).padding(.vertical, 6)
                             .contentShape(Rectangle())
                             .onTapGesture { let q = playable(list); if let k = q.firstIndex(where: { $0.id == r.song.id }) { online.play(q, start: k) } }
+                            .swipeAct("trash") { mixed.remove(name, r.item.id) }
                         }
                     }.padding(.bottom, 80)
                 }
             }
             MiniPlayer()
+        }
+            if !queue.isEmpty {
+                ShuffleFab { online.play(playable(list).shuffled(), start: 0) }.padding(.trailing, 16).padding(.bottom, 90)
+            }
         }
     }
 }

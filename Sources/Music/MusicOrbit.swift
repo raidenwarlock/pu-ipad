@@ -2,19 +2,58 @@ import SwiftUI
 
 extension Notification.Name { static let orbitTop = Notification.Name("pu.orbitTop"); static let orbitSwipe = Notification.Name("pu.orbitSwipe") }
 
+/// One song on the arc, whatever it is (a file on this iPad or an online song).
+struct OrbitItem {
+    let key: String
+    let title: String
+    let artist: String
+    let art: (CGFloat) -> AnyView
+    let menu: AnyView
+    let picked: () -> Bool
+    let toggleSel: () -> Void
+    let beginSel: () -> Void
+}
+
 /// Songs on a looping arc; the middle one sits in a pill.
 struct OrbitView: View {
     let list: [Song]
     @EnvironmentObject var player: MusicPlayer
+
+    var body: some View {
+        OrbitCore(
+            items: list.map { s in
+                OrbitItem(key: String(s.id), title: s.title, artist: s.artist,
+                          art: { d in AnyView(Thumb(song: s, size: d, px: 256, corner: d / 2)) },
+                          menu: AnyView(SongMenu(song: s)),
+                          picked: { SelectionState.shared.has(s) },
+                          toggleSel: { SelectionState.shared.toggle(s) },
+                          beginSel: { SelectionState.shared.begin(s) })
+            },
+            currentKey: player.current.map { String($0.id) },
+            playing: player.playing,
+            onPlay: { player.playList(list, start: $0) },
+            onToggle: { player.toggle() },
+            deck: { i, size in AnyView(OrbitDeck(song: list[i], size: size)) })
+    }
+}
+
+struct OrbitCore: View {
+    let items: [OrbitItem]
+    let currentKey: String?
+    let playing: Bool
+    let onPlay: (Int) -> Void
+    let onToggle: () -> Void
+    let deck: ((Int, CGSize) -> AnyView)?
     @State private var pos: CGFloat = 0
     @State private var dragStart: CGFloat?
 
     var body: some View {
         GeometryReader { geo in
             let wide = geo.size.width > geo.size.height
-            let shown: CGFloat = wide ? 3 : 7
+            let shown: CGFloat = wide ? 5 : 7
             let step = geo.size.height / shown
-            OrbitRing(pos: pos, list: list, size: geo.size, step: step, wide: wide, turn: turn)
+            OrbitRing(pos: pos, items: items, currentKey: currentKey, playing: playing, onPlay: onPlay, onToggle: onToggle, deck: deck,
+                      size: geo.size, step: step, wide: wide, turn: turn)
                 .contentShape(Rectangle())
                 .simultaneousGesture(DragGesture()
                     .onChanged { v in
@@ -34,15 +73,15 @@ struct OrbitView: View {
         }
         .clipped()
         .onAppear { if let i = currentIndex { DispatchQueue.main.async { turn(to: i) } } }
-        .onChange(of: player.current?.id) { _, _ in if let i = currentIndex { turn(to: i) } }
+        .onChange(of: currentKey) { _, _ in if let i = currentIndex { turn(to: i) } }
         .onReceive(NotificationCenter.default.publisher(for: .orbitTop)) { _ in turn(to: 0) }
     }
 
-    private var currentIndex: Int? { list.firstIndex { $0.id == player.current?.id } }
+    private var currentIndex: Int? { items.firstIndex { $0.key == currentKey } }
 
     /// Shortest way round the loop.
     private func turn(to i: Int) {
-        let n = CGFloat(list.count)
+        let n = CGFloat(items.count)
         let delta = (CGFloat(i) - pos).remainder(dividingBy: n)
         withAnimation(.spring(response: 0.7, dampingFraction: 0.86)) { pos = (pos + delta).rounded() }
     }
@@ -50,14 +89,17 @@ struct OrbitView: View {
 
 private struct OrbitRing: View, Animatable {
     var pos: CGFloat
-    let list: [Song]
+    let items: [OrbitItem]
+    let currentKey: String?
+    let playing: Bool
+    let onPlay: (Int) -> Void
+    let onToggle: () -> Void
+    let deck: ((Int, CGSize) -> AnyView)?
     let size: CGSize
     let step: CGFloat
     let wide: Bool
     let turn: (Int) -> Void
     var animatableData: CGFloat { get { pos } set { pos = newValue } }
-
-    @EnvironmentObject var player: MusicPlayer
     @EnvironmentObject var ui: MusicUI
     @ObservedObject var sel = SelectionState.shared
     @EnvironmentObject var st: MusicSettings
@@ -67,21 +109,22 @@ private struct OrbitRing: View, Animatable {
         let pill = wide ? min(size.width - 40, 520) : size.width - 48
         let left: CGFloat = wide ? size.width - pill - 12 : 36
         let base = Int(pos.rounded())
-        let radius = size.height * (wide ? 0.95 : 0.47)
+        let radius = size.height * 0.47
         ZStack {
-            if wide, let s = list.indices.contains(wrap(base)) ? list[wrap(base)] : nil {
-                if left > 300 {
-                    OrbitDeck(song: s, size: CGSize(width: left, height: size.height))
-                        .position(x: left / 2, y: size.height / 2)
+            if wide, left > 300 {
+                let bi = wrap(base)
+                Group {
+                    if let deck { deck(bi, CGSize(width: left, height: size.height)) }
+                    else { plainDeck(bi, width: left) }
                 }
+                .position(x: left / 2, y: size.height / 2)
             }
             ForEach(base - 4 ... base + 4, id: \.self) { k in
-                let s = list[wrap(k)]
                 let d = CGFloat(k) - pos
                 let angle = d * step / radius
                 let centre = abs(d) < 0.5
-                let fade = max(0, min(1, (size.height / step / 2 + (wide ? 0.8 : 0.3) - abs(d)) / 1.5))
-                row(s, index: wrap(k), centre: centre, cover: cover, width: pill)
+                let fade = max(0, min(1, (size.height / step / 2 + 0.3 - abs(d)) / 1.5))
+                row(items[wrap(k)], index: wrap(k), centre: centre, cover: cover, width: pill)
                     .rotationEffect(.radians(-Double(angle)), anchor: UnitPoint(x: cover / 2 / pill, y: 0.5))
                     .opacity(Double(fade))
                     .position(x: left + pill / 2 + radius * (1 - cos(angle)), y: size.height / 2 + radius * sin(angle))
@@ -90,16 +133,27 @@ private struct OrbitRing: View, Animatable {
         }
     }
 
-    private func wrap(_ k: Int) -> Int { ((k % list.count) + list.count) % list.count }
+    private func wrap(_ k: Int) -> Int { ((k % items.count) + items.count) % items.count }
 
-    private func row(_ s: Song, index: Int, centre: Bool, cover: CGFloat, width: CGFloat) -> some View {
-        let current = player.current?.id == s.id
+    /// Landscape side for lists that have no full deck: the cover of the middle song.
+    private func plainDeck(_ i: Int, width: CGFloat) -> some View {
+        let it = items[i]
+        let d = max(120, min(width - 40, size.height - 220))
+        return VStack(spacing: 12) {
+            it.art(d).clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous)).onTapGesture { ui.push(.now) }
+            Text(it.title).font(.system(size: 20, weight: .bold)).foregroundStyle(Color.ink).lineLimit(1)
+            Text(it.artist).font(.system(size: 15)).foregroundStyle(Color.ink.opacity(0.6)).lineLimit(1)
+        }.frame(width: width)
+    }
+
+    private func row(_ s: OrbitItem, index: Int, centre: Bool, cover: CGFloat, width: CGFloat) -> some View {
+        let current = currentKey == s.key
         let tint: Color = current ? Color.green : index == 0 ? .red : Color.ink
         return HStack(spacing: 14) {
-            Thumb(song: s, size: cover, px: 256, corner: cover / 2)
+            s.art(cover)
                 .overlay(Circle().stroke(st.bgMode == 1 ? AnyShapeStyle(Color.white.opacity(0.25)) : AnyShapeStyle(.ultraThinMaterial), lineWidth: 4))
-                .overlay { if sel.on { SelectDot(picked: sel.has(s)) } }
-                .onTapGesture { if sel.on { sel.toggle(s) } else if centre { ui.push(.now) } else { turn(index) } }
+                .overlay { if sel.on { SelectDot(picked: s.picked()) } }
+                .onTapGesture { if sel.on { s.toggleSel() } else if centre { ui.push(.now) } else { turn(index) } }
             VStack(alignment: .leading, spacing: 2) {
                 Group { if centre { MarqueeText(text: s.title) } else { Text(s.title) } }
                     .font(.system(size: 19, weight: .semibold)).foregroundStyle(tint)
@@ -108,11 +162,11 @@ private struct OrbitRing: View, Animatable {
             .lineLimit(1)
             Spacer(minLength: 0)
             if centre {
-                Button(current && player.playing ? "Pause" : "Play") {
-                    if current { player.toggle() } else { player.playList(list, start: index) }
+                Button(current && playing ? "Pause" : "Play") {
+                    if current { onToggle() } else { onPlay(index) }
                 }
                 .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(Color.ink)
-                SongMenu(song: s)
+                s.menu
             }
         }
         .frame(width: centre || wide ? width : width * 0.72, height: cover, alignment: .leading)
@@ -126,7 +180,7 @@ private struct OrbitRing: View, Animatable {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { if sel.on { sel.toggle(s) } else { turn(index) } }
-        .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { sel.begin(s) } }
+        .onTapGesture { if sel.on { s.toggleSel() } else { turn(index) } }
+        .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { s.beginSel() } }
     }
 }

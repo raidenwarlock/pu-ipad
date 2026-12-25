@@ -33,6 +33,7 @@ struct QueueScreen: View {
                             .padding(.leading, 12).padding(.vertical, 6)
                             .contentShape(Rectangle())
                             .onTapGesture { online.playAt(i) }
+                            .swipeAct("trash") { online.removeAt(i) }
                             .id(i)
                         }
                     }
@@ -64,6 +65,7 @@ struct QueueScreen: View {
                                 .padding(.leading, 12).padding(.vertical, 6)
                                 .contentShape(Rectangle())
                                 .onTapGesture { player.playAt(i) }
+                                .swipeAct("trash") { player.removeAt(i) }
                                 .id(i)
                             }
                         }
@@ -94,7 +96,7 @@ struct SearchScreen: View {
             TextField("Songs, artists, albums", text: $q)
                 .focused($focused).padding(12)
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.ink.opacity(0.08)))
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 16).modifier(Unroll())
             if q.isEmpty || t.isEmpty { EmptyNote("Type to search your music.") }
             else if hits.isEmpty { EmptyNote("No matches.") }
             else { SongList(list: hits, queue: songs) }
@@ -381,7 +383,7 @@ struct AboutSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text("A music player for the songs in this app's Music folder and any folders you add: queue, playlists (offline, online and mixed), hold a song to pick several, sleep timer, a 5-band equalizer, bass boost and 3D, synced lyrics, the turntable Now playing card, the ∞ gallery and your own photos as covers.\n\nThe Online tab searches free music sources and your own websites at once, with suggestions as you type, mixes, a video panel for songs that have a picture, ad blocking and secure streaming. The download button saves a song on this iPad, and a song whose link breaks is found again automatically. Manage the places it searches under Settings › Online sources, and choose Online as the start screen.\n\nOpen the Files app › On My iPad › probably useless › Music to add songs, or tap Add music.")
+                Text("probably useless").font(.title2.bold()).padding(24)
                     .padding(20)
             }
             .navigationTitle("About").navigationBarTitleDisplayMode(.inline)
@@ -493,8 +495,7 @@ struct CleanNamesSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if looking { HStack { Spacer(); PumaLoader(size: 60); Spacer() } }
-                else { Button("Find real names online (Deezer)") { Task {
+                RingButton(title: "Find real names online (Deezer)", busy: looking) { Task {
                     looking = true
                     for s in lib.songs {
                         let shown = TitleCleaner.displayTitle(s, clean: TitleCleaner.saved(), manual: TitleCleaner.savedManual())
@@ -504,7 +505,7 @@ struct CleanNamesSheet: View {
                         }
                     }
                     looking = false
-                } } }
+                } }
                 if changes.isEmpty { Text("Nothing to clean.").foregroundStyle(.secondary) }
                 ForEach(changes) { c in
                     Toggle(isOn: Binding(get: { !skipped.contains(c.id) }, set: { if $0 { skipped.remove(c.id) } else { skipped.insert(c.id) } })) {

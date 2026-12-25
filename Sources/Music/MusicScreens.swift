@@ -88,6 +88,8 @@ struct MusicRootView: View {
     @State private var renameText = ""
     @State private var newName = ""
     @State private var linkSong: OnlineSong?
+    @State private var oldBg: Int? = nil
+    @State private var reveal: CGFloat = 1
 
     @AppStorage("music_volume_swipe") private var volumeSwipe = true
     var body: some View {
@@ -120,16 +122,30 @@ struct MusicRootView: View {
             }
         }
         .background {
-            if st.bgMode == 1 { Color.black.ignoresSafeArea() }
-            else if st.bgMode == 3 { Color.white.ignoresSafeArea() }
-            else if st.bgMode == 2, let data = st.bgImage, let img = UIImage(data: data) {
-                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped().overlay(Color.black.opacity(0.4)).ignoresSafeArea()
-            } else { ArtBackground(song: player.current) }
+            GeometryReader { g in
+                ZStack {
+                    bgLayer(st.bgMode)
+                    if let o = oldBg {
+                        bgLayer(o).mask {
+                            Rectangle().fill(Color.black).overlay {
+                                Circle().frame(width: max(g.size.width, g.size.height) * 2.6 * reveal)
+                                    .position(x: g.size.width - 60, y: 60).blendMode(.destinationOut)
+                            }.compositingGroup()
+                        }
+                    }
+                }
+            }.ignoresSafeArea()
+        }
+        .onChange(of: st.bgMode) { old, _ in
+            oldBg = old; reveal = 0.001
+            withAnimation(.easeInOut(duration: 0.8)) { reveal = 1 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { oldBg = nil }
         }
         .environmentObject(ui)
         .environmentObject(player.clock)
         .environmentObject(OnlinePlayer.shared)
         .tint(st.accentColor)
+        .toggleStyle(SquishToggleStyle(tint: st.accentColor))
         .preferredColorScheme(st.bgMode == 3 ? .light : .dark)
         .environment(\.colorScheme, st.bgMode == 3 ? .light : .dark)
         .onAppear { OnlinePlayer.shared.bind(local: player, settings: st); rebuild(); lib.reload(); linkSong = SongLink.pending; SongLink.pending = nil }
@@ -225,6 +241,7 @@ struct MainScreen: View {
     @State private var controlsPulse = 0
     @State private var infSearch = false
     @State private var infFocus: InfinityFocus?
+    @State private var showSwitch = false
 
     private var pages: [Int] { st.infinity ? [4, 0, 1, 5, 2, 3] : [0, 1, 5, 2, 3] }
     private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞", "ONLINE"]
@@ -241,10 +258,7 @@ struct MainScreen: View {
                 if onInf { infOverlays.environment(\.colorScheme, .dark) }
                 if current == 1 && !sorted.isEmpty && !onInf {
                     VStack { Spacer(); HStack { Spacer()
-                        Button { player.shuffleAll(sorted) } label: {
-                            Image(systemName: "shuffle").font(.system(size: 22)).foregroundStyle(Color.ink)
-                                .frame(width: 56, height: 56).background(Circle().fill(Color.ink.opacity(0.18)))
-                        }.padding(16)
+                        ShuffleFab { player.shuffleAll(sorted) }.padding(16)
                     } }
                 }
             }
@@ -252,7 +266,7 @@ struct MainScreen: View {
                 HStack {
                     ForEach([("music.note", MusicScreen.now), ("slider.vertical.3", MusicScreen.eq), ("magnifyingglass", MusicScreen.search), ("list.bullet", MusicScreen.queue), ("gearshape", MusicScreen.settings)], id: \.1) { icon, scr in
                         Spacer()
-                        Button { ui.push(scr) } label: { Image(systemName: icon).font(.system(size: 20)).foregroundStyle(Color.ink).frame(width: 48, height: 48) }
+                        BarIcon(icon: icon) { ui.push(scr) }
                         Spacer()
                     }
                 }
@@ -261,6 +275,21 @@ struct MainScreen: View {
         }
         .background(onInf ? Color.black : Color.clear)
         .animation(.easeInOut(duration: 0.3), value: onInf)
+        .overlay(alignment: .topLeading) {
+            if onInf && !showSwitch {
+                TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
+                    .environment(\.colorScheme, .dark).padding(.leading, 12).padding(.top, 8)
+            }
+        }
+        .overlay {
+            if showSwitch {
+                TabSwitcherView(pages: pages, titles: Self.titles, current: current, songs: sorted,
+                                select: { p in withAnimation(.easeInOut(duration: 0.3)) { pageId = p; showSwitch = false } },
+                                dismiss: { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = false } })
+                    .environment(\.colorScheme, onInf || st.bgMode != 3 ? .dark : .light)
+                    .transition(.opacity)
+            }
+        }
         .onAppear {
             if pageId == nil {
                 let remembered = pages.contains(ui.mainPage) ? ui.mainPage : nil
@@ -290,10 +319,19 @@ struct MainScreen: View {
 
     private var titleBar: some View {
         HStack {
-            Button { NotificationCenter.default.post(name: .orbitTop, object: nil) } label: {
+            Button {
+                if current == 1 { NotificationCenter.default.post(name: .orbitTop, object: nil) }
+                else { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
+            } label: {
                 Text(Self.titles[current].capitalized).font(.system(size: 32, weight: .bold)).foregroundStyle(Color.ink)
             }
+            if current == 1 && !st.songsOrbit {
+                TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
+            }
             Spacer()
+            if current == 1 && st.songsOrbit {
+                TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
+            }
             moreMenu
         }
         .padding(.leading, 20).padding(.trailing, 8)
@@ -309,11 +347,11 @@ struct MainScreen: View {
 
     private var moreMenu: some View {
         Menu {
-            Picker("Songs view", selection: Binding(
+            if current == 1 { Picker("View", selection: Binding(
                 get: { st.songsOrbit ? 2 : st.songsGrid ? 1 : 0 },
                 set: { st.songsOrbit = $0 == 2; st.songsGrid = $0 == 1 })) {
                 Text("List").tag(0); Text("Grid").tag(1); Text("Orbit").tag(2)
-            }.pickerStyle(.menu)
+            }.pickerStyle(.menu) }
                 Button("Add music or a folder…") { ui.addMusic = true }
                 Button("Sort") { ui.sortDlg = true }
                 Button("Clean names") { ui.cleanDlg = true }
@@ -383,10 +421,8 @@ struct MainScreen: View {
 
     private var noMusic: some View {
                 VStack(spacing: 14) {
-                    Image(systemName: "music.note.list").font(.system(size: 54)).foregroundStyle(Color.ink.opacity(0.5))
+                    Image(systemName: "music.note.list").font(.system(size: 54)).foregroundStyle(Color.ink.opacity(0.5)).modifier(Floaty())
                     Text("No music yet").font(.title3.bold()).foregroundStyle(Color.ink)
-                    Text("Tap Add music, or copy songs into Files › On My iPad › probably useless › Music, then tap Refresh.\nCheck Settings → Hide short clips / Choose folders if you expected songs.")
-                        .font(.footnote).multilineTextAlignment(.center).foregroundStyle(Color.ink.opacity(0.6))
                     Button("Add music or a folder…") { ui.addMusic = true }.buttonStyle(.borderedProminent)
                 }
                 .padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -705,8 +741,38 @@ struct EmptyNote: View {
     let text: String
     init(_ t: String) { text = t }
     var body: some View {
-        Text(text).foregroundStyle(Color.ink.opacity(0.65)).multilineTextAlignment(.center).padding(32)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 14) {
+            Image(systemName: "music.note").font(.system(size: 40)).foregroundStyle(Color.ink.opacity(0.3)).modifier(Floaty())
+            Text(text).foregroundStyle(Color.ink.opacity(0.65)).multilineTextAlignment(.center)
+        }.padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// List / Grid / Orbit switch for pages that can show them.
+struct ViewMenu: View {
+    var allowGrid = true
+    @EnvironmentObject var st: MusicSettings
+    var body: some View {
+        Menu {
+            Picker("View", selection: Binding(
+                get: { st.songsOrbit ? 2 : (allowGrid && st.songsGrid) ? 1 : 0 },
+                set: { st.songsOrbit = $0 == 2; st.songsGrid = $0 == 1 })) {
+                Text("List").tag(0)
+                if allowGrid { Text("Grid").tag(1) }
+                Text("Orbit").tag(2)
+            }.pickerStyle(.menu)
+        } label: { Image(systemName: "square.grid.2x2").font(.system(size: 18)).foregroundStyle(Color.ink).frame(width: 48, height: 44) }
+    }
+}
+
+extension MusicRootView {
+    /// One of the page backgrounds (the theme switch draws two and wipes between them).
+    @ViewBuilder func bgLayer(_ m: Int) -> some View {
+        if m == 1 { Color.black.ignoresSafeArea() }
+        else if m == 3 { Color.white.ignoresSafeArea() }
+        else if m == 2, let data = st.bgImage, let img = UIImage(data: data) {
+            Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped().overlay(Color.black.opacity(0.4)).ignoresSafeArea()
+        } else { ArtBackground(song: player.current) }
     }
 }
 
@@ -736,7 +802,7 @@ struct MiniPlayer: View {
                 RowText(title: s.title, sub: s.artist)
                 Spacer()
                 Button { player.prev() } label: { Image(systemName: "backward.fill").frame(width: 44, height: 44) }
-                Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44) }
+                Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill").contentTransition(.symbolEffect(.replace)).animation(.snappy, value: player.playing).frame(width: 44, height: 44) }
                 Button { player.next() } label: { Image(systemName: "forward.fill").frame(width: 44, height: 44) }
             }
             .foregroundStyle(Color.ink)
@@ -760,8 +826,8 @@ struct SongList: View {
 
     var body: some View {
         if list.isEmpty { EmptyNote("Nothing here yet.") }
-        else if st.songsOrbit && stateKey == "songs" { OrbitView(list: list) }
-        else if st.songsGrid && stateKey == "songs" {
+        else if st.songsOrbit && (stateKey == "songs" || playlist != nil) { OrbitView(list: list) }
+        else if st.songsGrid && (stateKey == "songs" || playlist != nil) {
             GeometryReader { geo in
                 let cols = max(2, Int(geo.size.width / 190))
                 ScrollView {
@@ -775,7 +841,7 @@ struct SongList: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(list.enumerated()), id: \.element.id) { i, s in SongRow(song: s, list: queue ?? list, index: queue?.firstIndex { $0.id == s.id } ?? i, playlist: playlist) }
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, s in SongRow(song: s, list: queue ?? list, index: queue?.firstIndex { $0.id == s.id } ?? i, playlist: playlist, swipe: playlist != nil || queue != nil) }
                 }
                 .padding(.bottom, 80)
             }
@@ -820,7 +886,9 @@ struct SongRow: View {
     let list: [Song]
     let index: Int
     let playlist: String?
+    var swipe = false
     @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
     @ObservedObject private var sel = SelectionState.shared
 
     var body: some View {
@@ -835,6 +903,22 @@ struct SongRow: View {
         .contentShape(Rectangle())
         .onTapGesture { if sel.on { sel.toggle(song) } else { player.playList(list, start: index) } }
         .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { sel.begin(song) } }
+        .modifier(RowSwipe(on: swipe, playlist: playlist, song: song))
+    }
+}
+
+/// Swipe left: remove from the playlist, or play next (search).
+private struct RowSwipe: ViewModifier {
+    let on: Bool
+    let playlist: String?
+    let song: Song
+    @EnvironmentObject var player: MusicPlayer
+    @EnvironmentObject var st: MusicSettings
+    func body(content: Content) -> some View {
+        if on {
+            if let playlist { content.swipeAct("trash") { st.removeFromPlaylist(playlist, song.id) } }
+            else { content.swipeAct("text.insert", tint: .blue) { player.playNext(song) } }
+        } else { content }
     }
 }
 
@@ -1084,14 +1168,13 @@ struct DetailScreen: View {
         }
         let title = kind == 1 ? (key.isEmpty ? "Music" : (key as NSString).lastPathComponent) : key
         return VStack(spacing: 0) {
-            MusicTopBar(title)
-            HStack(spacing: 12) {
-                Button("Play") { player.playList(list, start: 0) }.buttonStyle(.borderedProminent).disabled(list.isEmpty)
-                Button("Shuffle") { player.shuffleAll(list) }.buttonStyle(.bordered).disabled(list.isEmpty)
-                Spacer()
-            }.padding(.horizontal, 16).padding(.vertical, 4)
+            MusicTopBar(title) { if kind == 2 { ViewMenu(allowGrid: true) } }
             SongList(list: list, playlist: kind == 2 ? key : nil)
             MiniPlayer()
+        }.overlay(alignment: .bottomTrailing) {
+            if !list.isEmpty {
+                ShuffleFab { player.shuffleAll(list) }.padding(.trailing, 16).padding(.bottom, 90)
+            }
         }
     }
 }

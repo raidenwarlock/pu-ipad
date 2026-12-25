@@ -1892,7 +1892,7 @@ struct MorePage: View {
                     if !searching && !st.onlineRecent.isEmpty { recent(grid: true) }
                     if !searching && !saved.entries.isEmpty { savedShelf }
                     if loading && results.isEmpty {
-                        HStack { Spacer(); PumaLoader(); Spacer() }.padding(24)
+                        SkeletonRows()
                     } else if !results.isEmpty || !collections.isEmpty {
                         if !collections.isEmpty { collectionsStrip }
                         if !ownCopies.isEmpty { ownCopySection }
@@ -1908,7 +1908,7 @@ struct MorePage: View {
                                 .frame(maxWidth: .infinity).padding(.top, 10)
                         }
                     } else if searched {
-                        Text("No results. Try another search or source.")
+                        Text("No results")
                             .font(.footnote).multilineTextAlignment(.center).foregroundStyle(Color.ink.opacity(0.65))
                             .frame(maxWidth: .infinity).padding(28)
                     }
@@ -2328,10 +2328,10 @@ struct OnlineCollectionSheet: View {
                     HStack(spacing: 10) {
                         Button("Play") { online.play(songs, start: 0); dismiss() }.buttonStyle(.borderedProminent).disabled(songs.isEmpty)
                         Button("Shuffle") { online.play(songs.shuffled(), start: 0); dismiss() }.buttonStyle(.bordered).disabled(songs.isEmpty)
-                        Button("Save as playlist") {
+                        RingButton(title: "Save as playlist") {
                             for s in songs { st.addToOnlinePlaylist(name, s) }
                             ui.toast("Saved as “\(name)”")
-                        }.buttonStyle(.bordered).disabled(songs.isEmpty)
+                        }.opacity(songs.isEmpty ? 0.4 : 1).allowsHitTesting(!songs.isEmpty)
                         Spacer()
                     }.padding(.horizontal, 16).padding(.bottom, 8)
                     if loading { PumaLoader().padding(30) }
@@ -2424,7 +2424,7 @@ struct OnlineSourcesPage: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.06)))
     }
-    private func note(_ t: String) -> some View { Text(t).font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.65)) }
+    private func note(_ t: String) -> some View { EmptyView() }
 
     var body: some View {
         let _ = rev
@@ -2534,8 +2534,6 @@ struct AddSourceSheet: View {
         NavigationStack {
             List {
                 Section {
-                    Text("A link with {q} in it, like https://example.com/search?q={q}, is asked for JSON and the tracks in the answer are played. A link without {q} is treated as an Audius-compatible server.")
-                        .font(.footnote).foregroundStyle(.secondary)
                     TextField("https://…?q={q}", text: $url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                         .onChange(of: url) { _, _ in testNote = nil }
                 }
@@ -2623,14 +2621,11 @@ struct WebSiteSheet: View {
                     field("Name (optional)", $name)
                     field("https://mysite.com", $home).keyboardType(.URL)
                     field("Search page, e.g. https://mysite.com/search?q={q}  (optional)", $search).keyboardType(.URL)
-                    Text("Without a search page the app types into the site's own search box, and remembers the page it lands on. If searches stop finding anything, clear the search page above.")
-                        .font(.caption).foregroundStyle(.secondary)
                     if !search.isEmpty { Button("Clear the search page") { search = "" } }
                 }
                 Section {
                     Button(more ? "Hide reading options" : "Reading options (only if results are wrong)") { more.toggle() }
                     if more {
-                        Text("CSS selectors. The app guesses these when they are empty.").font(.caption).foregroundStyle(.secondary)
                         field("One result, e.g. .song-card", $item)
                         field("Title inside a result", $title)
                         field("Artist inside a result", $artist)

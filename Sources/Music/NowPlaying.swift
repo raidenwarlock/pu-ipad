@@ -43,7 +43,6 @@ struct NowPlayingScreen: View {
         let header = VStack(spacing: 0) {
             HStack {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
-                Text("Now playing").font(.system(size: 18)).foregroundStyle(Color.ink)
                 Spacer()
             }
             .foregroundStyle(Color.ink)
@@ -71,7 +70,7 @@ struct NowPlayingScreen: View {
         let actions = HStack {
                 actionButton("gobackward") { player.skip(by: -st.ffSecs) }
                 Spacer()
-                actionButton(st.isFav(s.id) ? "heart.fill" : "heart", tint: st.isFav(s.id) ? accent : .white.opacity(0.8)) { st.toggleFav(s.id) }
+                HeartPop(on: st.isFav(s.id), tint: accent, off: .white.opacity(0.8)) { st.toggleFav(s.id) }
                 Spacer()
                 actionButton("list.bullet", tint: showQueue ? st.accentColor : .white) { toggleQueue(land) }
                 Spacer()
@@ -302,7 +301,6 @@ struct OnlineNowPlayingView: View {
         let header = VStack(spacing: 0) {
             HStack {
                 Button { ui.pop() } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
-                Text("Now playing").font(.system(size: 18)).foregroundStyle(Color.ink)
                 Spacer()
                 if online.loading { PumaLoader(size: 22).padding(.trailing, 8) }
             }
@@ -767,6 +765,7 @@ struct NowPlayingCard: View {
                 Spacer()
                 Button(action: onToggle) {
                     Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: 30)).foregroundStyle(Color.ink)
+                        .contentTransition(.symbolEffect(.replace)).animation(.snappy, value: playing)
                         .frame(width: 56, height: 56)
                 }
                 Spacer()

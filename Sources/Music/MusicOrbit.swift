@@ -106,8 +106,10 @@ private struct OrbitRing: View, Animatable {
 
     var body: some View {
         let cover = min(step * 0.82, wide ? 130 : 160)
-        let pill = wide ? min(size.width - 40, 520) : size.width - 48
-        let left: CGFloat = wide ? size.width - pill - 12 : 36
+        // the block hugs the right edge and is only as wide as it needs to be
+        let pill = wide ? min(size.width - 40, 520) : min(size.width - 48, 620)
+        let left: CGFloat = wide ? size.width - pill - 12 : max(24, size.width - pill - 28)
+        let side = min(pill * 0.72, 300)
         let base = Int(pos.rounded())
         let radius = size.height * 0.47
         ZStack {
@@ -124,7 +126,7 @@ private struct OrbitRing: View, Animatable {
                 let angle = d * step / radius
                 let centre = abs(d) < 0.5
                 let fade = max(0, min(1, (size.height / step / 2 + 0.3 - abs(d)) / 1.5))
-                row(items[wrap(k)], index: wrap(k), centre: centre, cover: cover, width: pill)
+                row(items[wrap(k)], index: wrap(k), centre: centre, cover: cover, width: pill, side: side)
                     .rotationEffect(.radians(-Double(angle)), anchor: UnitPoint(x: cover / 2 / pill, y: 0.5))
                     .opacity(Double(fade))
                     .position(x: left + pill / 2 + radius * (1 - cos(angle)), y: size.height / 2 + radius * sin(angle))
@@ -146,7 +148,7 @@ private struct OrbitRing: View, Animatable {
         }.frame(width: width)
     }
 
-    private func row(_ s: OrbitItem, index: Int, centre: Bool, cover: CGFloat, width: CGFloat) -> some View {
+    private func row(_ s: OrbitItem, index: Int, centre: Bool, cover: CGFloat, width: CGFloat, side: CGFloat) -> some View {
         let current = currentKey == s.key
         let tint: Color = current ? Color.green : index == 0 ? .red : Color.ink
         return HStack(spacing: 14) {
@@ -169,7 +171,7 @@ private struct OrbitRing: View, Animatable {
                 s.menu
             }
         }
-        .frame(width: centre || wide ? width : width * 0.72, height: cover, alignment: .leading)
+        .frame(width: centre ? width : side, height: cover, alignment: .leading)
         .frame(width: width, alignment: .leading)
         .background(alignment: .trailing) {
             // fades out before it reaches the cover, so no rounded left end shows

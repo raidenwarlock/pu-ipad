@@ -292,7 +292,8 @@ struct MainScreen: View {
         if showSwitch {
             let dark = onInf || st.bgMode != 3
             TabSwitcherView(pages: pages, titles: Self.titles, current: current, songs: sorted,
-                            select: { p in withAnimation(.easeInOut(duration: 0.3)) { pageId = p; showSwitch = false } },
+                            preview: { p in p == 4 ? nil : AnyView(page(p)) },
+                            select: { p in pageId = p; withAnimation(.easeOut(duration: 0.25)) { showSwitch = false } },
                             dismiss: { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = false } })
                 .environment(\.colorScheme, dark ? .dark : .light)
                 .transition(.opacity)
@@ -805,7 +806,7 @@ struct MiniPlayer: View {
             }
             .foregroundStyle(Color.ink)
             .padding(.leading, 16).padding(.trailing, 4).padding(.vertical, 6)
-            .background(Color.black.opacity(0.35))
+            .background(Color.ink.opacity(0.07))
             .contentShape(Rectangle())
             .onTapGesture { ui.push(.now) }
         } else if let s = player.current {
@@ -818,7 +819,7 @@ struct MiniPlayer: View {
             }
             .foregroundStyle(Color.ink)
             .padding(.leading, 16).padding(.trailing, 4).padding(.vertical, 6)
-            .background(Color.black.opacity(0.35))
+            .background(Color.ink.opacity(0.07))
             .contentShape(Rectangle())
             .onTapGesture { ui.push(.now) }
         }

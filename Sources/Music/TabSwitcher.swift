@@ -26,94 +26,109 @@ struct TabSwitcherView: View {
     let titles: [String]
     let current: Int
     let songs: [Song]
+    /// A live, non-interactive copy of a page (nil: draw a simple glimpse instead).
+    let preview: (Int) -> AnyView?
     let select: (Int) -> Void
     let dismiss: () -> Void
+    @Namespace private var ns
+    @Environment(\.colorScheme) private var scheme
+    @State private var opened: Int? = nil
     @State private var shown = false
 
     var body: some View {
         GeometryReader { geo in
-            let land = geo.size.width > geo.size.height
-            let cardW = min(geo.size.width - 48, land ? 640 : 560)
-            let cardH: CGFloat = land ? 150 : 190
+            let full = geo.size
+            let top = geo.safeAreaInsets.top
+            let th = full.height * 0.64
+            let tw = th * full.width / max(full.height, 1)
             ZStack {
-                Color.black.opacity(shown ? 0.6 : 0).ignoresSafeArea().onTapGesture { dismiss() }
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 14) {
-                        ForEach(Array(pages.enumerated()), id: \.element) { i, p in
-                            card(p, w: cardW, h: cardH)
-                                .scaleEffect(shown ? 1 : 0.86)
-                                .opacity(shown ? 1 : 0)
-                                .offset(y: shown ? 0 : CGFloat(40 + i * 24))
-                                .animation(.spring(response: 0.45, dampingFraction: 0.82).delay(Double(i) * 0.04), value: shown)
-                                .onTapGesture { select(p) }
+                (scheme == .dark ? Color(white: 0.07) : Color(white: 0.93)).ignoresSafeArea()
+                if let o = opened {
+                    card(o, size: full, canvas: full, top: top, corner: 0)
+                        .matchedGeometryEffect(id: o, in: ns)
+                        .ignoresSafeArea()
+                } else {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Pages").font(.system(size: 28, weight: .bold)).foregroundStyle(Color.ink)
+                            Spacer()
+                            Button { dismiss() } label: {
+                                Image(systemName: "xmark").font(.system(size: 16, weight: .bold)).foregroundStyle(Color.ink)
+                                    .frame(width: 40, height: 40).background(Circle().fill(Color.ink.opacity(0.12)))
+                            }.buttonStyle(SquishStyle())
+                        }.padding(.horizontal, 24).padding(.top, top + 12)
+                        Spacer(minLength: 0)
+                        ScrollViewReader { proxy in
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 28) {
+                                    ForEach(Array(pages.enumerated()), id: \.element) { i, p in
+                                        VStack(spacing: 14) {
+                                            card(p, size: CGSize(width: tw, height: th), canvas: full, top: top, corner: 28)
+                                                .matchedGeometryEffect(id: p, in: ns)
+                                                .onTapGesture { open(p) }
+                                            HStack(spacing: 6) {
+                                                if p == current { Circle().fill(Color.green).frame(width: 8, height: 8) }
+                                                Text(titles[p].capitalized).font(.system(size: 18, weight: .semibold)).foregroundStyle(Color.ink)
+                                            }
+                                        }
+                                        .scaleEffect(shown ? 1 : 0.8).opacity(shown ? 1 : 0)
+                                        .animation(.spring(response: 0.5, dampingFraction: 0.8).delay(Double(i) * 0.05), value: shown)
+                                        .id(p)
+                                    }
+                                }
+                                .padding(.horizontal, max(24, (full.width - tw) / 2))
+                            }
+                            .onAppear { proxy.scrollTo(current, anchor: .center) }
                         }
-                    }.padding(.vertical, 40).frame(maxWidth: .infinity)
+                        Spacer(minLength: 0)
+                    }
+                    .transition(.opacity)
                 }
             }
         }
         .onAppear { shown = true }
     }
 
-    private func card(_ p: Int, w: CGFloat, h: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(titles[p].capitalized).font(.system(size: 20, weight: .bold)).foregroundStyle(Color.ink)
-                Spacer()
-                if p == current { Circle().fill(Color.green).frame(width: 8, height: 8) }
+    private func open(_ p: Int) {
+        withAnimation(.spring(response: 0.55, dampingFraction: 0.86)) { opened = p }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { select(p) }
+    }
+
+    /// One page as a card: the whole page is drawn at screen size and scaled to the card.
+    private func card(_ p: Int, size: CGSize, canvas: CGSize, top: CGFloat, corner: CGFloat) -> some View {
+        GeometryReader { g in
+            let k = g.size.width / max(canvas.width, 1)
+            let cr = max(0, min(28, (canvas.width - g.size.width) * 0.2))
+            ZStack(alignment: .topLeading) {
+                ThemeBackdrop().frame(width: canvas.width, height: canvas.height)
+                canvasContent(p, canvas: canvas, top: top)
+                    .frame(width: canvas.width, height: canvas.height, alignment: .top)
             }
-            glimpse(p).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).clipped()
+            .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+            .scaleEffect(k, anchor: .topLeading)
+            .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+            .clipShape(RoundedRectangle(cornerRadius: cr, style: .continuous))
         }
-        .padding(16)
-        .frame(width: w, height: h)
-        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.ink.opacity(p == current ? 0.2 : 0.11)).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous)))
+        .frame(width: size.width, height: size.height)
+        .shadow(color: .black.opacity(corner > 0 ? 0.25 : 0), radius: 16, y: 8)
         .contentShape(Rectangle())
     }
 
-    private func bar(_ w: CGFloat) -> some View {
-        Capsule().fill(Color.ink.opacity(0.22)).frame(width: w, height: 7)
+    private func canvasContent(_ p: Int, canvas: CGSize, top: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Text(titles[p].capitalized).font(.system(size: 32, weight: .bold)).foregroundStyle(Color.ink)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 20).padding(.top, top + 8).frame(height: top + 56, alignment: .topLeading)
+            if let v = preview(p) { v.frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false) }
+            else { glimpse(p).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            Color.clear.frame(height: 76)
+        }
     }
 
     @ViewBuilder private func glimpse(_ p: Int) -> some View {
-        switch p {
-        case 1:
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(songs.prefix(3).enumerated()), id: \.offset) { _, s in
-                    HStack(spacing: 10) {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.ink.opacity(0.2)).frame(width: 26, height: 26)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(s.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.ink).lineLimit(1)
-                            Text(s.artist).font(.system(size: 11)).foregroundStyle(Color.ink.opacity(0.55)).lineLimit(1)
-                        }
-                    }
-                }
-                if songs.isEmpty { bar(160); bar(110) }
+        ZStack {
+            ForEach(0..<4, id: \.self) { i in
+                Circle().stroke(Color.ink.opacity(0.28 - Double(i) * 0.05), lineWidth: 3).frame(width: CGFloat(120 + i * 110), height: CGFloat(120 + i * 110))
             }
-        case 0:
-            HStack(spacing: 8) {
-                ForEach(0..<4, id: \.self) { _ in
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.ink.opacity(0.18)).aspectRatio(1, contentMode: .fit)
-                }
-            }
-        case 2:
-            HStack(spacing: 14) {
-                ForEach(0..<4, id: \.self) { _ in
-                    VStack(spacing: 6) { Circle().fill(Color.ink.opacity(0.2)).frame(width: 44, height: 44); bar(36) }
-                }
-            }
-        case 3:
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(0..<3, id: \.self) { i in
-                    HStack(spacing: 10) { Image(systemName: "folder.fill").foregroundStyle(Color.ink.opacity(0.4)); bar(CGFloat(120 - i * 22)) }
-                }
-            }
-        case 5:
-            HStack(spacing: 10) {
-                ForEach(0..<5, id: \.self) { i in Circle().fill(Color.ink.opacity(0.14 + Double(i % 3) * 0.05)).frame(width: CGFloat(34 + (i % 3) * 14), height: CGFloat(34 + (i % 3) * 14)) }
-            }
-        default:
-            ZStack {
-                ForEach(0..<3, id: \.self) { i in Circle().stroke(Color.ink.opacity(0.25 - Double(i) * 0.06), lineWidth: 2).frame(width: CGFloat(30 + i * 24), height: CGFloat(30 + i * 24)) }
-            }.frame(maxWidth: .infinity)
         }
     }
 }

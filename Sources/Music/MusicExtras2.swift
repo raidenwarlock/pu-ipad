@@ -60,7 +60,7 @@ struct VolumeStrip: View {
                     if let f = from { box.slider?.value = min(1, max(0, f - Float(v.translation.height / 400))) }
                 }
                 .onEnded { _ in from = nil })
-            .background(VolumeHost(box: box).frame(width: 1, height: 1).opacity(0.01))
+            .background(VolumeHost(box: box).frame(width: 1, height: 1).clipped().opacity(0.01).allowsHitTesting(false))
     }
 }
 private final class VolumeBox {

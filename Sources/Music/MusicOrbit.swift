@@ -61,10 +61,6 @@ struct OrbitCore: View {
                         pos = dragStart! - v.translation.height / step
                     }
                     .onEnded { v in
-                        // a sideways swipe on the deck side (landscape) still changes tab
-                        if wide && dragStart == nil && v.startLocation.x < geo.size.width - 540 && abs(v.translation.width) > 60 {
-                            NotificationCenter.default.post(name: .orbitSwipe, object: v.translation.width < 0 ? 1 : -1)
-                        }
                         guard let from = dragStart else { return }
                         let end = from - v.predictedEndTranslation.height / step
                         dragStart = nil

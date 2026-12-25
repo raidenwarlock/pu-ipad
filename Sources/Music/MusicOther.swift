@@ -151,7 +151,7 @@ struct EqualizerScreen: View {
             } label: {
                 Text(MusicPlayer.presets.indices.contains(player.eqPreset) ? MusicPlayer.presets[player.eqPreset].0 : "Custom")
                     .font(.system(size: 20)).foregroundStyle(Color.ink).frame(maxWidth: .infinity).frame(height: 56)
-                    .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color(hex: 0x5A6070), lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: 28).fill(Color.ink.opacity(0.08)))
             }
             .padding(.horizontal, 24).padding(.vertical, 12)
 
@@ -178,7 +178,7 @@ struct EqualizerScreen: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label).font(.system(size: 15)).foregroundStyle(Color.ink)
                 .padding(.horizontal, 14).padding(.vertical, 5)
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(hex: 0x5A6070), lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.08)))
             HStack {
                 Slider(value: Binding(get: { Double(value) }, set: { set(Int($0)) }), in: 0...100)
                 Text("\(value)").font(.system(size: 15)).foregroundStyle(Color.ink.opacity(0.65)).frame(width: 36)

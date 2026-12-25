@@ -2092,7 +2092,6 @@ struct MorePage: View {
             }
         }
         .padding(.vertical, 12)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.05)))
         .padding(.horizontal, 12).padding(.bottom, 14)
     }
 
@@ -2136,7 +2135,6 @@ struct MorePage: View {
             }
         }
         .padding(.vertical, 12)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.05)))
         .padding(.horizontal, 12).padding(.bottom, 14)
     }
 
@@ -2422,7 +2420,6 @@ struct OnlineSourcesPage: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.06)))
     }
     private func note(_ t: String) -> some View { EmptyView() }
 

@@ -141,7 +141,6 @@ struct SelectionBarHost: View {
                 .foregroundStyle(Color.ink)
                 .padding(.leading, 10).padding(.trailing, 10).padding(.vertical, 6)
                 .background(Capsule().fill(.ultraThinMaterial))
-                .overlay(Capsule().stroke(Color.ink.opacity(0.12), lineWidth: 1))
                 .padding(.horizontal, 16).padding(.bottom, 74)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }

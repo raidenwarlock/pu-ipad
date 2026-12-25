@@ -16,7 +16,7 @@ struct TabSwitcherButton: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            SwitcherGlyph().background(Circle().fill(Color.ink.opacity(0.12)).frame(width: 40, height: 40))
+            SwitcherGlyph()
         }.buttonStyle(.plain)
     }
 }

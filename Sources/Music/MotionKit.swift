@@ -20,7 +20,6 @@ struct BarIcon: View {
             Image(systemName: icon).font(.system(size: 20)).foregroundStyle(Color.ink)
                 .symbolEffect(.bounce, value: bump)
                 .frame(width: 52, height: 44)
-                .background(Capsule().fill(Color.ink.opacity(0.1)))
         }
         .buttonStyle(SquishStyle())
     }

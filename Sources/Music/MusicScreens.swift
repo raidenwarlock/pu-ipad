@@ -88,8 +88,6 @@ struct MusicRootView: View {
     @State private var renameText = ""
     @State private var newName = ""
     @State private var linkSong: OnlineSong?
-    @State private var oldBg: Int? = nil
-    @State private var reveal: CGFloat = 1
 
     @AppStorage("music_volume_swipe") private var volumeSwipe = true
     var body: some View {
@@ -121,26 +119,7 @@ struct MusicRootView: View {
                 HStack { Spacer(); VolumeStrip() }
             }
         }
-        .background {
-            GeometryReader { g in
-                ZStack {
-                    bgLayer(st.bgMode)
-                    if let o = oldBg {
-                        bgLayer(o).mask {
-                            Rectangle().fill(Color.black).overlay {
-                                Circle().frame(width: max(g.size.width, g.size.height) * 2.6 * reveal)
-                                    .position(x: g.size.width - 60, y: 60).blendMode(.destinationOut)
-                            }.compositingGroup()
-                        }
-                    }
-                }
-            }.ignoresSafeArea()
-        }
-        .onChange(of: st.bgMode) { old, _ in
-            oldBg = old; reveal = 0.001
-            withAnimation(.easeInOut(duration: 0.8)) { reveal = 1 }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { oldBg = nil }
-        }
+        .background { ThemeBackdrop() }
         .environmentObject(ui)
         .environmentObject(player.clock)
         .environmentObject(OnlinePlayer.shared)
@@ -275,21 +254,8 @@ struct MainScreen: View {
         }
         .background(onInf ? Color.black : Color.clear)
         .animation(.easeInOut(duration: 0.3), value: onInf)
-        .overlay(alignment: .topLeading) {
-            if onInf && !showSwitch {
-                TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
-                    .environment(\.colorScheme, .dark).padding(.leading, 12).padding(.top, 8)
-            }
-        }
-        .overlay {
-            if showSwitch {
-                TabSwitcherView(pages: pages, titles: Self.titles, current: current, songs: sorted,
-                                select: { p in withAnimation(.easeInOut(duration: 0.3)) { pageId = p; showSwitch = false } },
-                                dismiss: { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = false } })
-                    .environment(\.colorScheme, onInf || st.bgMode != 3 ? .dark : .light)
-                    .transition(.opacity)
-            }
-        }
+        .overlay(alignment: .topLeading) { infSwitchButton }
+        .overlay { switcherOverlay }
         .onAppear {
             if pageId == nil {
                 let remembered = pages.contains(ui.mainPage) ? ui.mainPage : nil
@@ -312,6 +278,24 @@ struct MainScreen: View {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if !Task.isCancelled { showControls = false }
             } else { showControls = false }
+        }
+    }
+
+    @ViewBuilder private var infSwitchButton: some View {
+        if onInf && !showSwitch {
+            TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
+                .environment(\.colorScheme, .dark).padding(.leading, 12).padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder private var switcherOverlay: some View {
+        if showSwitch {
+            let dark = onInf || st.bgMode != 3
+            TabSwitcherView(pages: pages, titles: Self.titles, current: current, songs: sorted,
+                            select: { p in withAnimation(.easeInOut(duration: 0.3)) { pageId = p; showSwitch = false } },
+                            dismiss: { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = false } })
+                .environment(\.colorScheme, dark ? .dark : .light)
+                .transition(.opacity)
         }
     }
 
@@ -765,9 +749,36 @@ struct ViewMenu: View {
     }
 }
 
-extension MusicRootView {
-    /// One of the page backgrounds (the theme switch draws two and wipes between them).
-    @ViewBuilder func bgLayer(_ m: Int) -> some View {
+/// The page background; a change of background is wiped in by a circle growing from the top right.
+struct ThemeBackdrop: View {
+    @EnvironmentObject var st: MusicSettings
+    @EnvironmentObject var player: MusicPlayer
+    @State private var oldBg: Int? = nil
+    @State private var reveal: CGFloat = 1
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack {
+                layer(st.bgMode)
+                if let o = oldBg { wipe(o, g.size) }
+            }
+        }
+        .ignoresSafeArea()
+        .onChange(of: st.bgMode) { old, _ in
+            oldBg = old; reveal = 0.001
+            withAnimation(.easeInOut(duration: 0.8)) { reveal = 1 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { oldBg = nil }
+        }
+    }
+
+    private func wipe(_ mode: Int, _ size: CGSize) -> some View {
+        let d: CGFloat = max(size.width, size.height) * 2.6 * reveal
+        let hole = Circle().frame(width: d, height: d).position(x: size.width - 60, y: 60).blendMode(.destinationOut)
+        let mask = Rectangle().fill(Color.black).overlay(hole).compositingGroup()
+        return layer(mode).mask(mask)
+    }
+
+    @ViewBuilder private func layer(_ m: Int) -> some View {
         if m == 1 { Color.black.ignoresSafeArea() }
         else if m == 3 { Color.white.ignoresSafeArea() }
         else if m == 2, let data = st.bgImage, let img = UIImage(data: data) {

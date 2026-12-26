@@ -264,14 +264,20 @@ struct Thumb: View {
     var body: some View {
         let hue = song?.hue ?? 0
         ZStack {
-            LinearGradient(colors: [Color(hue: hue / 360, saturation: 0.45, brightness: 0.42),
-                                    Color(hue: (hue + 40).truncatingRemainder(dividingBy: 360) / 360, saturation: 0.55, brightness: 0.22)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            // a big cover is shown whole, straight on the chosen background: no plate or bands behind it
+            if img == nil || size < 140 {
+                LinearGradient(colors: [Color(hue: hue / 360, saturation: 0.45, brightness: 0.42),
+                                        Color(hue: (hue + 40).truncatingRemainder(dividingBy: 360) / 360, saturation: 0.55, brightness: 0.22)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
             if let img {
-                // a soft copy of the cover fills the bands above and below a non-square picture
-                if size >= 140 { Image(uiImage: img).resizable().scaledToFill().frame(width: size, height: size).blur(radius: 30, opaque: true).clipped() }
-                Image(uiImage: img).resizable().aspectRatio(contentMode: size >= 140 ? .fit : .fill)
-                    .frame(width: size, height: size).clipped()
+                if size >= 140 {
+                    Image(uiImage: img).resizable().aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                        .frame(width: size, height: size)
+                } else {
+                    Image(uiImage: img).resizable().aspectRatio(contentMode: .fill).frame(width: size, height: size).clipped()
+                }
             } else {
                 Image(systemName: "music.note").font(.system(size: size / 2.4)).foregroundStyle(.white.opacity(0.55))
             }

@@ -411,7 +411,7 @@ struct BackupExportSheet: View {
                     SecureField("Passphrase (8 or more characters)", text: $pass)
                     SecureField("Type it again", text: $pass2)
                 } footer: {
-                    Text("There is no way to recover a forgotten passphrase.")
+                    Text("A forgotten passphrase can't be recovered.")
                 }
                 Section {
                     Toggle("Include recently played", isOn: $withRecents)

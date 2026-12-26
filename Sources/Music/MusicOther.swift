@@ -139,55 +139,6 @@ struct VSlider: View {
     }
 }
 
-struct EqualizerScreen: View {
-    @EnvironmentObject var player: MusicPlayer
-    @EnvironmentObject var st: MusicSettings
-
-    var body: some View {
-        VStack(spacing: 0) {
-            MusicTopBar("Equalizer")
-            Menu {
-                ForEach(Array(MusicPlayer.presets.enumerated()), id: \.offset) { i, p in Button(p.0) { player.setPreset(i) } }
-            } label: {
-                Text(MusicPlayer.presets.indices.contains(player.eqPreset) ? MusicPlayer.presets[player.eqPreset].0 : "Custom")
-                    .font(.system(size: 20)).foregroundStyle(Color.ink).frame(maxWidth: .infinity).frame(height: 56)
-                    .background(RoundedRectangle(cornerRadius: 28).fill(Color.ink.opacity(0.08)))
-            }
-            .padding(.horizontal, 24).padding(.vertical, 12)
-
-            HStack(spacing: 0) {
-                ForEach(0..<5, id: \.self) { b in
-                    VStack {
-                        Text(String(format: "%.1f", player.eqLevels[b])).font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65))
-                        VSlider(value: player.eqLevels[b], min: -12, max: 12, color: st.accentColor) { player.setBand(b, $0) }
-                            .padding(.vertical, 8)
-                        Text(MusicPlayer.eqLabels[b]).font(.system(size: 14)).foregroundStyle(Color.ink.opacity(0.65))
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-            .padding(.horizontal, 8)
-            Divider().overlay(Color.ink.opacity(0.15)).padding(.top, 12)
-            effect("Bass", value: player.bass) { player.setBass($0) }
-            effect("3D", value: player.virt) { player.setVirt($0) }
-            Spacer().frame(height: 8)
-        }
-    }
-
-    private func effect(_ label: String, value: Int, _ set: @escaping (Int) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.system(size: 15)).foregroundStyle(Color.ink)
-                .padding(.horizontal, 14).padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 16).fill(Color.ink.opacity(0.08)))
-            HStack {
-                Slider(value: Binding(get: { Double(value) }, set: { set(Int($0)) }), in: 0...100)
-                Text("\(value)").font(.system(size: 15)).foregroundStyle(Color.ink.opacity(0.65)).frame(width: 36)
-            }
-        }
-        .padding(.horizontal, 20).padding(.vertical, 4)
-    }
-}
-
 // MARK: - settings
 
 struct SettingsScreen: View {
@@ -208,72 +159,11 @@ struct SettingsScreen: View {
             MusicTopBar("Settings")
             ScrollView {
                 VStack(spacing: 0) {
-                    section("Look")
-                    row("Theme") {
-                        HStack(spacing: 10) {
-                            ForEach(Array(Accents.all.enumerated()), id: \.offset) { i, a in
-                                Circle().fill(a.1).frame(width: 28, height: 28)
-                                    .overlay(Circle().stroke(.white, lineWidth: st.accent == i ? 2.5 : 0))
-                                    .onTapGesture { st.accent = i }
-                            }
-                        }
-                    }
-                    row("Background") {
-                        Picker("", selection: $st.bgMode) { Text("Album art").tag(0); Text("Black").tag(1); Text("Picture").tag(2); Text("White").tag(3) }.labelsHidden()
-                    }
-                    if st.bgMode == 2 {
-                        PhotosPicker("Choose picture", selection: $photo, matching: .images).padding(.vertical, 8)
-                            .onChange(of: photo) { _, p in Task { if let d = try? await p?.loadTransferable(type: Data.self) { st.bgImage = UIImage(data: d)?.preparingThumbnail(of: CGSize(width: 2420, height: 2420))?.jpegData(compressionQuality: 0.85) } } }
-                    }
-                    row("Volume swipe, right edge") { Toggle("", isOn: $volumeSwipe).labelsHidden() }
-                    row("Start screen") {
-                        Picker("", selection: $st.startScreen) {
-                            Text("Playlists").tag(0); Text("Songs").tag(1); Text("Artists").tag(2); Text("Folders").tag(3)
-                            if st.infinity { Text("∞").tag(4) }
-                            Text("Online").tag(5)
-                        }.labelsHidden()
-                    }
-                    section("Library")
-                    row("Hide short clips") {
-                        Picker("", selection: $st.minSecs) {
-                            Text("Off").tag(0); Text("15 s").tag(15); Text("30 s").tag(30); Text("60 s").tag(60); Text("120 s").tag(120)
-                        }.labelsHidden()
-                    }
-                    tap("Choose folders") { sheet = .folders }
-                    tap("Clean names") { ui.cleanDlg = true }
-                    row("Fast-forward / rewind") {
-                        Picker("", selection: $st.ffSecs) {
-                            Text("5 s").tag(5); Text("10 s").tag(10); Text("15 s").tag(15); Text("30 s").tag(30)
-                        }.labelsHidden()
-                    }
-                    tap("Lyrics sources") { sheet = .lyrics }
-                    tap("Online sources") { ui.push(.onlineSources) }
-                    section("Covers")
-                    row("Use my photos for songs without art") { Toggle("", isOn: $st.useInfinityPhotos).labelsHidden() }
-                    if st.useInfinityPhotos {
-                        ForEach(Array(st.infinityFolders.enumerated()), id: \.offset) { i, d in
-                            HStack {
-                                Text(folderName(d)).foregroundStyle(Color.ink).lineLimit(1)
-                                Spacer()
-                                Button { st.infinityFolders.remove(at: i) } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)) }
-                            }.padding(.horizontal, 24).padding(.vertical, 8)
-                        }
-                        tap("Add photo folder") { pickFolder = true }
-                    }
-                    section("∞ gallery")
-                    row("Show the ∞ tab") { Toggle("", isOn: $st.infinity).labelsHidden() }
-                    if st.infinity {
-                        row("Display names in ∞") {
-                            Picker("", selection: $st.infinityNames) {
-                                ForEach(0..<3, id: \.self) { Text(InfinityNames.labels[$0]).tag($0) }
-                            }.labelsHidden()
-                        }
-                        row("Tiles at once: \(st.infinityDensity)") {
-                            Slider(value: Binding(get: { Double(st.infinityDensity) }, set: { st.infinityDensity = Int($0) }), in: 8...36, step: 1).frame(width: 200)
-                        }
-                    }
-                    section("About")
-                    tap("About") { sheet = .about }
+                    lookSection
+                    playbackSection
+                    librarySection
+                    onlineSection
+                    appSection
                 }
             }
             MiniPlayer()
@@ -292,6 +182,124 @@ struct SettingsScreen: View {
                 if let b = try? url.bookmarkData() { st.infinityFolders.append(b); ui.toast("Photo folder added") }
             }
         }
+    }
+
+    @ViewBuilder private var lookSection: some View {
+                    section("Look")
+                    row("View") {
+                        Picker("", selection: Binding(get: { st.songsOrbit ? 2 : (st.songsGrid ? 1 : 0) },
+                                                      set: { v in st.songsOrbit = v == 2; st.songsGrid = v == 1 })) {
+                            Text("List").tag(0); Text("Grid").tag(1); Text("Orbit").tag(2)
+                        }.labelsHidden()
+                    }
+                    .modifier(SwipeChoices(choices: choices0))
+                    row("Background") {
+                        Picker("", selection: $st.bgMode) { Text("Album art").tag(0); Text("Black").tag(1); Text("Picture").tag(2); Text("White").tag(3) }.labelsHidden()
+                    }
+                    .modifier(SwipeChoices(choices: choices1))
+                    if st.bgMode == 2 {
+                        PhotosPicker("Choose picture", selection: $photo, matching: .images).padding(.vertical, 8)
+                            .onChange(of: photo) { _, p in Task { if let d = try? await p?.loadTransferable(type: Data.self) { st.bgImage = UIImage(data: d)?.preparingThumbnail(of: CGSize(width: 2420, height: 2420))?.jpegData(compressionQuality: 0.85) } } }
+                    }
+                    row("Theme") {
+                        HStack(spacing: 10) {
+                            ForEach(Array(Accents.all.enumerated()), id: \.offset) { i, a in
+                                Circle().fill(a.1).frame(width: 28, height: 28)
+                                    .overlay(Circle().stroke(.white, lineWidth: st.accent == i ? 2.5 : 0))
+                                    .onTapGesture { st.accent = i }
+                            }
+                        }
+                    }
+    }
+
+    @ViewBuilder private var playbackSection: some View {
+                    section("Playback")
+                    tap("Equalizer") { ui.push(.eq) }
+                    row("Volume swipe, right edge") { Toggle("", isOn: $volumeSwipe).labelsHidden() }
+                    row("Fast-forward / rewind") {
+                        Picker("", selection: $st.ffSecs) {
+                            Text("5 s").tag(5); Text("10 s").tag(10); Text("15 s").tag(15); Text("30 s").tag(30)
+                        }.labelsHidden()
+                    }
+                    .modifier(SwipeChoices(choices: choices2))
+    }
+
+    @ViewBuilder private var librarySection: some View {
+                    section("Library")
+                    tap("Choose folders") { sheet = .folders }
+                    row("Hide short clips") {
+                        Picker("", selection: $st.minSecs) {
+                            Text("Off").tag(0); Text("15 s").tag(15); Text("30 s").tag(30); Text("60 s").tag(60); Text("120 s").tag(120)
+                        }.labelsHidden()
+                    }
+                    .modifier(SwipeChoices(choices: choices3))
+                    tap("Clean names") { ui.cleanDlg = true }
+                    tap("Lyrics sources") { sheet = .lyrics }
+                    row("Use my photos for songs without art") { Toggle("", isOn: $st.useInfinityPhotos).labelsHidden() }
+                    if st.useInfinityPhotos {
+                        ForEach(Array(st.infinityFolders.enumerated()), id: \.offset) { i, d in
+                            HStack {
+                                Text(folderName(d)).foregroundStyle(Color.ink).lineLimit(1)
+                                Spacer()
+                                Button { st.infinityFolders.remove(at: i) } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)) }
+                            }.padding(.horizontal, 24).padding(.vertical, 8)
+                        }
+                        tap("Add photo folder") { pickFolder = true }
+                    }
+    }
+
+    @ViewBuilder private var onlineSection: some View {
+                    section("Online")
+                    tap("Online sources") { ui.push(.onlineSources) }
+    }
+
+    @ViewBuilder private var appSection: some View {
+                    section("App")
+                    row("Start screen") {
+                        Picker("", selection: $st.startScreen) {
+                            Text("Playlists").tag(0); Text("Songs").tag(1); Text("Artists").tag(2); Text("Folders").tag(3)
+                            if st.infinity { Text("∞").tag(4) }
+                            Text("Online").tag(5)
+                        }.labelsHidden()
+                    }
+                    .modifier(SwipeChoices(choices: startChoices))
+                    row("Show the ∞ tab") { Toggle("", isOn: $st.infinity).labelsHidden() }
+                    if st.infinity {
+                        row("Display names in ∞") {
+                            Picker("", selection: $st.infinityNames) {
+                                ForEach(0..<3, id: \.self) { Text(InfinityNames.labels[$0]).tag($0) }
+                            }.labelsHidden()
+                        }
+                        row("Tiles at once: \(st.infinityDensity)") {
+                            Slider(value: Binding(get: { Double(st.infinityDensity) }, set: { st.infinityDensity = Int($0) }), in: 8...36, step: 1).frame(width: 200)
+                        }
+                    }
+                    tap("About") { sheet = .about }
+    }
+
+    private var choices0: [(String, Bool, () -> Void)] {
+        [("List", !st.songsOrbit && !st.songsGrid, { st.songsOrbit = false; st.songsGrid = false }),
+                                                     ("Grid", !st.songsOrbit && st.songsGrid, { st.songsOrbit = false; st.songsGrid = true }),
+                                                     ("Orbit", st.songsOrbit, { st.songsOrbit = true; st.songsGrid = false })]
+    }
+
+    private var choices1: [(String, Bool, () -> Void)] {
+        [("Art", st.bgMode == 0, { st.bgMode = 0 }), ("Black", st.bgMode == 1, { st.bgMode = 1 }), ("Picture", st.bgMode == 2, { st.bgMode = 2 }), ("White", st.bgMode == 3, { st.bgMode = 3 })]
+    }
+
+    private var choices2: [(String, Bool, () -> Void)] {
+        [5, 10, 15, 30].map { v in ("\(v) s", st.ffSecs == v, { st.ffSecs = v }) }
+    }
+
+    private var choices3: [(String, Bool, () -> Void)] {
+        [0, 15, 30, 60, 120].map { v in (v == 0 ? "Off" : "\(v) s", st.minSecs == v, { st.minSecs = v }) }
+    }
+
+    private var startChoices: [(String, Bool, () -> Void)] {
+        var tabs: [(String, Int)] = [("Playlists", 0), ("Songs", 1), ("Artists", 2), ("Folders", 3)]
+        if st.infinity { tabs.append(("∞", 4)) }
+        tabs.append(("Online", 5))
+        return tabs.map { t in (t.0, st.startScreen == t.1, { st.startScreen = t.1 }) }
     }
 
     private func folderName(_ d: Data) -> String {
@@ -339,7 +347,7 @@ struct FoldersSheet: View {
                 Button("Add a music folder or songs…") { dismiss(); ui.addMusic = true }
                 let linked = LinkedMedia.all("music")
                 if !linked.isEmpty {
-                    Section("Linked (played where they are, not copied)") {
+                    Section("Linked") {
                         ForEach(linked) { l in
                             HStack {
                                 Image(systemName: l.isDir ? "folder" : "music.note")
@@ -447,7 +455,7 @@ struct MusicDialogs: View {
                     if let s = ui.renameAsk { TitleCleaner.rename(s, to: text); lib.refreshNames() }
                     text = ""
                 }
-            } message: { Text("Only changes how the name is shown here. The file isn't touched.") }
+            } message: { Text("The file isn't renamed.") }
             .onChange(of: ui.renameAsk) { _, s in if let s { text = s.title } }
             .onChange(of: ui.newPlaylistFor?.id) { _, _ in text = "" }
             .onChange(of: ui.newOnlinePlaylistFor?.id) { _, _ in text = "" }

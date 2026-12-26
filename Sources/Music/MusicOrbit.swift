@@ -149,6 +149,8 @@ private struct OrbitRing: View, Animatable {
         let tint: Color = current ? Color.green : index == 0 ? .red : Color.ink
         return HStack(spacing: 14) {
             s.art(cover)
+                .modifier(ArrivalRipple(active: centre, size: cover))
+                .background { if current && playing { FerroFluid(cover: cover) } }
                 .overlay(Circle().stroke(st.bgMode == 1 ? AnyShapeStyle(Color.white.opacity(0.25)) : AnyShapeStyle(.ultraThinMaterial), lineWidth: 4))
                 .overlay { if sel.on { SelectDot(picked: s.picked()) } }
                 .onTapGesture { if sel.on { s.toggleSel() } else if centre { ui.push(.now) } else { turn(index) } }
@@ -178,6 +180,7 @@ private struct OrbitRing: View, Animatable {
             }
         }
         .contentShape(Rectangle())
+        .stretchable(lead: max(0, cover - 24))
         .onTapGesture { if sel.on { s.toggleSel() } else { turn(index) } }
         .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { s.beginSel() } }
     }

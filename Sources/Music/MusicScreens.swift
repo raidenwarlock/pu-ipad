@@ -223,6 +223,8 @@ struct MainScreen: View {
     @State private var showSwitch = false
 
     private var pages: [Int] { st.infinity ? [4, 0, 1, 5, 2, 3] : [0, 1, 5, 2, 3] }
+    @State private var arcOpen = false
+    @State private var viewPick = false
     private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞", "ONLINE"]
     private var current: Int { pageId ?? startId }
     private var onInf: Bool { current == 4 && st.infinity }
@@ -236,8 +238,13 @@ struct MainScreen: View {
                 pager
                 if onInf { infOverlays.environment(\.colorScheme, .dark) }
                 if current == 1 && !sorted.isEmpty && !onInf {
-                    VStack { Spacer(); HStack { Spacer()
+                    VStack { Spacer(); HStack {
+                        if !st.songsOrbit { Spacer() }
                         ShuffleFab { player.shuffleAll(sorted) }.padding(16)
+                        if st.songsOrbit {
+                            Spacer()
+                            TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }.padding(16)
+                        }
                     } }
                 }
             }
@@ -256,6 +263,12 @@ struct MainScreen: View {
         .animation(.easeInOut(duration: 0.3), value: onInf)
         .overlay(alignment: .topLeading) { infSwitchButton }
         .overlay { switcherOverlay }
+        .overlay { if arcOpen { ArcMenu(tiles: arcTiles) { arcOpen = false } } }
+        .confirmationDialog("View", isPresented: $viewPick) {
+            Button("List") { st.songsOrbit = false; st.songsGrid = false }
+            Button("Grid") { st.songsOrbit = false; st.songsGrid = true }
+            Button("Orbit") { st.songsOrbit = true; st.songsGrid = false }
+        }
         .onAppear {
             if pageId == nil {
                 let remembered = pages.contains(ui.mainPage) ? ui.mainPage : nil
@@ -314,9 +327,6 @@ struct MainScreen: View {
                 TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
             }
             Spacer()
-            if current == 1 && st.songsOrbit {
-                TabSwitcherButton { withAnimation(.easeInOut(duration: 0.25)) { showSwitch = true } }
-            }
             moreMenu
         }
         .padding(.leading, 20).padding(.trailing, 8)
@@ -330,24 +340,26 @@ struct MainScreen: View {
     }
 
     private var moreMenu: some View {
-        Menu {
-            if current == 1 { Picker("View", selection: Binding(
-                get: { st.songsOrbit ? 2 : st.songsGrid ? 1 : 0 },
-                set: { st.songsOrbit = $0 == 2; st.songsGrid = $0 == 1 })) {
-                Text("List").tag(0); Text("Grid").tag(1); Text("Orbit").tag(2)
-            }.pickerStyle(.menu) }
-                Button("Add music or a folder…") { ui.addMusic = true }
-                Button("Sort") { ui.sortDlg = true }
-                Button("Clean names") { ui.cleanDlg = true }
-                Button("Refresh") { lib.reload(); ui.toast("Scanning…") }
-                Button("Search") { ui.push(.search) }
-                Button("Sleep Timer") { ui.sleepDlg = true }
-                Button("Equalizer") { ui.push(.eq) }
-                Button("Settings") { ui.push(.settings) }
-                Button("Close player") { close() }
-                Button("Quit", role: .destructive) { player.stopAll() }
-            } label: { Image(systemName: "ellipsis").font(.system(size: 22, weight: .bold)).foregroundStyle(Color.ink).frame(width: 56, height: 56).contentShape(Rectangle()) }
-        .menuIndicator(.hidden)
+        Button { arcOpen = true } label: {
+            Image(systemName: "ellipsis").font(.system(size: 22, weight: .bold)).foregroundStyle(Color.ink)
+                .frame(width: 56, height: 56).contentShape(Rectangle())
+        }
+        .buttonStyle(SquishStyle())
+    }
+
+    private var arcTiles: [ArcTile] {
+        var t: [ArcTile] = []
+        if current == 1 { t.append(ArcTile(id: "View", icon: "rectangle.3.group") { viewPick = true }) }
+        t.append(ArcTile(id: "Add", icon: "folder.badge.plus") { ui.addMusic = true })
+        t.append(ArcTile(id: "Sort", icon: "arrow.up.arrow.down") { ui.sortDlg = true })
+        t.append(ArcTile(id: "Names", icon: "textformat") { ui.cleanDlg = true })
+        t.append(ArcTile(id: "Refresh", icon: "arrow.clockwise") { lib.reload(); ui.toast("Scanning…") })
+        t.append(ArcTile(id: "Search", icon: "magnifyingglass") { ui.push(.search) })
+        t.append(ArcTile(id: "Sleep", icon: "timer") { ui.sleepDlg = true })
+        t.append(ArcTile(id: "Equalizer", icon: "slider.vertical.3") { ui.push(.eq) })
+        t.append(ArcTile(id: "Settings", icon: "gearshape") { ui.push(.settings) })
+        t.append(ArcTile(id: "Exit", icon: "rectangle.portrait.and.arrow.right") { close() })
+        return t
     }
 
     private func header(onInf: Bool) -> some View {
@@ -393,7 +405,11 @@ struct MainScreen: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 0) {
                         ForEach(pages, id: \.self) { id in
-                            page(id).frame(width: geo.size.width, height: geo.size.height).id(id)
+                            page(id)
+                                .modifier(InkPage(index: pages.firstIndex(of: id) ?? 0, inf: pages.firstIndex(of: 4)))
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .zIndex(id == 4 ? 1 : 0)
+                                .id(id)
                         }
                     }
                     .scrollTargetLayout()
@@ -595,7 +611,7 @@ struct InfinitySearch: View {
     @ViewBuilder private var offlineBody: some View {
         let t = q.trimmingCharacters(in: .whitespaces)
         let hits = t.isEmpty ? [] : songs.filter { $0.title.localizedCaseInsensitiveContains(t) || $0.artist.localizedCaseInsensitiveContains(t) || $0.album.localizedCaseInsensitiveContains(t) }
-        if q.isEmpty { emptyText("Type to find a song in the Infinity space.") }
+        if q.isEmpty { emptyText("Search") }
         else if hits.isEmpty { emptyText("No matches.") }
         else {
             ScrollView {
@@ -619,7 +635,7 @@ struct InfinitySearch: View {
     @ViewBuilder private var onlineBody: some View {
         let t = q.trimmingCharacters(in: .whitespaces)
         let hits = t.isEmpty ? [] : songs.filter { $0.title.localizedCaseInsensitiveContains(t) || $0.artist.localizedCaseInsensitiveContains(t) || $0.album.localizedCaseInsensitiveContains(t) }
-        if t.isEmpty { emptyText("Type to find a song on this iPad or on the internet.") }
+        if t.isEmpty { emptyText("Search") }
         else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -767,16 +783,17 @@ struct ThemeBackdrop: View {
         .ignoresSafeArea()
         .onChange(of: st.bgMode) { old, _ in
             oldBg = old; reveal = 0.001
-            withAnimation(.easeInOut(duration: 0.8)) { reveal = 1 }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { oldBg = nil }
+            withAnimation(.easeInOut(duration: 1.1)) { reveal = 1 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) { oldBg = nil }
         }
     }
 
     private func wipe(_ mode: Int, _ size: CGSize) -> some View {
-        let d: CGFloat = max(size.width, size.height) * 2.6 * reveal
-        let hole = Circle().frame(width: d, height: d).position(x: size.width - 60, y: 60).blendMode(.destinationOut)
+        let hole = InkBlob(progress: reveal).fill(Color.black).blendMode(.destinationOut)
         let mask = Rectangle().fill(Color.black).overlay(hole).compositingGroup()
-        return layer(mode).mask(mask)
+        return layer(mode).mask(mask).overlay {
+            InkBlob(progress: reveal).stroke(st.accentColor.opacity(sin(Double.pi * Double(min(reveal, 1)))), lineWidth: 3)
+        }
     }
 
     @ViewBuilder private func layer(_ m: Int) -> some View {
@@ -938,6 +955,7 @@ struct SongRow: View {
         .contentShape(Rectangle())
         .onTapGesture { if sel.on { sel.toggle(song) } else { player.playList(list, start: index) } }
         .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { sel.begin(song) } }
+        .stretchable()
         .modifier(RowSwipe(on: swipe, playlist: playlist, song: song))
     }
 }
@@ -965,17 +983,18 @@ struct SongMenu: View {
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var ui: MusicUI
 
-    var body: some View {
-        Menu {
-            Button("Play next") { player.playNext(song); ui.toast("Playing next") }
-            Button("Add to queue") { player.addToQueue(song); ui.toast("Added to queue") }
-            Button("Add to playlist") { ui.addTo = song }
-            if let playlist { Button("Remove from playlist") { st.removeFromPlaylist(playlist, song.id) } }
-            Button("Rename") { ui.renameAsk = song }
-            Button("Delete", role: .destructive) { ui.deleteAsk = song }
-        } label: {
-            Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(Color.ink.opacity(0.6)).frame(width: 48, height: 48)
-        }
+    var body: some View { RowMenu(actions: actions) }
+
+    private var actions: [PillAction] {
+        var a: [PillAction] = [
+            PillAction(id: "Next", icon: "text.insert") { player.playNext(song); ui.toast("Playing next") },
+            PillAction(id: "Queue", icon: "text.append") { player.addToQueue(song); ui.toast("Added to queue") },
+            PillAction(id: "Playlist", icon: "plus") { ui.addTo = song },
+        ]
+        if let playlist { a.append(PillAction(id: "Remove", icon: "minus.circle") { st.removeFromPlaylist(playlist, song.id) }) }
+        a.append(PillAction(id: "Rename", icon: "pencil") { ui.renameAsk = song })
+        a.append(PillAction(id: "Delete", icon: "trash", tint: .red) { ui.deleteAsk = song })
+        return a
     }
 }
 

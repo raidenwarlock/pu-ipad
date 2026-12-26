@@ -23,6 +23,7 @@ struct NowPlayingScreen: View {
     @State private var showLyrics = false
     @State private var showQueue = false
     @State private var lyrics: LyricsState = .loading
+    @State private var hearts = 0
     @State private var lyricDelay = 0
     @State private var lyricsReload = 0
 
@@ -88,7 +89,7 @@ struct NowPlayingScreen: View {
                     header
                     splitCover(s)
                     card.padding(.top, 4)
-                    actions.padding(.top, 8).padding(.bottom, 12)
+                    ActionDrawer { actions }.padding(.bottom, 12)
                 }
                 .frame(width: root.size.width * 0.44)
                 rightPane(s)
@@ -107,7 +108,7 @@ struct NowPlayingScreen: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 4)
 
-            actions.padding(.top, 8).padding(.bottom, 12)
+            ActionDrawer { actions }.padding(.bottom, 12)
         }
         .padding(.horizontal, 24)
         }
@@ -168,7 +169,13 @@ struct NowPlayingScreen: View {
                             Thumb(song: song, size: cover, px: 600, corner: 20)
                                 .frame(width: cover, height: cover)
                                 .padding(2).drawingGroup().padding(-2)     // smooths the tilted edges
+                                .modifier(HeartOnDoubleTap(trigger: i == page ? hearts : 0))
                                 .id(i)
+                                .onTapGesture(count: 2) {
+                                    guard i == page else { return }
+                                    if !st.isFav(song.id) { st.toggleFav(song.id) }
+                                    hearts += 1
+                                }
                                 .onTapGesture { if i != page { withAnimation { page = i } } }
                                 .visualEffect { content, proxy in
                                     // v: 0 = centred, ±1 = the next cover, ±2 = the one after
@@ -358,7 +365,7 @@ struct OnlineNowPlayingView: View {
                     notes
                     splitCover(s)
                     card.padding(.top, 4)
-                    actions.padding(.top, 8).padding(.bottom, 12)
+                    ActionDrawer { actions }.padding(.bottom, 12)
                 }
                 .frame(width: root.size.width * 0.44)
                 rightPane(s)
@@ -377,7 +384,7 @@ struct OnlineNowPlayingView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 4)
 
-            actions.padding(.top, 8).padding(.bottom, 12)
+            ActionDrawer { actions }.padding(.bottom, 12)
         }
         .padding(.horizontal, 24)
         }
@@ -560,7 +567,7 @@ struct LyricsPanel: View {
             case .loading:
                 Text("Looking for lyrics…").foregroundStyle(Color.ink.opacity(0.6)).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .none:
-                Text("No lyrics found for this song.\nPut a .lrc file with the same name next to it, add a lyrics source in Settings, or check your internet.")
+                Text("No lyrics found")
                     .font(.system(size: 14)).multilineTextAlignment(.center).foregroundStyle(Color.ink.opacity(0.6))
                     .padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .found(let lines, let synced):
@@ -589,7 +596,9 @@ struct LyricsPanel: View {
                         .onChange(of: cur) { _, c in if synced && c >= 0 { withAnimation(.easeInOut(duration: 0.35)) { proxy.scrollTo(c, anchor: .center) } } }
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.14),
+                                             .init(color: .black, location: 0.86), .init(color: .clear, location: 1)],
+                                     startPoint: .top, endPoint: .bottom))
             }
             if case .loading = state {} else {
                 Button { picker = true } label: {
@@ -645,7 +654,7 @@ struct LyricsPicker: View {
         NavigationStack {
             List {
                 if let side = Lyrics.sidecar(song) {
-                    Text("These lyrics come from \(side.lastPathComponent), next to the song. Delete or rename that file first, then choose here.")
+                    Text("Using \(side.lastPathComponent). Remove that file to choose here.")
                         .font(.footnote).foregroundStyle(.red)
                 }
                 if let msg { Text(msg).font(.footnote).foregroundStyle(.red) }
@@ -691,6 +700,8 @@ private final class DiscState {
     var omega: Double = 0
     var held = false
     var last: TimeInterval = 0
+    var touch = CGPoint.zero
+    var splash: Double = 0
     // gesture bookkeeping
     var lastAng: Double = 0
     var lastT: Date = .distantPast
@@ -783,6 +794,7 @@ struct NowPlayingCard: View {
         let d = disc
         let dt = d.last == 0 ? 0 : min(now - d.last, 0.05)
         d.last = now
+        d.splash = d.held ? min(1, d.splash + dt / 0.09) : max(0, d.splash - dt / 1.3)
         if !d.held {
             let target: Double = playing ? 200 : 0
             let tau: Double = abs(d.omega) > abs(target) ? (playing ? 0.45 : 0.2) : 0.22
@@ -825,6 +837,12 @@ struct NowPlayingCard: View {
             }
             .frame(width: diameter, height: diameter)
             .rotationEffect(.degrees(disc.rot))
+            .drawingGroup()
+            .layerEffect(
+                ShaderLibrary.puRipple(.float2(CGSize(width: diameter, height: diameter)), .float2(disc.touch),
+                                       .float(Float(disc.last.truncatingRemainder(dividingBy: 1000))),
+                                       .float(playing ? 1.4 : 0), .float(Float(disc.splash * 6))),
+                maxSampleOffset: CGSize(width: 14, height: 14), isEnabled: playing || disc.splash > 0.01)
 
             tonearm(diameter)
         }
@@ -861,6 +879,7 @@ struct NowPlayingCard: View {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
                 let d = disc
+                d.touch = v.location
                 let cx = diameter / 2, cy = diameter / 2
                 func angle(_ p: CGPoint) -> Double { atan2(Double(p.y - cy), Double(p.x - cx)) * 180 / .pi }
                 if !d.held {

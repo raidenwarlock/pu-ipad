@@ -5,9 +5,10 @@ import SwiftUI
 struct SwitcherGlyph: View {
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Color.ink.opacity(0.35)).frame(width: 16, height: 11).offset(y: -6)
-            RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Color.ink.opacity(0.6)).frame(width: 20, height: 11).offset(y: -1)
-            RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Color.ink).frame(width: 24, height: 11).offset(y: 5)
+            ForEach(0..<4, id: \.self) { i in
+                Circle().fill(i == 1 ? Color.green : Color.ink.opacity(0.85)).frame(width: 5.5, height: 5.5)
+                    .offset(x: i % 2 == 0 ? -5 : 5, y: i < 2 ? -5 : 5)
+            }
         }.frame(width: 48, height: 48)
     }
 }

@@ -34,7 +34,7 @@ struct ShuffleFab: View {
             Image(systemName: "shuffle").font(.system(size: 22)).foregroundStyle(Color.ink)
                 .rotationEffect(.degrees(Double(spin) * 360))
                 .animation(.spring(response: 0.6, dampingFraction: 0.7), value: spin)
-                .frame(width: 56, height: 56).background(Circle().fill(Color.ink.opacity(0.18)))
+                .frame(width: 56, height: 56).contentShape(Circle())
         }
         .buttonStyle(SquishStyle())
     }

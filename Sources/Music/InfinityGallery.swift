@@ -416,7 +416,10 @@ final class GalleryUIView: UIView, UIGestureRecognizerDelegate {
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
         hold.minimumPressDuration = 0
         hold.cancelsTouchesInView = false
-        for g in [tap, p1, p2, pinch, hold] as [UIGestureRecognizer] { g.delegate = self; addGestureRecognizer(g) }
+        let turnOver = UILongPressGestureRecognizer(target: self, action: #selector(flipHeld(_:)))
+        turnOver.minimumPressDuration = 0.5
+        turnOver.cancelsTouchesInView = false
+        for g in [tap, p1, p2, pinch, hold, turnOver] as [UIGestureRecognizer] { g.delegate = self; addGestureRecognizer(g) }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -470,6 +473,7 @@ final class GalleryUIView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         guard let f = field else { return }
+        if lifted != nil { drop(); return }
         let t = f.hit(g.location(in: self))
         if t == nil { f.sel = nil }
         else if t === f.sel {
@@ -481,12 +485,84 @@ final class GalleryUIView: UIView, UIGestureRecognizerDelegate {
     @objc private func pan1(_ g: UIPanGestureRecognizer) {
         guard let f = field else { return }
         switch g.state {
-        case .began: f.dragging = true
+        case .began:
+            // a drag that starts on the chosen cover tilts that one cover; anything else moves the field
+            let move = g.translation(in: self), now = g.location(in: self)
+            let start = CGPoint(x: now.x - move.x, y: now.y - move.y)
+            if let t = f.sel, t.rect.contains(start) { lift(t, f); tilting = true }
+            else { drop(); f.dragging = true }
         case .changed:
-            let t = g.translation(in: self); g.setTranslation(.zero, in: self)
-            f.pan(t.x, t.y)
-        default: f.dragging = false
+            let t = g.translation(in: self)
+            if tilting, let v = lifted {
+                let yaw = max(-0.95, min(0.95, t.x / max(v.bounds.width, 1)))
+                let pitch = max(-0.95, min(0.95, -t.y / max(v.bounds.height, 1)))
+                var m = CATransform3DIdentity
+                m.m34 = -1 / 700
+                m = CATransform3DRotate(m, pitch, 1, 0, 0)
+                m = CATransform3DRotate(m, yaw, 0, 1, 0)
+                v.layer.transform = m
+            } else {
+                g.setTranslation(.zero, in: self)
+                f.pan(t.x, t.y)
+            }
+        default:
+            f.dragging = false
+            if tilting {
+                tilting = false
+                let v = lifted
+                UIView.animate(withDuration: 0.55, delay: 0, usingSpringWithDamping: 0.45, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
+                    v?.layer.transform = CATransform3DIdentity
+                } completion: { _ in if self.lifted === v { self.drop() } }
+            }
         }
+    }
+
+    // MARK: lifting one cover off the field
+
+    private var lifted: UIImageView?
+    private var tilting = false
+
+    /// Replaces a drawn tile with a real layer, which can be turned in three dimensions.
+    private func lift(_ t: GTile, _ f: GalleryField) {
+        drop()
+        let box = t.rect.insetBy(dx: -t.rect.width * 0.04 - 3, dy: -t.rect.height * 0.04 - 3)
+        if box.width < 2 || box.height < 2 { return }
+        let image = UIGraphicsImageRenderer(bounds: box).image { c in drawTile(c.cgContext, t, f, picked: true) }
+        let v = UIImageView(image: image)
+        v.frame = box
+        addSubview(v)
+        lifted = v
+        liftedTile = t
+        f.vx = 0; f.vy = 0; f.vz = 0
+        setNeedsDisplay()
+    }
+
+    private func drop() {
+        lifted?.removeFromSuperview()
+        lifted = nil
+        liftedTile = nil
+        setNeedsDisplay()
+    }
+
+    private var liftedTile: GTile?
+
+    /// Holding a cover turns it over to show what it is; a tap anywhere turns it away again.
+    @objc private func flipHeld(_ g: UILongPressGestureRecognizer) {
+        guard g.state == .began, let f = field, let t = f.hit(g.location(in: self)), !t.secret else { return }
+        f.sel = t
+        lift(t, f)
+        guard let v = lifted else { return }
+        let size = v.bounds.size
+        let back = UIGraphicsImageRenderer(size: size).image { _ in
+            accent.setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size).insetBy(dx: 3, dy: 3), cornerRadius: 10).fill()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: max(11, min(18, size.width / 11)), weight: .semibold),
+                .foregroundColor: UIColor.black,
+            ]
+            (t.lines.joined(separator: " ") as NSString).draw(in: CGRect(x: 14, y: 14, width: size.width - 28, height: size.height - 28), withAttributes: attrs)
+        }
+        UIView.transition(with: v, duration: 0.55, options: .transitionFlipFromRight) { v.image = back }
     }
 
     @objc private func pan2(_ g: UIPanGestureRecognizer) {
@@ -523,8 +599,8 @@ final class GalleryUIView: UIView, UIGestureRecognizerDelegate {
         guard let ctx = UIGraphicsGetCurrentContext(), let f = field else { return }
         ctx.setFillColor(UIColor.black.cgColor); ctx.fill(rect)
         f.project()
-        for t in f.order where t !== f.sel { drawTile(ctx, t, f, picked: false) }
-        if let s = f.sel { drawTile(ctx, s, f, picked: true) }
+        for t in f.order where t !== f.sel && t !== liftedTile { drawTile(ctx, t, f, picked: false) }
+        if let s = f.sel, s !== liftedTile { drawTile(ctx, s, f, picked: true) }
     }
 
     private func drawTile(_ ctx: CGContext, _ t: GTile, _ f: GalleryField, picked: Bool) {

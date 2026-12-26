@@ -116,20 +116,12 @@ struct SelectionBarHost: View {
         VStack {
             Spacer()
             if sel.on {
+                HStack { SelectionStack(accent: st.accentColor); Spacer() }
+                    .padding(.horizontal, 32).padding(.bottom, -60)
+                    .allowsHitTesting(false)
+                    .transition(.scale.combined(with: .opacity))
                 HStack(spacing: 14) {
                     Button { sel.clear() } label: { Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).frame(width: 36, height: 36) }
-                    ZStack {
-                        ForEach(Array(sel.local.suffix(3).enumerated()), id: \.element.id) { i, s in
-                            Thumb(song: s, size: 30, px: 64, corner: 8).offset(x: CGFloat(i) * 12)
-                                .transition(.scale.combined(with: .move(edge: .bottom)))
-                        }
-                        ForEach(Array(sel.online.suffix(max(0, 3 - sel.local.count)).enumerated()), id: \.element.id) { i, s in
-                            OnlineThumb(url: s.artwork, size: 30, corner: 8).offset(x: CGFloat(min(sel.local.count, 3) + i) * 12)
-                                .transition(.scale.combined(with: .move(edge: .bottom)))
-                        }
-                    }
-                    .frame(width: 30 + 24, height: 30, alignment: .leading)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.65), value: sel.count)
                     Text("\(sel.count) selected").font(.system(size: 15, weight: .semibold))
                     Spacer()
                     Button { showAdd = true } label: {
@@ -241,7 +233,7 @@ struct MixedDetailScreen: View {
         return ZStack(alignment: .bottomTrailing) { VStack(spacing: 0) {
             MusicTopBar(name) { ViewMenu(allowGrid: false) }
             HStack { Spacer(); Text("\(list.count) song\(list.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.65)) }.padding(.horizontal, 16).padding(.vertical, 4)
-            if list.isEmpty { EmptyNote("Nothing here yet.\nHold a song, pick some, and add them to this playlist.") }
+            if list.isEmpty { EmptyNote("Nothing here yet") }
             else if st.songsOrbit {
                 OrbitCore(
                     items: list.map { r in
@@ -250,11 +242,11 @@ struct MixedDetailScreen: View {
                                     if let s = r.local { return AnyView(Thumb(song: s, size: d, px: 256, corner: d / 2)) }
                                     return AnyView(OnlineThumb(url: r.song.artwork, size: d, corner: d / 2))
                                   },
-                                  menu: AnyView(Menu {
-                                      Button("Play next") { online.playNext(r.song) }
-                                      Button("Add to queue") { online.addToQueue(r.song) }
-                                      Button("Remove from playlist", role: .destructive) { mixed.remove(name, r.item.id) }
-                                  } label: { Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(Color.ink.opacity(0.6)).frame(width: 44, height: 44) }),
+                                  menu: AnyView(RowMenu(actions: [
+                                    PillAction(id: "Next", icon: "text.insert") { online.playNext(r.song) },
+                                    PillAction(id: "Queue", icon: "text.append") { online.addToQueue(r.song) },
+                                    PillAction(id: "Remove", icon: "trash", tint: .red) { mixed.remove(name, r.item.id) },
+                                ])),
                                   picked: { false }, toggleSel: {}, beginSel: {})
                     },
                     currentKey: online.active ? online.current?.id : nil,
@@ -281,17 +273,16 @@ struct MixedDetailScreen: View {
                                 Spacer()
                                 if hot && online.loading { PumaLoader(size: 22) }
                                 Image(systemName: r.local != nil ? "internaldrive" : "globe").font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.35))
-                                Menu {
-                                    Button("Play next") { online.playNext(r.song) }
-                                    Button("Add to queue") { online.addToQueue(r.song) }
-                                    Button("Remove from playlist", role: .destructive) { mixed.remove(name, r.item.id) }
-                                } label: {
-                                    Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(Color.ink.opacity(0.6)).frame(width: 48, height: 48)
-                                }
+                                RowMenu(actions: [
+                                    PillAction(id: "Next", icon: "text.insert") { online.playNext(r.song) },
+                                    PillAction(id: "Queue", icon: "text.append") { online.addToQueue(r.song) },
+                                    PillAction(id: "Remove", icon: "trash", tint: .red) { mixed.remove(name, r.item.id) },
+                                ])
                             }
                             .padding(.leading, 12).padding(.vertical, 6)
                             .contentShape(Rectangle())
                             .onTapGesture { let q = playable(list); if let k = q.firstIndex(where: { $0.id == r.song.id }) { online.play(q, start: k) } }
+                            .stretchable()
                             .swipeAct("trash") { mixed.remove(name, r.item.id) }
                         }
                     }.padding(.bottom, 80)

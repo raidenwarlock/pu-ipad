@@ -63,10 +63,10 @@ struct OnlineSource: Identifiable, Hashable {
 enum OnlinePrefs {
     static let presets: [(id: String, name: String, note: String)] = [
         ("audius", "Audius", "Full songs from independent artists."),
-        ("archive", "Internet Archive", "Full tracks: free and public-domain music, old recordings, live shows."),
+        ("archive", "Internet Archive", "Free and public-domain music"),
         ("ccmixter", "ccMixter", "Full tracks: free Creative Commons remixes and songs."),
-        ("jamendo", "Jamendo", "Full tracks from independent artists. Needs a free client ID from developer.jamendo.com."),
-        ("itunes", "iTunes previews", "30 second clips only. Handy for finding a song's name; the full song is looked up in the sources above when you play it."),
+        ("jamendo", "Jamendo", "Needs a free client ID"),
+        ("itunes", "iTunes previews", "30 second clips"),
     ]
     static func key(_ id: String) -> String { "music_preset_" + id }
     static func enabled(_ id: String) -> Bool {
@@ -1790,19 +1790,23 @@ struct OnlineRow: View {
             Spacer()
             if hot && online.loading { PumaLoader(size: 22) }
             if song.isPreview { FullVersionButton(song: song) }
-            Menu {
-                Button("Play next") { online.playNext(song); ui.toast("Playing next") }
-                Button("Add to queue") { online.addToQueue(song); ui.toast("Added to queue") }
-                Button("Add to playlist") { ui.addToOnline = song }
-                if let playlist { Button("Remove from playlist", role: .destructive) { st.removeFromOnlinePlaylist(playlist, song.id) } }
-            } label: {
-                Image(systemName: "ellipsis").font(.system(size: 18)).foregroundStyle(Color.ink.opacity(0.6)).frame(width: 48, height: 48)
-            }
+            RowMenu(actions: actions)
         }
         .padding(.leading, 12).padding(.vertical, 6)
         .contentShape(Rectangle())
         .onTapGesture { if sel.on { sel.toggle(song) } else { online.play(list, start: index) } }
         .onLongPressGesture(minimumDuration: 0.4) { if !sel.on { sel.begin(song) } }
+        .stretchable()
+    }
+
+    private var actions: [PillAction] {
+        var a: [PillAction] = [
+            PillAction(id: "Next", icon: "text.insert") { online.playNext(song); ui.toast("Playing next") },
+            PillAction(id: "Queue", icon: "text.append") { online.addToQueue(song); ui.toast("Added to queue") },
+            PillAction(id: "Playlist", icon: "plus") { ui.addToOnline = song },
+        ]
+        if let playlist { a.append(PillAction(id: "Remove", icon: "trash", tint: .red) { st.removeFromOnlinePlaylist(playlist, song.id) }) }
+        return a
     }
 }
 
@@ -2371,7 +2375,7 @@ struct OnlineDetailScreen: View {
                 Button("Shuffle") { online.play(list.shuffled(), start: 0) }.buttonStyle(.bordered).disabled(list.isEmpty)
                 Spacer()
             }.padding(.horizontal, 16).padding(.vertical, 4)
-            if list.isEmpty { EmptyNote("No online songs here yet.\nUse ⋯ → Add to playlist on any song in the Online tab.") }
+            if list.isEmpty { EmptyNote("Nothing here yet") }
             else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 8)], spacing: 0) {
@@ -2430,7 +2434,6 @@ struct OnlineSourcesPage: View {
             ScrollView {
                 VStack(spacing: 12) {
                     card("BUILT-IN SOURCES") {
-                        note("Switch the places the Online tab searches on or off.")
                         ForEach(OnlinePrefs.presets, id: \.id) { p in
                             VStack(alignment: .leading, spacing: 3) {
                                 Toggle(p.name, isOn: Binding(get: { OnlinePrefs.enabled(p.id) }, set: { OnlinePrefs.set(p.id, $0); rev += 1 })).tint(st.accentColor)
@@ -2458,7 +2461,6 @@ struct OnlineSourcesPage: View {
                     }
 
                     card("YOUR WEBSITES") {
-                        note("A website is opened in a hidden browser: the app searches it, lists what it finds in the Online tab and plays songs from it.")
                         ForEach(OnlinePrefs.webSites) { w in
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .top) {
@@ -2480,29 +2482,24 @@ struct OnlineSourcesPage: View {
                         Button { addSite = true } label: { Label("Add a website", systemImage: "plus.circle") }.foregroundStyle(st.accentColor)
                         Divider().overlay(Color.ink.opacity(0.1))
                         Toggle("Play with the app's own player", isOn: Binding(get: { OnlinePrefs.webNative }, set: { OnlinePrefs.webNative = $0; rev += 1 })).tint(st.accentColor)
-                        note("On: the app reads the audio address from your page and plays it itself, so it keeps going with the screen off and the lock screen controls work like for any song (and a song can be saved on this iPad). If it cannot play an address, your page plays the song instead. Off: your page always plays the song.")
                     }
 
-                    card("PROTECTION") {
-                        Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 })).tint(st.accentColor)
-                        note("HTTPS links only, nothing that points into your own network, no cookies or cache, a size limit on search answers, and each song's link is checked (where it really goes, and that it is audio) before it plays.")
+                    card("DATA SAVING") {
+                        Toggle("Save data while only listening", isOn: Binding(get: { OnlinePrefs.saveData }, set: { OnlinePrefs.saveData = $0; rev += 1 })).tint(st.accentColor)
+                        Toggle("Show the video only on Wi-Fi", isOn: Binding(get: { OnlinePrefs.videoWifiOnly }, set: { OnlinePrefs.videoWifiOnly = $0; rev += 1 })).tint(st.accentColor)
                     }
 
                     card("PLAYBACK") { PlaybackCard() }
 
-                    card("DATA SAVING") {
-                        Toggle("Save data while only listening", isOn: Binding(get: { OnlinePrefs.saveData }, set: { OnlinePrefs.saveData = $0; rev += 1 })).tint(st.accentColor)
-                        note("A song from your websites is a video. While the picture is hidden it plays at the site's lowest picture quality (the sound stays), and the best quality is used again when you open the video.")
-                        Toggle("Show the video only on Wi-Fi", isOn: Binding(get: { OnlinePrefs.videoWifiOnly }, set: { OnlinePrefs.videoWifiOnly = $0; rev += 1 })).tint(st.accentColor)
-                        note("On mobile data (or Personal Hotspot, or Low Data Mode) the video panel stays closed unless you tap Show anyway.")
+                    card("PROTECTION") {
+                        Toggle("Secure streaming", isOn: Binding(get: { OnlinePrefs.secure }, set: { OnlinePrefs.secure = $0; rev += 1 })).tint(st.accentColor)
                     }
-
-                    card("BACKUP AND RESTORE") { BackupCard() }
 
                     card("FILTERS") {
                         Toggle("Block ads", isOn: Binding(get: { OnlinePrefs.adBlock }, set: { OnlinePrefs.adBlock = $0; rev += 1 })).tint(st.accentColor)
-                        note("Hides advert and sponsored clips and anything served from an ad network. On your websites it also mutes and skips adverts that the page's player plays before, in the middle of, or after a song, and the hidden browser refuses ad requests itself.")
                     }
+
+                    card("BACKUP AND RESTORE") { BackupCard() }
                 }
                 .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 100)
                 .foregroundStyle(Color.ink)

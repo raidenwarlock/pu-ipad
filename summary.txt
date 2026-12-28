@@ -1,0 +1,7 @@
+run 52206738775, commit 9b88e614552e97bdc057614c6259abbf3bb5e651
+lt step ok flag: '1'
+Build WITH the engine failed:
+/Users/runner/work/pu-ipad/pu-ipad/Sources/Music/MusicScreens.swift:1123:17: error: invalid redeclaration of 'online'
+/Users/runner/work/pu-ipad/pu-ipad/Sources/Music/MusicScreens.swift:141:46: error: cannot find 'playProblem' in scope
+/Users/runner/work/pu-ipad/pu-ipad/Sources/Music/MusicScreens.swift:93:25: error: the compiler is unable to type-check this expression in reasonable time; try breaking up the expression into distinct sub-expressions
+/Users/runner/work/pu-ipad/pu-ipad/Sources/Music/MusicWebSource.swift:381:13: error: switch must be exhaustive

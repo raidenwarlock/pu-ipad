@@ -31,6 +31,8 @@ struct WebSite: Codable, Hashable, Identifiable {
 
     fileprivate static func trimEnd(_ s: String) -> String { var t = s; while t.hasSuffix("/") { t.removeLast() }; return t }
 
+    var history: String? = nil          // the page listing recent searches, cleaned after recommendations
+
     func searchLink(_ q: String) -> String? {
         guard searchUrl.contains("{q}") || searchUrl.contains("{query}") else { return nil }
         let e = WebText.encode(q)
@@ -313,12 +315,12 @@ enum WebEngine {
     // ------------------------------------------------------------ searching
 
     /// Opens the site in the hidden browser, searches it and returns the songs found. Takes at most ~25 s.
-    static func search(_ site: WebSite, _ q: String) async -> [OnlineSong] { await runSearch(site, q) }
+    static func search(_ site: WebSite, _ q: String, onPartial: PartialResults? = nil) async -> [OnlineSong] { await runSearch(site, q, onPartial) }
 
-    private static func runSearch(_ site: WebSite, _ q: String) async -> [OnlineSong] {
+    private static func runSearch(_ site: WebSite, _ q: String, _ onPartial: PartialResults?) async -> [OnlineSong] {
         let t0 = Date()
         lastDiag = ""
-        let r = await runSearchInner(site, q)
+        let r = await runSearchInner(site, q, onPartial)
         // how this website did (shown under it in Online sources)
         if !Task.isCancelled, SecureStream.allowed(site.home) {
             let n = r.count + (colls[site.id]?.count ?? 0)
@@ -328,9 +330,9 @@ enum WebEngine {
         return r
     }
 
-    private static func runSearchInner(_ site: WebSite, _ q: String) async -> [OnlineSong] {
+    private static func runSearchInner(_ site: WebSite, _ q: String, _ onPartial: PartialResults?) async -> [OnlineSong] {
         guard SecureStream.allowed(site.home) else { return [] }
-        let first = await attempt(site, q, useSearchUrl: true)
+        let first = await attempt(site, q, useSearchUrl: true, onPartial: onPartial)
         if !first.songs.isEmpty || !(colls[site.id] ?? []).isEmpty || Task.isCancelled {
             completeBySite[site.id] = first.finished && !Task.isCancelled
             return first.songs
@@ -339,7 +341,7 @@ enum WebEngine {
         // once more, typing into the site's own search box. If that finds songs the saved page is forgotten (a good one is learned again).
         try? await Task.sleep(nanoseconds: 700_000_000)
         if Task.isCancelled { completeBySite[site.id] = false; return first.songs }
-        let again = await attempt(site, q, useSearchUrl: false)
+        let again = await attempt(site, q, useSearchUrl: false, onPartial: onPartial)
         completeBySite[site.id] = again.finished && !Task.isCancelled
         if !again.songs.isEmpty, !site.searchUrl.isEmpty, OnlinePrefs.webSites.contains(where: { $0.id == site.id }) {
             var fixed = site; fixed.searchUrl = ""
@@ -350,7 +352,7 @@ enum WebEngine {
 
     /// One search of one website in its own hidden page. `finished` = the page answered (even with nothing); false = it was too slow,
     /// failed, or a newer search of the same website replaced it.
-    private static func attempt(_ site: WebSite, _ q: String, useSearchUrl: Bool) async -> (songs: [OnlineSong], finished: Bool) {
+    private static func attempt(_ site: WebSite, _ q: String, useSearchUrl: Bool, onPartial: PartialResults? = nil) async -> (songs: [OnlineSong], finished: Bool) {
         siteGen[site.id, default: 0] += 1
         let gen = siteGen[site.id] ?? 0
         func current() -> Bool { siteGen[site.id] == gen && !Task.isCancelled }
@@ -396,11 +398,69 @@ enum WebEngine {
             case "fail":
                 lastDiag = "search failed: " + (st?["err"] as? String ?? "") + "\n" + (await s.diag())
                 return ([], false)
-            default: break
+            // the first screenful, while the page is still being scrolled for more
+            case "running":
+                if st?["partial"] as? Bool == true, let onPartial, current() {
+                    onPartial(songs(site, q, direct, st?["items"] as? [[String: Any]]))
+                }
             }
         }
         lastDiag = "timed out\n" + (await s.diag())
         return ([], false)
+    }
+
+    /// The site's search history page. remove = false: which of `terms` are listed. remove = true: presses Remove on each. nil = unreadable.
+    static func history(_ site: WebSite, _ terms: [String], remove: Bool) async -> Set<String>? {
+        let page = (site.history ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = page.isEmpty ? site.home.trimmingCharacters(in: .whitespacesAndNewlines) : page
+        if terms.isEmpty || !SecureStream.allowed(url) || !sameSite(hostOf(url), site.host) { return nil }
+        let (s, tab) = await leaseTab()
+        defer { returnTab(tab) }
+        await WebAccount.restoreIfNeeded(site)
+        s.allowHost = site.host; s.setDesktop(site.isT2)
+        _ = await s.load(url, timeout: 12)
+        let list = WebText.json(["t": terms])
+        var found = Set<String>(), misses = 0, turns = 0, read = false
+        while turns < 30 && misses < 4 {
+            turns += 1
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let raw = await s.evalString("(window.__pu?__pu.history((\(list)).t,\(remove)):null)"),
+                  let data = raw.data(using: .utf8), let a = try? JSONSerialization.jsonObject(with: data) as? [String] else {
+                s.inject(); misses += 1; continue
+            }
+            read = true
+            found.formUnion(a)
+            if !remove && !a.isEmpty { break }
+            misses = a.isEmpty ? misses + 1 : 0
+        }
+        return read ? found : nil
+    }
+
+    /// The playlists in the signed-in website's library side bar (desktop page).
+    static func library(_ site: WebSite) async -> [OnlineCollection] {
+        guard let u = URL(string: site.home.trimmingCharacters(in: .whitespacesAndNewlines)), let h = u.host else { return [] }
+        let url = "https://\(h)/collection/tracks"
+        if !SecureStream.allowed(url) { return [] }
+        let (s, tab) = await leaseTab()
+        defer { s.setDesktop(false); returnTab(tab) }
+        await WebAccount.restoreIfNeeded(site)
+        s.allowHost = site.host; s.setDesktop(true)
+        _ = await s.load(url, timeout: 15)
+        var found: [[String: Any]] = [], same = 0, turns = 0
+        while turns < 30 && !(same >= 5 && found.count > 1) {          // "Liked Songs" shows first, the others later
+            turns += 1
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let raw = await s.evalString("(window.__pu?__pu.library():null)"), let data = raw.data(using: .utf8),
+                  let a = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { s.inject(); continue }
+            same = !a.isEmpty && a.count == found.count ? same + 1 : 0
+            if a.count >= found.count { found = a }
+        }
+        return found.compactMap { o in
+            guard let page = o["url"] as? String, SecureStream.allowed(page), sameSite(hostOf(page), site.host) else { return nil }
+            let art = o["art"] as? String ?? ""
+            return OnlineCollection(id: "webpl:\(site.id):" + WebText.fnv(page), kind: .playlist, title: o["title"] as? String ?? "Playlist", subtitle: site.name,
+                                    artwork: SecureStream.allowed(art) ? art : nil, base: page, rawId: site.id)
+        }
     }
 
     /// After a typed search worked, remember the results page's address as the site's search page: later searches open it directly.
@@ -454,8 +514,18 @@ enum WebEngine {
         return t
     }
 
+    private static var trackCache: [String: [OnlineSong]] = [:]
+    static func clearPlaylistCache() { trackCache = [:] }
+
     static func playlistTracks(_ site: WebSite, _ url: String) async -> [OnlineSong] {
-        if site.isT2 { return [] }
+        if let c = trackCache[url] { return c }
+        var l = await readPlaylist(site, url)
+        if l.isEmpty && site.isT2 && !Task.isCancelled { l = await readPlaylist(site, url) }
+        if !l.isEmpty { trackCache[url] = l }
+        return l
+    }
+
+    private static func readPlaylist(_ site: WebSite, _ url: String) async -> [OnlineSong] {
         guard SecureStream.allowed(url) else { return [] }
         lastPlaylistTitle = ""
         searchGen += 1
@@ -476,7 +546,7 @@ enum WebEngine {
             let st = await s.state()
             switch st?["s"] as? String {
             case nil, "nolib": s.inject()
-            case "idle": s.run("__pu.startPlaylist(\(cfg))")
+            case "idle": if site.isT2 { s.run("__pu.wide()") }; s.run("__pu.startPlaylist(\(cfg))")
             case "done":
                 lastPlaylistTitle = (await s.evalString("document.title")) ?? ""
                 return songs(site, "", nil, st?["items"] as? [[String: Any]])
@@ -662,15 +732,19 @@ enum WebEngine {
         var first = true
         var gestured = false
         var triedAudio = false
-        let end = Date().addingTimeInterval(34)
+        let end = Date().addingTimeInterval(site.isT2 ? 55 : 34)    // desktop players can take half a minute
+        var reloaded = false
+        var blankPolls = 0
         while Date() < end {
             try? await Task.sleep(nanoseconds: 300_000_000)
             if (main && gen != playGen) || Task.isCancelled { return nil }
             let st = await s.state()
             switch st?["s"] as? String {
-            case nil, "nolib": s.inject()
+            case nil, "nolib":
+                s.inject(); blankPolls += 1
+                if blankPolls > 30 && !reloaded { reloaded = true; _ = await s.load(videoPage(ref.url), timeout: 20); first = true }    // still blank: once more
             case "idle":
-                s.run("__pu.startPlay(\(cfg), \(opts(ref, full: first, gesture: gestured, native: native)))")
+                s.run("__pu.startPlay(\(cfg), \(opts(ref, full: first, gesture: gestured, native: native, want: song)))")
                 first = false
             case "done": return Played(src: st?["src"] as? String ?? "")
             case "fail": lastPlayDiag = await s.playDiag(); return nil
@@ -701,8 +775,10 @@ enum WebEngine {
     }
 
     /// Options for the page: on the first try everything we know, after a reload of the page only "find the player".
-    private static func opts(_ r: WebRef, full: Bool, gesture: Bool, native: Bool) -> String {
+    private static func opts(_ r: WebRef, full: Bool, gesture: Bool, native: Bool, want: OnlineSong) -> String {
         var o: [String: Any] = [:]
+        o["want"] = want.title                               // so the site's last-played song isn't mistaken for this one
+        if want.duration > 0 { o["dur"] = want.duration }
         if gesture { o["g"] = true }
         if native { o["r"] = true }          // ask the page for the audio address (the app then plays it itself)
         o["ab"] = OnlinePrefs.adBlock                       // skip adverts before, inside and after the song

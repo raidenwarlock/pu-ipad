@@ -55,7 +55,7 @@ struct TabSwitcherView: View {
                             Spacer()
                             Button { dismiss() } label: {
                                 Image(systemName: "xmark").font(.system(size: 16, weight: .bold)).foregroundStyle(Color.ink)
-                                    .frame(width: 40, height: 40).background(Circle().fill(Color.ink.opacity(0.12)))
+                                    .frame(width: 40, height: 40)
                             }.buttonStyle(SquishStyle())
                         }.padding(.horizontal, 24).padding(.top, top + 12)
                         Spacer(minLength: 0)

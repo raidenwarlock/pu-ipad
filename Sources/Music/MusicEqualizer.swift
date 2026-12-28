@@ -60,7 +60,7 @@ struct EqualizerScreen: View {
             Text(title).font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(on ? Color.black : Color.ink)
                 .padding(.horizontal, 16).padding(.vertical, 9)
-                .background(Capsule().fill(on ? st.accentColor : Color.ink.opacity(0.08)))
+                .background(Capsule().fill(on ? st.accentColor : Color.clear))
         }
         .buttonStyle(SquishStyle())
     }
@@ -71,7 +71,7 @@ struct EqualizerScreen: View {
             chip("Save mix", on: false) { keep(player.eqLevels) }
             Text("Hold to compare").font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.ink)
                 .padding(.horizontal, 16).padding(.vertical, 9)
-                .background(Capsule().fill(held == nil ? Color.ink.opacity(0.08) : st.accentColor))
+                .background(Capsule().fill(held == nil ? Color.clear : st.accentColor))
                 .onLongPressGesture(minimumDuration: 60, maximumDistance: 60, perform: {}) { down in
                     if down { compare() } else { release() }
                 }

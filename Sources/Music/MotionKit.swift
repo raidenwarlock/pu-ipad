@@ -212,7 +212,7 @@ struct RingButton: View {
             }
             .frame(minWidth: working || tick ? 40 : nil, minHeight: 40)
             .padding(.horizontal, working || tick ? 0 : 16)
-            .background(Capsule().fill(Color.ink.opacity(0.14)))
+            .background(Capsule().fill(Color.ink.opacity(working || tick ? 0.08 : 0)))
         }
         .buttonStyle(SquishStyle())
         .disabled(working)

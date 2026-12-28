@@ -438,7 +438,21 @@ enum WebScript {
       seen[key] = 1;
       var imgs = qa(card, 'img').filter(function (im) { return !/avatar|profile|channel|logo/i.test((im.className || '') + (im.id || '') + attr(im, 'alt')); });
       var img = imgs[0] || null;
-      var chan = txt(q1(card, '[class*="channel" i],[class*="artist" i],[class*="author" i],[class*="owner" i],[class*="uploader" i]'));
+  // The channel name: a named element first, else the start of the "Channel \u2022 views \u2022 age" line under the title.
+  function channelOf(card, title) {
+    var named = qa(card, '[class*="channel" i],[class*="artist" i],[class*="author" i],[class*="owner" i],[class*="uploader" i],[class*="byline" i]');
+    for (var i = 0; i < named.length; i++) {
+      var n = txt(named[i]).split(/[\u2022\u00b7]/)[0].trim();   // (an avatar link has no text: go on to the next one)
+      if (n && n !== title) return n;
+    }
+    var lines = qa(card, 'div,span,p');
+    for (var j = 0; j < lines.length; j++) {
+      var m = /^(.{1,80}?)\s*[\u2022\u00b7]\s*[\d.,]+\s*[KMB]?\s*(views?|plays?)/i.exec(txt(lines[j]));
+      if (m && m[1] !== title) return m[1].trim();
+    }
+    return '';
+  }
+      var chan = channelOf(card, title);
       items.push({ title: title, artist: chan.slice(0, 120), art: imgUrl(img, card), page: httpUrl(anchors[0].getAttribute('href')), audio: '',
                    id: '', dur: seconds(txt(card)) });
       els.push(card);
@@ -651,6 +665,27 @@ enum WebScript {
     }
     try { if (box.list && box.list.options) [].forEach.call(box.list.options, function (o) { add(o.value || o.text); }); } catch (e) {}
     if (out.length) return out.slice(0, 10);
+  // Many sites add more results only as you scroll: keep scrolling until nothing new comes (6 s at most).
+  async function loadMore(cfg, first) {
+    // songs played by tapping their row are found by position, so those pages are left as they are
+    if (first.some(function (i) { return !i.page && !i.audio; })) return first;
+    var all = [], seen = {}, idle = 0, end = Date.now() + 6000;
+    function add(list) {
+      var n = 0;
+      list.forEach(function (i) { var k = i.page || i.audio; if (k && !seen[k] && all.length < 60) { seen[k] = 1; all.push(i); n++; } });
+      return n;
+    }
+    add(first);
+    while (Date.now() < end && all.length < 40 && idle < 3) {
+      var last = pu.els && pu.els[pu.els.length - 1];
+      try { if (last && last.scrollIntoView) last.scrollIntoView(); window.scrollTo(0, document.documentElement.scrollHeight); } catch (e) {}
+      await sleep(600);
+      idle = add(extract(cfg)) ? 0 : idle + 1;
+    }
+    try { window.scrollTo(0, 0); } catch (e) {}
+    return all;
+  }
+
     var br = box.getBoundingClientRect();
     // (1) what became visible under the box after typing
     var fresh = qa(document, 'body *').filter(function (e) {
@@ -736,7 +771,9 @@ enum WebScript {
           if (!ok) { job.s = 'fail'; job.err = 'no search box'; return; }
           await sleep(300);
         }
-        job.items = await waitItems(cfg, before, 9000);
+        var first = await waitItems(cfg, before, 9000);
+        job.items = first; job.partial = true;            // the app shows these while the rest loads
+        job.items = await loadMore(cfg, first);
         job.lists = extractLists(); job.url = location.href;
         job.s = 'done';
       } catch (e) { job.s = 'fail'; job.err = String(e); }
@@ -747,7 +784,7 @@ enum WebScript {
   pu.startExtract = function (cfg) {
     var job = { s: 'running' };
     pu.job = job;
-    waitItems(cfg, '', 9000).then(function (items) { job.items = items; job.lists = extractLists(); job.url = location.href; job.s = 'done'; })
+    waitItems(cfg, '', 9000).then(function (first) { job.items = first; job.partial = true; return loadMore(cfg, first); }).then(function (items) { job.items = items; job.lists = extractLists(); job.url = location.href; job.user = pu.user(); job.s = 'done'; })
       .catch(function (e) { job.s = 'fail'; job.err = String(e); });
     return 'ok';
   };
@@ -798,7 +835,7 @@ enum WebScript {
           try { var keep = panel.cloneNode(true); document.body.textContent = ''; document.body.appendChild(keep); } catch (e) {}
           await sleep(200);
         }
-        job.items = await waitItems(cfg, '', 9000);
+        job.items = await loadMore(cfg, await waitItems(cfg, '', 9000));
         job.lists = []; job.url = location.href; job.panel = !!panel; job.s = 'done';
       } catch (e) { job.s = 'fail'; job.err = String(e); }
       try { window.__puQuiet = false; } catch (e) {}
@@ -826,9 +863,87 @@ enum WebScript {
     return JSON.stringify({ url: location.href, media: list, iframes: fr, buttons: qa(document, 'button,[role=button]').length, title: document.title });
   };
 
+  // The search history page: each row is the searched words plus a "Remove" control. Answers with the words found
+  // (remove: presses the control of ONE of them per call, as the page may reload).
+  pu.history = function (terms, remove) {
+    var want = {}, out = [];
+    terms.forEach(function (t) { want[norm(t)] = t; });
+    var isRemove = function (e) { return /^(remove|delete|\u00d7|\u2715)$/i.test(txt(e)) || /remove|delete/i.test(attr(e, 'aria-label')); };
+    var controls = function (root) {       // the innermost visible "Remove" things
+      var l = qa(root, 'a,button,span,div,[role=button],input[type=submit]').filter(function (e) { return isRemove(e) && visible(e) && !hiddenByStyle(e); });
+      return l.filter(function (e) { return !l.some(function (o) { return o !== e && e.contains(o); }); });
+    };
+    if (!controls(document).length) {      // the list shows only while the search box is in use: open it
+      var box = findSearchBox();
+      if (box) { tapEl(box); try { box.focus(); } catch (e) {} }
+      else { var toggle = findToggle(); if (toggle) tapEl(toggle); }
+      return '[]';
+    }
+    var cells = qa(document, 'a,span,div,p,li,td');
+    for (var i = 0; i < cells.length; i++) {
+      var k = norm(txt(cells[i]));
+      if (!k || !want.hasOwnProperty(k) || out.indexOf(want[k]) >= 0) continue;
+      var row = cells[i], btns = [];
+      for (var n = 0; n < 4 && row && !btns.length; n++, row = row.parentElement) btns = controls(row);
+      if (btns.length !== 1) continue;              // never guess between several rows
+      out.push(want[k]);
+      if (remove) { tapEl(btns[0]); break; }
+    }
+    return JSON.stringify(out);
+  };
+
+  // lay the page out at desktop width
+  pu.wide = function () {
+    var m = document.querySelector('meta[name=viewport]');
+    if (!m) { m = document.createElement('meta'); m.name = 'viewport'; (document.head || document.documentElement).appendChild(m); }
+    if (m.getAttribute('content') !== 'width=1280') m.setAttribute('content', 'width=1280');
+  };
+
+  // the playlists listed in the library side bar (which may show covers only)
+  pu.library = function () {
+    pu.wide();
+    var out = [], seen = {};
+    function add(title, path, art) {
+      title = (title || '').trim();
+      var url = new URL(path, location.href).href;
+      if (title && !seen[url]) { seen[url] = 1; out.push({ title: title, url: url, art: art || '' }); }
+    }
+    function pic(e) { var i = e && e.querySelector('img'); return i ? i.src : ''; }
+    if (/^\/collection/.test(location.pathname)) add('Liked Songs', '/collection/tracks', '');
+    qa(document, '[aria-labelledby*="playlist:"],[id*="playlist:"]').forEach(function (e) {
+      var m = /playlist:([A-Za-z0-9_-]+)/.exec(attr(e, 'aria-labelledby') + ' ' + e.id);
+      if (!m) return;
+      var label = document.querySelector('[id^="listrow-title"][id$="playlist:' + m[1] + '"]');
+      var row = e.closest('li,[role=row]') || e;
+      add(txt(label) || (label && label.textContent) || attr(e, 'aria-label'), '/playlist/' + m[1], pic(row));
+    });
+    qa(document, 'a[href*="/playlist/"]').forEach(function (a) {
+      var i = a.querySelector('img');
+      add(txt(a) || attr(a, 'aria-label') || attr(a, 'title') || (i && i.alt), a.getAttribute('href'), pic(a));
+    });
+    return JSON.stringify(out);
+  };
+
   pu.jobState = function () { return JSON.stringify(pu.job || { s: 'idle' }); };
 
   // ------------------------------------------------------------ playing
+  function fire(el, types) {
+    types.forEach(function (t) {
+      try {
+        var C = /^pointer/.test(t) && window.PointerEvent ? PointerEvent : (/^touch/.test(t) ? Event : MouseEvent);
+        el.dispatchEvent(new C(t, { bubbles: true, cancelable: true, view: window }));
+      } catch (e) {}
+    });
+  }
+  function tapEl(el) { fire(el, ['pointerover', 'mouseover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']); return clickEl(el); }
+  function hiddenByStyle(e) {          // display:none / visibility:hidden on the element or above it (a menu that is not open)
+    for (var n = e; n && n.nodeType === 1; n = n.parentElement) {
+      if (n.hasAttribute && n.hasAttribute('hidden')) return true;
+      var cs; try { cs = getComputedStyle(n); } catch (x) { return false; }
+      if (cs.display === 'none') return true;
+    }
+    return false;
+  }
   function clickEl(el) {
     if (!el) return false;
     try { if (el.scrollIntoView) el.scrollIntoView({ block: 'center' }); } catch (e) {}
@@ -851,6 +966,37 @@ enum WebScript {
   }
 
   function isPlaying(m) { return !!m && !m.paused && !m.ended && m.currentTime > 0 && m.readyState >= 2; }
+
+  // What the site's own player says it is playing ('' when it doesn't say).
+  function nowTitle() {
+    try { var md = navigator.mediaSession && navigator.mediaSession.metadata; if (md && md.title) return md.title; } catch (e) {}
+    var e = q1(document, '[data-testid="context-item-info-title"],[data-testid="context-item-link"]');
+    return e ? txt(e) : '';
+  }
+  // true only when something clearly shows that the audio is another song
+  function otherSong(m, opt) {
+    var core = function (t) { return norm(String(t).split(/ - | \(| \[/)[0]); };
+    var now = nowTitle(), want = opt.want || '';
+    if (now && core(now) && core(want)) return norm(now).indexOf(core(want)) < 0 && norm(want).indexOf(core(now)) < 0;
+    return opt.dur > 40 && isFinite(m.duration) && m.duration > 40 && Math.abs(m.duration - opt.dur) > 8;
+  }
+
+  // Type 2: a playlist's big Play button starts its FIRST song, so Play is only pressed on the song's own page.
+  // Anywhere else, the song's name (a link) is clicked, which opens that page.
+  function pressOwn(cfg, opt) {
+    var want = norm(opt.want || '');
+    if (!want) { clickPlay(document, cfg); return; }
+    var head = q1(document, 'main h1') || q1(document, 'h1');
+    var here = head ? norm(head.textContent) : '';
+    if (here ? here === want : /\/(track|song)\//i.test(location.pathname)) {
+      var own = q1(document, '[data-testid="action-bar-row"] [data-testid="play-button"],main [data-testid="play-button"]');
+      // never press it when it already shows "Pause": that would stop the song
+      if (!own) clickPlay(document, cfg); else if (!/pause/i.test(attr(own, 'aria-label'))) tapEl(own);
+      return;
+    }
+    var link = qa(document, 'a[href*="/track/"],a[href*="/song/"]').filter(function (a) { return norm(a.textContent) === want; })[0];
+    if (link) tapEl(link);
+  }
 
   pu.startPlay = function (cfg, opt) {
     var job = { s: 'running' };
@@ -876,18 +1022,31 @@ enum WebScript {
           if (idx < 0) for (var j = 0; j < items.length; j++) if (norm(items[j].title).indexOf(want) >= 0 || want.indexOf(norm(items[j].title)) >= 0) { idx = j; break; }
           if (idx < 0) { job.s = 'fail'; job.err = 'song not found again'; return; }
           var el = pu.els[idx];
-          if (el) { if (!clickPlay(el, cfg)) clickEl(el); }
+          if (el) { if ((cfg.style === 'pages' || cfg.t2)) tapEl(el.__puTitle || q1(el, 'a[href*="/track"],a[href*="/song"]') || el); else if (!clickPlay(el, cfg)) clickEl(el); }
         }
         // 3. wait for a media element, starting it if the page didn't
-        var t0 = Date.now(), hard = t0 + 26000, end = t0 + 14000, clicked = 0, rejects = 0;
+        var slow = (cfg.style === 'pages' || cfg.t2);          // these players can take half a minute to start
+        var t0 = Date.now(), hard = t0 + (slow ? 48000 : 26000), end = t0 + (slow ? 42000 : 14000), clicked = 0, rejects = 0;
         while (Date.now() < end) {
           try { pu.guard(); } catch (e) {}
           // an advert before the song: it is being skipped, give it time instead of calling it "the song"
           if (pu.armed && pu.ad) { end = Math.min(hard, Math.max(end, Date.now() + 6000)); await sleep(200); continue; }
+          var press = function () { if ((cfg.style === 'pages' || cfg.t2)) pressOwn(cfg, opt); else clickPlay(document, cfg); };
           var m = media();
+          // a slow site: while its player is still loading the audio, keep waiting
+          if (m && m.readyState < 3 && !m.error) end = Math.min(hard, Math.max(end, Date.now() + 4000));
           if (m) {
             pu.cur = m;
             // "resolve" mode: the app only wants the address of the audio and plays it itself (so it keeps playing with the screen off)
+            // the site's player may first resume what it played last time: stop that and press this song's Play
+            if ((cfg.style === 'pages' || cfg.t2) && otherSong(m, opt)) {
+              if (!m.paused) { try { m.pause(); } catch (e) {} }
+              if (Date.now() - (pu.retryAt || 0) > 4000) {
+                pu.retryAt = Date.now();
+                pressOwn(cfg, opt);
+              }
+              await sleep(300); continue;
+            }
             var src = m.currentSrc || m.src || '';
             if (opt.r && /^https:/i.test(src)) {
               try { m.muted = true; m.pause(); } catch (e) {}
@@ -913,8 +1072,9 @@ enum WebScript {
             }
           } else {
             var since = Date.now() - t0;
-            if (clicked === 0 && since > 1200) { clicked = 1; clickPlay(document, cfg); }
-            else if (clicked === 1 && since > 5000) { clicked = 2; clickPlay(document, cfg); }
+            if (clicked === 0 && since > 1200) { clicked = 1; press(); }
+            else if (clicked === 1 && since > 5000) { clicked = 2; press(); }
+            else if (clicked === 2 && since > 9000 && (cfg.style === 'pages' || cfg.t2)) { clicked = 3; press(); }
             else if (since > 8000 && opt.a) { job.s = 'fallback'; return; }
           }
           await sleep(300);

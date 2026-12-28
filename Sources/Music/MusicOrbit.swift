@@ -151,7 +151,7 @@ private struct OrbitRing: View, Animatable {
             s.art(cover)
                 .modifier(ArrivalRipple(active: centre, size: cover))
                 .background { if current && playing { FerroFluid(cover: cover) } }
-                .overlay(Circle().stroke(st.bgMode == 1 ? AnyShapeStyle(Color.white.opacity(0.25)) : AnyShapeStyle(.ultraThinMaterial), lineWidth: 4))
+                .overlay(Circle().stroke(st.bgMode == 1 ? AnyShapeStyle(Color.white.opacity(0.25)) : AnyShapeStyle(st.bgMode == 3 ? Color.white : Color.white.opacity(0.25)), lineWidth: 4))
                 .overlay { if sel.on { SelectDot(picked: s.picked()) } }
                 .onTapGesture { if sel.on { s.toggleSel() } else if centre { ui.push(.now) } else { turn(index) } }
             VStack(alignment: .leading, spacing: 2) {
@@ -165,7 +165,7 @@ private struct OrbitRing: View, Animatable {
                 Button(current && playing ? "Pause" : "Play") {
                     if current { onToggle() } else { onPlay(index) }
                 }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(Color.ink)
+                .font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.ink).padding(.horizontal, 16).padding(.vertical, 9).buttonStyle(.plain)
                 s.menu
             }
         }
@@ -175,7 +175,7 @@ private struct OrbitRing: View, Animatable {
             // fades out before it reaches the cover, so no rounded left end shows
             if centre {
                 Capsule().fill(.ultraThinMaterial)
-                    .overlay(Capsule().stroke(.white.opacity(st.bgMode == 1 ? 0 : 0.3), lineWidth: 1.5))
+                    .shadow(color: .black.opacity(st.bgMode == 3 ? 0.1 : 0), radius: 10, y: 3)
                     .mask(LinearGradient(stops: [.init(color: .clear, location: 0.12), .init(color: .black, location: 0.4)], startPoint: .leading, endPoint: .trailing))
             }
         }

@@ -49,13 +49,7 @@ struct OnlineSource: Identifiable, Hashable {
     }
 
     static func all(_ urls: [String]) -> [OnlineSource] {
-        var out: [OnlineSource] = OnlinePrefs.webSites.map { web($0) }          // your own websites come first
-        if OnlinePrefs.enabled("audius") { out.append(audius) }
-        if OnlinePrefs.enabled("archive") { out.append(archive) }
-        if OnlinePrefs.enabled("ccmixter") { out.append(ccmixter) }
-        if OnlinePrefs.enabled("jamendo"), !OnlinePrefs.jamendoId.isEmpty { out.append(jamendo) }
-        if OnlinePrefs.enabled("itunes") { out.append(itunes) }
-        return out + urls.map { make($0) }
+        return OnlinePrefs.webSites.filter { OnlinePrefs.siteOn($0.id) }.map { web($0) } + urls.map { make($0) }
     }
 }
 
@@ -70,8 +64,7 @@ enum OnlinePrefs {
     ]
     static func key(_ id: String) -> String { "music_preset_" + id }
     static func enabled(_ id: String) -> Bool {
-        if let v = UserDefaults.standard.object(forKey: key(id)) as? Bool { return v }
-        return id != "jamendo"
+        false          // the built-in places were removed: only your own sources are searched
     }
     static func set(_ id: String, _ on: Bool) { UserDefaults.standard.set(on, forKey: key(id)) }
     static var jamendoId: String {
@@ -291,17 +284,17 @@ enum OnlineSearch {
     /// With `natural` the order is the best of each source first (the Online tab then puts the final order on it with `Relevance.rank`).
     /// Every source asked at once. Each of your websites opens its own hidden page; at most `WebEngine.maxTabs` are open together and
     /// any more websites wait for a free page (the next batch).
-    static func searchAll(_ sources: [OnlineSource], _ q: String) async -> [[OnlineSong]] {
+    static func searchAll(_ sources: [OnlineSource], _ q: String, onPartial: PartialResults? = nil) async -> [[OnlineSong]] {
         var lists = Array(repeating: [OnlineSong](), count: sources.count)
         await withTaskGroup(of: (Int, [OnlineSong]).self) { g in
-            for (i, s) in sources.enumerated() { g.addTask { (i, await OnlineSearch.searchAny(s, q)) } }
+            for (i, s) in sources.enumerated() { g.addTask { (i, await OnlineSearch.searchAny(s, q, onPartial: onPartial)) } }
             for await (i, r) in g { lists[i] = r }
         }
         return lists
     }
 
-    static func merged(_ chosen: [OnlineSource], _ t: String, natural: Bool = false) async -> (songs: [OnlineSong], hidden: Int) {
-        let lists = await searchAll(chosen, t)
+    static func merged(_ chosen: [OnlineSource], _ t: String, natural: Bool = false, onPartial: PartialResults? = nil) async -> (songs: [OnlineSong], hidden: Int) {
+        let lists = await searchAll(chosen, t, onPartial: onPartial)
         var out: [OnlineSong] = []
         var seen = Set<String>()
         var n = 0
@@ -312,7 +305,8 @@ enum OnlineSearch {
                 if !SecureStream.allowed(l[n].stream) { continue }
                 if !seen.insert(l[n].id).inserted { continue }
                 // the same song from another source: keep the better copy, at the place of the first one
-                if let j = out.firstIndex(where: { sameSong($0, l[n]) }) {
+                // two results from one website are different entries there: keep both
+                if let j = out.firstIndex(where: { !($0.source == l[n].source && l[n].id.hasPrefix("web:")) && sameSong($0, l[n]) }) {
                     if quality(l[n]) > quality(out[j]) { out[j] = l[n] }
                 } else {
                     out.append(l[n])
@@ -320,7 +314,7 @@ enum OnlineSearch {
             }
             n += 1
         }
-        if natural { return (out, hidden) }
+        if natural { return (out.filter { $0.id.hasPrefix("web:") } + out.filter { !$0.id.hasPrefix("web:") }, hidden) }
         // clips that survived (no full copy anywhere) go to the end
         return (out.filter { !$0.isPreview } + out.filter { $0.isPreview }, hidden)
     }
@@ -424,10 +418,10 @@ enum OnlineSearch {
     }
 
     /// Like `search`, but also knows websites (those need the hidden browser).
-    static func searchAny(_ s: OnlineSource, _ q: String) async -> [OnlineSong] {
+    static func searchAny(_ s: OnlineSource, _ q: String, onPartial: PartialResults? = nil) async -> [OnlineSong] {
         guard s.kind == .web else { return await search(s, q) }
         guard let site = OnlinePrefs.webSites.first(where: { "web:" + $0.id == s.id }) else { return [] }
-        return await WebEngine.search(site, q)
+        return await WebEngine.search(site, q, onPartial: onPartial)
     }
 
     static func search(_ s: OnlineSource, _ q: String) async -> [OnlineSong] {
@@ -1831,6 +1825,9 @@ struct MorePage: View {
     @State private var mixesLoading = false
     @State private var suggestions: [String] = []
     @State private var recentSearches = RecentSearches.list
+    @State private var pull = 0
+    @AppStorage("music_show_playlists") private var showPlaylists = true
+    @AppStorage("music_show_recommended") private var showRecommended = true
     @State private var askLink: LinkImport.Link?
     @State private var suggestTask: Task<Void, Never>?
     @ObservedObject private var saved = OnlineDownloads.shared
@@ -1881,7 +1878,7 @@ struct MorePage: View {
             .padding(.horizontal, 16).padding(.top, 8)
 
             if !suggestions.isEmpty && focused { suggestionList }
-            else if !searching && !recentSearches.isEmpty { recentSearchList }
+            else if focused && q.isEmpty && !recentSearches.isEmpty { ScrollView { recentSearchList }.frame(maxHeight: 320) }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1892,7 +1889,8 @@ struct MorePage: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if !searching && (!mixes.isEmpty || mixesLoading) { mixesStrip }
+                    if !searching && showPlaylists && (!mixes.isEmpty || mixesLoading) { mixesStrip }
+                    if !searching && showRecommended { RecommendedRow(pull: pull) }
                     if !searching && !st.onlineRecent.isEmpty { recent(grid: true) }
                     if !searching && !saved.entries.isEmpty { savedShelf }
                     if loading && results.isEmpty {
@@ -1920,6 +1918,10 @@ struct MorePage: View {
                 }
                 .padding(.bottom, 90)
             }
+            .refreshable {
+                pull += 1
+                if searching { run(keepKeyboard: true) } else { await loadMixes(force: true) }
+            }
             .scrollDismissesKeyboard(.interactively)
         }
         .onChange(of: q) { _, v in schedule(v); fetchSuggestions(v) }
@@ -1931,6 +1933,7 @@ struct MorePage: View {
         }
         // signing in or out changes what the site shows: forget what was kept and look again
         .onReceive(NotificationCenter.default.publisher(for: WebAccount.changed)) { _ in
+            WebEngine.clearPlaylistCache()
             results = []; collections = []; searched = false; lastQuery = ""
             ui.onlineCache = ("", [], false, "all")
             if searching { run(keepKeyboard: true) }
@@ -1970,7 +1973,7 @@ struct MorePage: View {
     private var mixesStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("MIXES").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
+                Text("PLAYLISTS").font(.system(size: 12, weight: .semibold)).foregroundStyle(st.accentColor)
                 if mixesLoading { PumaLoader(size: 14) }
                 Spacer()
                 Button { Task { await loadMixes(force: true) } } label: {
@@ -2178,7 +2181,7 @@ struct MorePage: View {
                 Spacer()
                 Button("Clear") { RecentSearches.clear(); recentSearches = [] }.font(.system(size: 12)).foregroundStyle(Color.ink.opacity(0.6))
             }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 4)
-            ForEach(recentSearches.prefix(6), id: \.self) { s in
+            ForEach(recentSearches, id: \.self) { s in
                 HStack(spacing: 10) {
                     Button { q = s; suggestions = []; run() } label: {
                         HStack(spacing: 10) {
@@ -2255,14 +2258,22 @@ struct MorePage: View {
         // your websites are slower (a hidden browser opens them), so the other sources are shown first and yours are added when they answer
         let webs = chosen.filter { $0.kind == .web }
         let rest = chosen.filter { $0.kind != .web }
-        let wantCollections = includes("audius")
+        let wantCollections = false
         let intent = LangSearch.intent(t)
         let wantApple = intent != nil && includes("itunes") && OnlinePrefs.enabled("itunes")
         // "tamil love songs" asks for what is popular in a language: only the other words ("love") are matched against titles
         let scoreQuery = intent?.extra ?? t
         task = Task { @MainActor in
             if !webs.isEmpty { WebEngine.beginSearch() }
-            async let webRes = OnlineSearch.merged(webs, t, natural: true)
+            // what the websites show first is put up right away
+            let early = EarlyResults()
+            func webFirst(_ l: [OnlineSong]) -> [OnlineSong] { l.filter { $0.id.hasPrefix("web:") } + l.filter { !$0.id.hasPrefix("web:") } }
+            async let webRes = OnlineSearch.merged(webs, t, natural: true, onPartial: { part in
+                if Task.isCancelled { return }
+                early.songs = part
+                results = webFirst(part + results.filter { !$0.id.hasPrefix("web:") })
+                loading = false
+            })
             async let extra: [OnlineCollection] = wantCollections ? OnlineSearch.collections(intent.map { "\($0.language) \($0.extra)".trimmingCharacters(in: .whitespaces) } ?? t) : []
             async let langSongs: [OnlineSong] = wantApple ? LangSearch.songs(intent!) : []
             async let langAlbums: [OnlineCollection] = wantApple ? LangSearch.albums(intent!) : []
@@ -2276,7 +2287,7 @@ struct MorePage: View {
             let boosted = Set(ls.map { $0.id })
             let baseCols = albums + cols
             // every source in ONE list, the best answer to what was typed on top
-            results = Relevance.rank(base, scoreQuery, boosted: boosted)
+            results = webFirst(early.songs + Relevance.rank(base, scoreQuery, boosted: boosted))
             hiddenAds = merged.hidden
             collections = baseCols
             var unfinished = false
@@ -2293,7 +2304,7 @@ struct MorePage: View {
                     unfinished = webs.contains { WebEngine.isUnfinished($0.id) }
                 }
                 let all = w.songs + base.filter { b in !w.songs.contains { OnlineSearch.sameSong($0, b) } }
-                results = Relevance.rank(all, scoreQuery, boosted: boosted)
+                results = webFirst(Relevance.rank(all, scoreQuery, boosted: boosted))
                 collections = WebEngine.lastCollections.isEmpty ? baseCols : WebEngine.lastCollections + baseCols      // your playlists first
                 hiddenAds = merged.hidden + w.hidden
             }
@@ -2329,7 +2340,7 @@ struct OnlineCollectionSheet: View {
                     }.padding(16)
                     HStack(spacing: 10) {
                         Button("Play") { online.play(songs, start: 0); dismiss() }.buttonStyle(.borderedProminent).disabled(songs.isEmpty)
-                        Button("Shuffle") { online.play(songs.shuffled(), start: 0); dismiss() }.buttonStyle(.bordered).disabled(songs.isEmpty)
+                        Button("Shuffle") { online.play(songs.shuffled(), start: 0); dismiss() }.buttonStyle(.borderless).disabled(songs.isEmpty)
                         RingButton(title: "Save as playlist") {
                             for s in songs { st.addToOnlinePlaylist(name, s) }
                             ui.toast("Saved as “\(name)”")
@@ -2372,7 +2383,7 @@ struct OnlineDetailScreen: View {
             MusicTopBar(name)
             HStack(spacing: 12) {
                 Button("Play") { online.play(list, start: 0) }.buttonStyle(.borderedProminent).disabled(list.isEmpty)
-                Button("Shuffle") { online.play(list.shuffled(), start: 0) }.buttonStyle(.bordered).disabled(list.isEmpty)
+                Button("Shuffle") { online.play(list.shuffled(), start: 0) }.buttonStyle(.borderless).disabled(list.isEmpty)
                 Spacer()
             }.padding(.horizontal, 16).padding(.vertical, 4)
             if list.isEmpty { EmptyNote("Nothing here yet") }
@@ -2433,22 +2444,7 @@ struct OnlineSourcesPage: View {
             MusicTopBar("Online sources")
             ScrollView {
                 VStack(spacing: 12) {
-                    card("BUILT-IN SOURCES") {
-                        ForEach(OnlinePrefs.presets, id: \.id) { p in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Toggle(p.name, isOn: Binding(get: { OnlinePrefs.enabled(p.id) }, set: { OnlinePrefs.set(p.id, $0); rev += 1 })).tint(st.accentColor)
-                                note(p.note)
-                                if p.id == "jamendo" {
-                                    TextField("Jamendo client ID", text: Binding(get: { OnlinePrefs.jamendoId }, set: { OnlinePrefs.jamendoId = $0; rev += 1 }))
-                                        .textInputAutocapitalization(.never).autocorrectionDisabled().font(.footnote)
-                                        .padding(8).background(RoundedRectangle(cornerRadius: 8).fill(Color.ink.opacity(0.08)))
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-
-                    card("YOUR SOURCES") {
+                    card("CUSTOM SOURCES") {
                         if st.onlineSources.isEmpty { note("None yet.") }
                         ForEach(st.onlineSources, id: \.self) { src in
                             HStack {
@@ -2472,6 +2468,8 @@ struct OnlineSourcesPage: View {
                                         }
                                     }.buttonStyle(.plain)
                                     Spacer()
+                                    Text(w.isT2 ? "Type 2" : "Type 1").font(.caption2).foregroundStyle(Color.ink.opacity(0.6))
+                                    Toggle("", isOn: Binding(get: { OnlinePrefs.siteOn(w.id) }, set: { OnlinePrefs.setSiteOn(w.id, $0); rev += 1 })).labelsHidden()
                                     Button { OnlinePrefs.removeWebSite(w.id); rev += 1 } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)) }
                                 }
                                 WebLoginRow(site: w) { loginSite = w }
@@ -2578,6 +2576,8 @@ struct WebSiteSheet: View {
         editing = e
         self.video = video
         _word = State(initialValue: video ? "video" : "back in black")
+        _type = State(initialValue: e?.type ?? 1)
+        _historyPage = State(initialValue: e?.history ?? "")
         _name = State(initialValue: e?.name ?? "")
         _home = State(initialValue: e?.home ?? "https://")
         _search = State(initialValue: e?.searchUrl ?? "")
@@ -2590,10 +2590,19 @@ struct WebSiteSheet: View {
         _more = State(initialValue: !(e?.item.isEmpty ?? true) || !(e?.title.isEmpty ?? true) || !(e?.link.isEmpty ?? true) || !(e?.play.isEmpty ?? true))
     }
     @State private var word: String
+    @State private var type: Int
+    @State private var historyPage: String
     @State private var note: String?
     @State private var testing = false
 
     private var site: WebSite {
+        var w = built
+        w.type = type == 2 ? 2 : nil
+        let h = historyPage.trimmingCharacters(in: .whitespacesAndNewlines)
+        w.history = h.isEmpty ? nil : h
+        return w
+    }
+    private var built: WebSite {
         let h = home.trimmingCharacters(in: .whitespacesAndNewlines)
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return WebSite(name: n.isEmpty ? (URL(string: h)?.host ?? h) : n, home: h, searchUrl: search.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2615,6 +2624,8 @@ struct WebSiteSheet: View {
                     field("Name (optional)", $name)
                     field("https://mysite.com", $home).keyboardType(.URL)
                     field("Search page, e.g. https://mysite.com/search?q={q}  (optional)", $search).keyboardType(.URL)
+                    field("Search history page (optional)", $historyPage).keyboardType(.URL)
+                    Picker("Site type", selection: $type) { Text("Type 1").tag(1); Text("Type 2").tag(2) }.pickerStyle(.segmented)
                     if !search.isEmpty { Button("Clear the search page") { search = "" } }
                 }
                 Section {

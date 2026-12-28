@@ -54,7 +54,7 @@ enum RecentSearches {
         guard t.count >= 2, t.count <= 80 else { return }
         var l = list.filter { $0.lowercased() != t.lowercased() }
         l.insert(t, at: 0)
-        UserDefaults.standard.set(Array(l.prefix(10)), forKey: key)
+        UserDefaults.standard.set(Array(l.prefix(50)), forKey: key)
     }
     static func remove(_ q: String) { UserDefaults.standard.set(list.filter { $0 != q }, forKey: key) }
     static func clear() { UserDefaults.standard.removeObject(forKey: key) }

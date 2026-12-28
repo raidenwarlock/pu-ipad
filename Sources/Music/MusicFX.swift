@@ -108,6 +108,8 @@ struct ArcMenu: View {
     let tiles: [ArcTile]
     let close: () -> Void
     @State private var open = false
+    @State private var turn: [Double] = [0, 0]            // inner and outer row
+    @State private var grabbed: (row: Int, angle: Double, turn: Double)? = nil
 
     var body: some View {
         GeometryReader { g in
@@ -129,6 +131,18 @@ struct ArcMenu: View {
                 .rotationEffect(.degrees(open ? 0 : -90))
             }
             .frame(width: g.size.width, height: g.size.height, alignment: .topTrailing)
+            .simultaneousGesture(DragGesture(minimumDistance: 10)
+                .onChanged { v in
+                    let corner = CGPoint(x: g.size.width, y: 0)
+                    func angle(_ p: CGPoint) -> Double { Double(atan2(p.y - corner.y, corner.x - p.x)) * 180 / Double.pi }
+                    if grabbed == nil {
+                        let d = hypot(v.startLocation.x - corner.x, v.startLocation.y - corner.y)
+                        let row = d < radius * 0.64 ? 0 : 1
+                        grabbed = (row, angle(v.startLocation), turn[row])
+                    }
+                    if let gr = grabbed { turn[gr.row] = gr.turn + angle(v.location) - gr.angle }
+                }
+                .onEnded { _ in grabbed = nil })
         }
         .onAppear { withAnimation(.spring(response: 0.42, dampingFraction: 0.68)) { open = true } }
     }
@@ -139,7 +153,14 @@ struct ArcMenu: View {
         let count = first ? inner : tiles.count - inner
         let k = first ? i : i - inner
         let from: Double = first ? 10 : 8
-        let angle = from + (90 - 2 * from) * (count == 1 ? 0.5 : Double(k) / Double(count - 1))
+        var angle = from + (90 - 2 * from) * (count == 1 ? 0.5 : Double(k) / Double(count - 1))
+        // turning the row carries its entries round; one that leaves the quarter comes back at the other end
+        if count > 1 {
+            let span = (90 - 2 * from) / Double(count - 1) * Double(count)
+            var rel = (angle - from + turn[first ? 0 : 1]).truncatingRemainder(dividingBy: span)
+            if rel < 0 { rel += span }
+            angle = from + min(rel, 90 - 2 * from)
+        }
         let a = (open ? angle : 0) * Double.pi / 180
         let dist = open ? radius * (first ? 0.47 : 0.82) : 0
         let size: CGFloat = 64

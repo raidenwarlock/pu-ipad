@@ -248,9 +248,17 @@ struct SettingsScreen: View {
                     }
     }
 
+    @State private var historyOpen = false
+    @State private var displayOpen = false
+
     @ViewBuilder private var onlineSection: some View {
                     section("Online")
+                    tap("Search history") { historyOpen = true }
+                    tap("Online display") { displayOpen = true }
                     tap("Online sources") { ui.push(.onlineSources) }
+        Color.clear.frame(height: 0)
+            .sheet(isPresented: $historyOpen) { SearchHistorySheet() }
+            .sheet(isPresented: $displayOpen) { OnlineDisplaySheet() }
     }
 
     @ViewBuilder private var appSection: some View {

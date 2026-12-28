@@ -138,7 +138,7 @@ struct MusicRootView: View {
         }
         .onDisappear { SelectionState.shared.clear() }
         .onReceive(OnlinePlayer.shared.$errorNote) { n in
-            if let n { ui.toast(n, color: .orange); OnlinePlayer.shared.errorNote = nil }
+            if let n { if n.contains("\n") { playProblem = PlayProblem(text: n) } else { ui.toast(n, color: .orange) }; OnlinePlayer.shared.errorNote = nil }
         }
         .onChange(of: lib.songs) { _, _ in rebuild() }
         .onChange(of: player.errorNote) { _, n in
@@ -224,6 +224,7 @@ struct MainScreen: View {
 
     private var pages: [Int] { st.infinity ? [4, 0, 1, 5, 2, 3] : [0, 1, 5, 2, 3] }
     @State private var arcOpen = false
+    @State private var playProblem: PlayProblem?
     @State private var viewPick = false
     private static let titles = ["PLAYLISTS", "SONGS", "ARTISTS", "FOLDERS", "∞", "ONLINE"]
     private var current: Int { pageId ?? startId }
@@ -249,7 +250,7 @@ struct MainScreen: View {
                 }
             }
             if !onInf {
-                if current != 1 { MiniPlayer() }
+                if current != 1 { MiniPlayer() } else { ActionDrawer { MiniPlayer() } }
                 HStack {
                     ForEach([("music.note", MusicScreen.now), ("slider.vertical.3", MusicScreen.eq), ("magnifyingglass", MusicScreen.search), ("list.bullet", MusicScreen.queue), ("gearshape", MusicScreen.settings)], id: \.1) { icon, scr in
                         Spacer()
@@ -263,6 +264,7 @@ struct MainScreen: View {
         .animation(.easeInOut(duration: 0.3), value: onInf)
         .overlay(alignment: .topLeading) { infSwitchButton }
         .overlay { switcherOverlay }
+        .sheet(item: $playProblem) { p in PlaybackProblemSheet(report: p.text) }
         .overlay { if arcOpen { ArcMenu(tiles: arcTiles) { arcOpen = false } } }
         .confirmationDialog("View", isPresented: $viewPick) {
             Button("List") { st.songsOrbit = false; st.songsGrid = false }
@@ -798,7 +800,7 @@ struct ThemeBackdrop: View {
 
     @ViewBuilder private func layer(_ m: Int) -> some View {
         if m == 1 { Color.black.ignoresSafeArea() }
-        else if m == 3 { Color.white.ignoresSafeArea() }
+        else if m == 3 { Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 1).ignoresSafeArea() }
         else if m == 2, let data = st.bgImage, let img = UIImage(data: data) {
             Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped().overlay(Color.black.opacity(0.4)).ignoresSafeArea()
         } else { ArtBackground(song: player.current) }
@@ -844,7 +846,6 @@ struct MiniPlayer: View {
         }
         .foregroundStyle(Color.ink)
         .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color.ink.opacity(0.08)))
         .padding(.horizontal, 14).padding(.bottom, 4)
         .contentShape(Rectangle())
         .onTapGesture { ui.push(.now) }
@@ -861,7 +862,7 @@ struct MiniPlayer: View {
             Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: 20, weight: .bold))
                 .foregroundStyle(Color.ink)
                 .contentTransition(.symbolEffect(.replace)).animation(.snappy, value: playing)
-                .frame(width: 48, height: 48).background(Circle().fill(Color.ink.opacity(0.16)))
+                .frame(width: 48, height: 48)
         }.buttonStyle(SquishStyle())
     }
 }
@@ -1002,6 +1003,8 @@ struct PlaylistsPage: View {
     let songs: [Song]
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var ui: MusicUI
+    @EnvironmentObject var online: OnlinePlayer
+    @State private var webList: OnlineCollection?
     @ObservedObject private var mixed = MixedStore.shared
     @State private var newMixed = false
     @State private var mixedName = ""
@@ -1019,9 +1022,11 @@ struct PlaylistsPage: View {
                         card(n, kind: 4, count: items.count, covers: covers(items, byId), icon: "square.stack", delete: { mixed.delete(n) })
                     }
                 }
+                WebsitePlaylists { webList = $0 }
             }
             .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
         }
+        .sheet(item: $webList) { c in OnlineCollectionSheet(coll: c).environmentObject(st).environmentObject(online).environmentObject(ui) }
         .alert("New playlist", isPresented: $newMixed) {
             TextField("Name", text: $mixedName)
             Button("Cancel", role: .cancel) { mixedName = "" }

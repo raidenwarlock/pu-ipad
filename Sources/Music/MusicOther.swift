@@ -187,14 +187,11 @@ struct SettingsScreen: View {
     @ViewBuilder private var lookSection: some View {
                     section("Look")
                     row("View") {
-                        Picker("", selection: Binding(get: { st.songsOrbit ? 2 : (st.songsGrid ? 1 : 0) },
-                                                      set: { v in st.songsOrbit = v == 2; st.songsGrid = v == 1 })) {
-                            Text("List").tag(0); Text("Grid").tag(1); Text("Orbit").tag(2)
-                        }.labelsHidden()
+                        ChoiceRow(title: "View", labels: ["List", "Grid", "Orbit"], selected: st.songsOrbit ? 2 : (st.songsGrid ? 1 : 0)) { v in st.songsOrbit = v == 2; st.songsGrid = v == 1 }
                     }
                     .modifier(SwipeChoices(choices: choices0))
                     row("Background") {
-                        Picker("", selection: $st.bgMode) { Text("Album art").tag(0); Text("Black").tag(1); Text("Picture").tag(2); Text("White").tag(3) }.labelsHidden()
+                        ChoiceRow(title: "Background", labels: ["Album art", "Black", "Picture", "White"], selected: st.bgMode) { st.bgMode = $0 }
                     }
                     .modifier(SwipeChoices(choices: choices1))
                     if st.bgMode == 2 {
@@ -202,13 +199,7 @@ struct SettingsScreen: View {
                             .onChange(of: photo) { _, p in Task { if let d = try? await p?.loadTransferable(type: Data.self) { st.bgImage = UIImage(data: d)?.preparingThumbnail(of: CGSize(width: 2420, height: 2420))?.jpegData(compressionQuality: 0.85) } } }
                     }
                     row("Theme") {
-                        HStack(spacing: 10) {
-                            ForEach(Array(Accents.all.enumerated()), id: \.offset) { i, a in
-                                Circle().fill(a.1).frame(width: 28, height: 28)
-                                    .overlay(Circle().stroke(.white, lineWidth: st.accent == i ? 2.5 : 0))
-                                    .onTapGesture { st.accent = i }
-                            }
-                        }
+                        ChoiceRow(title: "Theme", labels: Accents.all.map { $0.0 }, selected: st.accent, dots: Accents.all.map { $0.1 }) { st.accent = $0 }
                     }
     }
 
@@ -217,9 +208,7 @@ struct SettingsScreen: View {
                     tap("Equalizer") { ui.push(.eq) }
                     row("Volume swipe, right edge") { Toggle("", isOn: $volumeSwipe).labelsHidden() }
                     row("Fast-forward / rewind") {
-                        Picker("", selection: $st.ffSecs) {
-                            Text("5 s").tag(5); Text("10 s").tag(10); Text("15 s").tag(15); Text("30 s").tag(30)
-                        }.labelsHidden()
+                        ChoiceRow(title: "Fast-forward / rewind", labels: ["5 s", "10 s", "15 s", "30 s"], selected: [5, 10, 15, 30].firstIndex(of: st.ffSecs) ?? -1) { st.ffSecs = [5, 10, 15, 30][$0] }
                     }
                     .modifier(SwipeChoices(choices: choices2))
     }
@@ -228,9 +217,7 @@ struct SettingsScreen: View {
                     section("Library")
                     tap("Choose folders") { sheet = .folders }
                     row("Hide short clips") {
-                        Picker("", selection: $st.minSecs) {
-                            Text("Off").tag(0); Text("15 s").tag(15); Text("30 s").tag(30); Text("60 s").tag(60); Text("120 s").tag(120)
-                        }.labelsHidden()
+                        ChoiceRow(title: "Hide short clips", labels: ["Off", "15 s", "30 s", "60 s", "120 s"], selected: [0, 15, 30, 60, 120].firstIndex(of: st.minSecs) ?? -1) { st.minSecs = [0, 15, 30, 60, 120][$0] }
                     }
                     .modifier(SwipeChoices(choices: choices3))
                     tap("Clean names") { ui.cleanDlg = true }
@@ -264,19 +251,13 @@ struct SettingsScreen: View {
     @ViewBuilder private var appSection: some View {
                     section("App")
                     row("Start screen") {
-                        Picker("", selection: $st.startScreen) {
-                            Text("Playlists").tag(0); Text("Songs").tag(1); Text("Artists").tag(2); Text("Folders").tag(3)
-                            if st.infinity { Text("∞").tag(4) }
-                            Text("Online").tag(5)
-                        }.labelsHidden()
+                        ChoiceRow(title: "Start screen", labels: startChoices.map { $0.0 }, selected: startChoices.firstIndex(where: { $0.1 }) ?? -1) { startChoices[$0].2() }
                     }
                     .modifier(SwipeChoices(choices: startChoices))
                     row("Show the ∞ tab") { Toggle("", isOn: $st.infinity).labelsHidden() }
                     if st.infinity {
                         row("Display names in ∞") {
-                            Picker("", selection: $st.infinityNames) {
-                                ForEach(0..<3, id: \.self) { Text(InfinityNames.labels[$0]).tag($0) }
-                            }.labelsHidden()
+                            ChoiceRow(title: "Names", labels: (0..<3).map { InfinityNames.labels[$0] }, selected: st.infinityNames) { st.infinityNames = $0 }
                         }
                         row("Tiles at once: \(st.infinityDensity)") {
                             Slider(value: Binding(get: { Double(st.infinityDensity) }, set: { st.infinityDensity = Int($0) }), in: 8...36, step: 1).frame(width: 200)
@@ -421,17 +402,24 @@ struct MusicDialogs: View {
 
     var body: some View {
         Color.clear.allowsHitTesting(false)
-            .confirmationDialog("Sort by", isPresented: $ui.sortDlg) {
-                ForEach(Array(["Title A–Z", "Title Z–A", "Artist", "Recently added", "Longest"].enumerated()), id: \.offset) { i, n in
-                    Button((st.sort == i ? "✓ " : "") + n) { st.sort = i }
+            .sheet(isPresented: $ui.sortDlg) {
+                ChoiceSheet(title: "Sort by") {
+                    SlideRadio(labels: ["Title A–Z", "Title Z–A", "Artist", "Recently added", "Longest"], selected: st.sort) { st.sort = $0; ui.sortDlg = false }
                 }
             }
             .sheet(isPresented: $ui.cleanDlg) { CleanNamesSheet() }
-            .confirmationDialog("Sleep timer", isPresented: $ui.sleepDlg) {
-                if let at = player.sleepAt { Button("Stops in \(max(Int(at.timeIntervalSinceNow / 60) + 1, 1)) min — turn off", role: .destructive) { player.setSleep(0) } }
-                else { Button("Off") { player.setSleep(0) } }
-                ForEach([5, 10, 15, 30, 45, 60, 90, 120], id: \.self) { m in
-                    Button("\(m) minutes") { player.setSleep(m); ui.toast("Sleep timer: \(m) min") }
+            .sheet(isPresented: $ui.sleepDlg) {
+                ChoiceSheet(title: "Sleep timer") {
+                    VStack(spacing: 8) {
+                        if let at = player.sleepAt { Text("Stops in \(max(Int(at.timeIntervalSinceNow / 60) + 1, 1)) min") }
+                        SlideRadio(labels: ["Off", "5 min", "10 min", "15 min", "30 min", "45 min", "60 min", "90 min", "120 min"],
+                                   selected: player.sleepAt == nil ? 0 : -1) { i in
+                            let m = [0, 5, 10, 15, 30, 45, 60, 90, 120][i]
+                            player.setSleep(m)
+                            if m > 0 { ui.toast("Sleep timer: \(m) min") }
+                            ui.sleepDlg = false
+                        }
+                    }
                 }
             }
             .sheet(item: $ui.addTo) { song in AddToPlaylistSheet(song: song) }

@@ -41,7 +41,17 @@ final class MixedStore: ObservableObject {
         lists[name] = cur
     }
     func remove(_ name: String, _ id: String) { lists[name] = (lists[name] ?? []).filter { $0.id != id } }
-    func delete(_ name: String) { lists[name] = nil }
+    func delete(_ name: String) { lists[name] = nil; MissingStore.set(name, []) }
+    /// false = the name is empty or already taken.
+    func rename(_ old: String, _ raw: String) -> Bool {
+        let n = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if n == old { return true }
+        if n.isEmpty || n == FAVOURITES || lists[n] != nil { return false }
+        lists[n] = lists[old] ?? []
+        MissingStore.set(n, MissingStore.get(old)); MissingStore.set(old, [])
+        lists[old] = nil
+        return true
+    }
 
     /// There is one kind of playlist now: the offline and online playlists made before are joined into mixed ones (same name: joined into one).
     /// Favourites stays as it is.
@@ -207,6 +217,7 @@ struct MixedDetailScreen: View {
     @EnvironmentObject var st: MusicSettings
     @EnvironmentObject var online: OnlinePlayer
     @EnvironmentObject var player: MusicPlayer
+    @State private var arc = false
 
     /// The entries that can play now (a song deleted from this iPad is left out), each with what the player plays.
     private var rows: [(item: MixedItem, song: OnlineSong, local: Song?)] {
@@ -231,9 +242,9 @@ struct MixedDetailScreen: View {
         let list = rows
         let queue = list.map(\.song)
         return ZStack(alignment: .bottomTrailing) { VStack(spacing: 0) {
-            MusicTopBar(name) { ViewMenu(allowGrid: false) }
+            MusicTopBar(name) { ViewMenu(allowGrid: false); ArcDots { arc = true } }
             HStack { Spacer(); Text("\(list.count) song\(list.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.65)) }.padding(.horizontal, 16).padding(.vertical, 4)
-            if list.isEmpty { EmptyNote("Nothing here yet") }
+            if list.isEmpty && MissingStore.get(name).isEmpty { EmptyNote("Nothing here yet") }
             else if st.songsOrbit {
                 OrbitCore(
                     items: list.map { r in

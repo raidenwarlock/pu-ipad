@@ -515,6 +515,42 @@ enum WebEngine {
     }
 
     private static var trackCache: [String: [OnlineSong]] = [:]
+
+    /// The tracking parts are dropped. A "mix" (list=RD + a video's id) has no page of its own: it opens beside that video.
+    private static func pageFor(_ url: String) -> String {
+        guard let c = URLComponents(string: url), let host = c.host,
+              let list = c.queryItems?.first(where: { $0.name == "list" })?.value else { return url }
+        let base = "https://\(host)"
+        var path = c.path
+        while path.hasSuffix("/") { path.removeLast() }
+        if path == "/playlist" && list.hasPrefix("RD") && list.count == 13 { return "\(base)/watch?v=\(list.dropFirst(2))&list=\(list)" }
+        if let v = c.queryItems?.first(where: { $0.name == "v" })?.value { return "\(base)/watch?v=\(v)&list=\(list)" }
+        return "\(base)\(c.path)?list=\(list)"
+    }
+
+    private static func videoOf(_ s: OnlineSong) -> String {
+        let page = WebRef.parse(s.stream).url
+        return URLComponents(string: page)?.queryItems?.first(where: { $0.name == "v" })?.value ?? page
+    }
+
+    /// A playlist link. A mix panel holds about 25 songs: opening it again at the last one brings up the next ones.
+    static func linkTracks(_ site: WebSite, _ url: String) async -> [OnlineSong] {
+        let mix = url.contains("list=RD")
+        var all: [OnlineSong] = [], seen = Set<String>()         // by video, so overlaps count once
+        var next = pageFor(url), title = ""
+        for round in 0..<5 {
+            let l = await playlistTracks(site, next)
+            if round == 0 { title = lastPlaylistTitle }
+            if Task.isCancelled { break }
+            let before = all.count
+            for s in l where !AdFilter.isAd(s) && seen.insert(videoOf(s)).inserted { all.append(s) }
+            if !mix || all.count == before || all.count >= 50 { break }
+            guard let last = all.last else { break }
+            next = WebRef.parse(last.stream).url
+        }
+        lastPlaylistTitle = title
+        return Array(all.prefix(mix ? 50 : 500))
+    }
     static func clearPlaylistCache() { trackCache = [:] }
 
     static func playlistTracks(_ site: WebSite, _ url: String) async -> [OnlineSong] {
@@ -539,7 +575,7 @@ enum WebEngine {
         s.allowHost = site.host; s.setDesktop(site.isT2)
         _ = await s.load(url, timeout: 15)
         let cfg = site.cfg()
-        let end = Date().addingTimeInterval(22)
+        let end = Date().addingTimeInterval(url.contains("list=") ? 32 : 22)
         while Date() < end {
             try? await Task.sleep(nanoseconds: 300_000_000)
             if gen != searchGen || Task.isCancelled { return [] }
@@ -715,9 +751,26 @@ enum WebEngine {
         return (found, headers)
     }
 
+    private static func findTrack(_ s: Session, _ site: WebSite, _ song: OnlineSong) async -> String? {
+        guard let host = URL(string: site.home.trimmingCharacters(in: .whitespaces))?.host else { return nil }
+        let artist = (song.artist.components(separatedBy: CharacterSet(charactersIn: "|,&")).first ?? "").trimmingCharacters(in: .whitespaces)
+        let q = "\(song.title) \(artist)".trimmingCharacters(in: .whitespaces)
+        guard let words = q.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
+        _ = await s.load("https://\(host)/search/\(words)/tracks", timeout: 12)
+        let args = WebText.json(["t": song.title, "a": artist])
+        let end = Date().addingTimeInterval(12)
+        while Date() < end {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if Task.isCancelled { return nil }
+            guard let link = await s.evalString("(window.__pu?__pu.trackLink((\(args)).t,(\(args)).a):null)") else { s.inject(); continue }
+            if !link.isEmpty && SecureStream.allowed(link) && sameSite(URL(string: link)?.host?.lowercased() ?? "", site.host) { return link }
+        }
+        return nil
+    }
+
     private static func playCore(_ song: OnlineSong, native: Bool, spare: Session?) async -> Played? {
         guard let site = siteFor(song) else { return nil }
-        let ref = WebRef.parse(song.stream)
+        var ref = WebRef.parse(song.stream)
         guard SecureStream.allowed(ref.url) else { return nil }
         if isAudioFile(ref.url) { return Played(src: ref.url) }          // already a direct audio link: no page needed
         let main = spare == nil
@@ -727,6 +780,9 @@ enum WebEngine {
         await WebAccount.restoreIfNeeded(site)
         await refreshRules(s, playing: true)
         s.allowHost = site.host; s.setDesktop(site.isT2)
+        // Type 2: tapping search rows is unreliable, so first find the song's own /track/ page and play it there
+        if site.isT2 && ref.title != nil, let found = await findTrack(s, site, song) { ref = WebRef(url: found) }
+        if main && gen != playGen { return nil }
         _ = await s.load(videoPage(ref.url), timeout: 20)
         let cfg = site.cfg()
         var first = true

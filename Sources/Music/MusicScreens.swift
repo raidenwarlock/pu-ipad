@@ -592,11 +592,8 @@ struct InfinitySearch: View {
         VStack(spacing: 0) {
             HStack {
                 Button { focused = false; task?.cancel(); onClose() } label: { Image(systemName: "chevron.left").font(.title3).frame(width: 44, height: 44) }
-                TextField(onlineMode ? "Search your songs and the internet" : "Search songs, artists, albums", text: $q)
-                    .focused($focused).textFieldStyle(.plain).padding(10)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.ink.opacity(0.08)))
-                    .padding(.trailing, 12)
+                MorphSearchField(hint: onlineMode ? "Search your songs and the internet" : "Search songs, artists, albums", text: $q)
+                    .padding(.horizontal, 16)
                 if onlineMode { Image(systemName: "globe").foregroundStyle(st.accentColor).padding(.trailing, 14) }
             }
             .foregroundStyle(Color.ink)
@@ -916,6 +913,7 @@ struct SongTile: View {
         VStack(alignment: .leading, spacing: 6) {
             Color.clear.aspectRatio(1, contentMode: .fit)
                 .overlay { GeometryReader { g in Thumb(song: song, size: g.size.width, px: 400, corner: 14) } }
+                .overlay(alignment: .bottom) { if player.current?.id == song.id && !OnlinePlayer.shared.active { CoverSnail().clipShape(RoundedRectangle(cornerRadius: 10)) } }
                 .overlay(alignment: .topLeading) { if sel.on { SelectDot(picked: sel.has(song)).padding(6) } }
                 .clipShape(RoundCornerShape14())
             HStack(alignment: .top, spacing: 0) {
@@ -948,6 +946,7 @@ struct SongRow: View {
         HStack(spacing: 12) {
             if sel.on { SelectDot(picked: sel.has(song)) }
             Thumb(song: song, size: 56, px: 128)
+                .overlay(alignment: .bottom) { if player.current?.id == song.id && !OnlinePlayer.shared.active { CoverSnail().clipShape(RoundedRectangle(cornerRadius: 8)) } }
             RowText(title: song.title, sub: song.artist, hot: player.current?.id == song.id)
             Spacer()
             SongMenu(song: song, playlist: playlist)
@@ -1008,12 +1007,16 @@ struct PlaylistsPage: View {
     @ObservedObject private var mixed = MixedStore.shared
     @State private var newMixed = false
     @State private var mixedName = ""
+    @State private var renaming: String? = nil
+    @State private var renameText = ""
+    @State private var merging = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16, alignment: .top)], spacing: 22) {
                     newCard
+                    mergeCard
                     let byId = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                     let fav = (st.playlists[FAVOURITES] ?? []).compactMap { byId[$0] }
                     card(FAVOURITES, kind: 2, count: fav.count, covers: fav.prefix(4).map { .local($0) }, icon: "heart.fill", delete: nil)
@@ -1027,6 +1030,12 @@ struct PlaylistsPage: View {
             .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
         }
         .sheet(item: $webList) { c in OnlineCollectionSheet(coll: c).environmentObject(st).environmentObject(online).environmentObject(ui) }
+        .sheet(isPresented: $merging) { MergeSheet(songs: songs).environmentObject(ui) }
+        .alert("Rename playlist", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $renameText)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") { if let old = renaming, !mixed.rename(old, renameText) { ui.toast("That name is empty or already used") } }
+        }
         .alert("New playlist", isPresented: $newMixed) {
             TextField("Name", text: $mixedName)
             Button("Cancel", role: .cancel) { mixedName = "" }
@@ -1067,6 +1076,19 @@ struct PlaylistsPage: View {
         .onTapGesture { newMixed = true }
     }
 
+    private var mergeCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.ink.opacity(0.07))
+                Image(systemName: "arrow.triangle.merge").font(.system(size: 34, weight: .light)).foregroundStyle(st.accentColor)
+            }.aspectRatio(1, contentMode: .fit)
+            Text("Merge playlists").font(.system(size: 15, weight: .semibold)).foregroundStyle(st.accentColor).lineLimit(1)
+            Text(" ").font(.system(size: 13))
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { merging = true }
+    }
+
     private func card(_ n: String, kind: Int, count: Int, covers cv: [Cov], icon: String, delete: (() -> Void)?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             GeometryReader { g in
@@ -1090,12 +1112,27 @@ struct PlaylistsPage: View {
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
             }
             .aspectRatio(1, contentMode: .fit)
-            Text(n).font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.ink).lineLimit(1)
-            Text("\(count) song\(count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.55))
+            HStack(spacing: 4) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(n).font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.ink).lineLimit(1)
+                    Text("\(count) song\(count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(Color.ink.opacity(0.55))
+                }
+                Spacer(minLength: 0)
+                if delete != nil {
+                    RowMenu(actions: [
+                        PillAction(id: "Rename", icon: "pencil") { renameText = n; renaming = n },
+                        PillAction(id: "Delete", icon: "trash", tint: .red) { delete?() },
+                    ], side: 40)
+                }
+            }
+            .stretchable(lead: 0)
         }
         .contentShape(Rectangle())
         .onTapGesture { ui.push(.detail(kind: kind, key: n)) }
-        .contextMenu { if let delete { Button("Delete playlist", role: .destructive, action: delete) } }
+        .contextMenu { if let delete {
+            Button("Rename") { renameText = n; renaming = n }
+            Button("Delete playlist", role: .destructive, action: delete)
+        } }
     }
 
     /// Every playlist: songs from this iPad and from online in one list.
@@ -1120,7 +1157,7 @@ struct PlaylistsPage: View {
         }
     }
 
-    private var online: some View {
+    private var onlineBlock: some View {
         block("ONLINE PLAYLISTS", new: { ui.newOnlinePlaylistFor = .init(song: nil) }) {
             ForEach(st.onlinePlaylists.keys.sorted(), id: \.self) { n in
                 row(n, icon: "globe", count: st.onlinePlaylists[n]?.count ?? 0, kind: 3, delete: { st.deleteOnlinePlaylist(n) })

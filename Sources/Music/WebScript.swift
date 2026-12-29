@@ -814,6 +814,40 @@ enum WebScript {
     });
     return best;
   }
+  // A mix or playlist beside a video: only links carrying ITS list id count, never the suggested videos. The panel
+  // opens from the "Next: ... / Mix - ..." bar, which shows up once the first video plays (here: without sound).
+  async function mixItems(listId) {
+    var mine = function () {
+      return fromWatchLinks(true).items.filter(function (x) { try { return new URL(x.page).searchParams.get('list') === listId; } catch (e) { return false; } });
+    };
+    var all = [], seen = {}, idle = 0, opened = 0, video = null;
+    var end = Date.now() + 22000;
+    while (Date.now() < end && all.length < 100) {
+      var n = 0;
+      mine().forEach(function (x) { var k = vkey(x.page); if (!seen[k]) { seen[k] = 1; all.push(x); n++; } });
+      idle = n ? 0 : idle + 1;
+      if (all.length >= 3 && idle >= 5) break;
+      if (all.length < 3) {
+        video = document.querySelector('video');
+        if (video && video.paused) { try { video.muted = true; var p = video.play(); if (p) p.catch(function () {}); } catch (e) {} }
+        if (Date.now() - opened > 3500) {
+          var bars = qa(document, 'span,div,button,a,[role=button]').filter(function (e) {
+            var t = txt(e); return t.length < 300 && /(^|\s)(next:|mix\s*[-\u2013])/i.test(t) && !hiddenByStyle(e);
+          });
+          var bar = bars.filter(function (e) { return /next:/i.test(txt(e)); }).pop() || bars.pop() || findPlaylistButton();
+          if (bar) { tapEl(bar); opened = Date.now(); }
+        }
+      } else {
+        // scroll the panel so the rest of the list loads
+        var links = qa(document, 'a[href*="list=' + listId.replace(/[^\w-]/g, '') + '"]');
+        if (links.length) { try { links[links.length - 1].scrollIntoView(); } catch (e) {} }
+      }
+      await sleep(600);
+    }
+    if (video) { try { video.pause(); } catch (e) {} }
+    return all;
+  }
+
   pu.startPlaylist = function (cfg) {
     var job = { s: 'running' };
     pu.job = job;
@@ -821,6 +855,10 @@ enum WebScript {
     (async function () {
       try {
         await sleep(900);
+        var listId = new URL(location.href).searchParams.get('list');
+        if (listId) {
+          job.items = await mixItems(listId); job.lists = []; job.user = pu.user(); job.s = 'done'; return;
+        }
         qa(document, 'audio,video').forEach(function (m) { try { m.muted = true; m.pause(); } catch (e) {} });
         var panel = panelOf$(), used = [];
         if (!panel && /watch|[?&]list=/i.test(location.href)) {
@@ -983,15 +1021,29 @@ enum WebScript {
 
   // Type 2: a playlist's big Play button starts its FIRST song, so Play is only pressed on the song's own page.
   // Anywhere else, the song's name (a link) is clicked, which opens that page.
+  // the song's /track/ link in a search list
+  pu.trackLink = function (want, artist) {
+    pu.wide();
+    var core = function (t) { return norm(String(t).split(/ - | \(| \[/)[0]); };
+    var links = qa(document, 'a[href*="/track/"]');
+    var hit = links.filter(function (a) { return norm(a.textContent) === norm(want); })[0] || links.filter(function (a) {
+      var row = a.closest('[role=row],li,[data-testid="tracklist-row"]') || a.parentElement.parentElement;
+      return core(a.textContent) === core(want) && norm(row.textContent).indexOf(norm(artist)) >= 0;
+    })[0];
+    return hit ? hit.href : '';
+  };
+
   function pressOwn(cfg, opt) {
     var want = norm(opt.want || '');
     if (!want) { clickPlay(document, cfg); return; }
     var head = q1(document, 'main h1') || q1(document, 'h1');
     var here = head ? norm(head.textContent) : '';
-    if (here ? here === want : /\/(track|song)\//i.test(location.pathname)) {
+    var base = function (t) { return t.split(/ - | \(| \[/)[0]; };      // a small difference in the title is fine
+    if (here ? here === want || base(norm(head.textContent)) === base(want) : /\/(track|song)\//i.test(location.pathname)) {
       var own = q1(document, '[data-testid="action-bar-row"] [data-testid="play-button"],main [data-testid="play-button"]');
       // never press it when it already shows "Pause": that would stop the song
       if (!own) clickPlay(document, cfg); else if (!/pause/i.test(attr(own, 'aria-label'))) tapEl(own);
+      if (!pu.pressedAt) pu.pressedAt = Date.now();
       return;
     }
     var link = qa(document, 'a[href*="/track/"],a[href*="/song/"]').filter(function (a) { return norm(a.textContent) === want; })[0];
@@ -999,6 +1051,7 @@ enum WebScript {
   }
 
   pu.startPlay = function (cfg, opt) {
+    pu.pressedAt = 0;
     var job = { s: 'running' };
     pu.job = job;
     opt = opt || {};
@@ -1038,6 +1091,11 @@ enum WebScript {
           if (m) {
             pu.cur = m;
             // "resolve" mode: the app only wants the address of the audio and plays it itself (so it keeps playing with the screen off)
+            // on a song's page nothing counts until ITS Play was pressed: anything already sounding is the previous song
+            if ((cfg.style === 'pages' || cfg.t2) && /\/track\//i.test(location.pathname) && (!pu.pressedAt || Date.now() - pu.pressedAt < 1500)) {
+              if (!pu.pressedAt) { try { m.pause(); } catch (e) {} pressOwn(cfg, opt); }
+              await sleep(300); continue;
+            }
             // the site's player may first resume what it played last time: stop that and press this song's Play
             if ((cfg.style === 'pages' || cfg.t2) && otherSong(m, opt)) {
               if (!m.paused) { try { m.pause(); } catch (e) {} }

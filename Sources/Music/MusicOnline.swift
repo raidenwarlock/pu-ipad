@@ -537,7 +537,7 @@ enum OnlineSearch {
         if c.id.hasPrefix("webpl:") {                                   // a playlist of one of your websites
             guard let site = OnlinePrefs.webSites.first(where: { $0.id == c.rawId }) else { return [] }
             if let hit = PlaylistCache.get(c.id) { return hit }              // opened a moment ago: no reload
-            let l = await WebEngine.playlistTracks(site, c.base)
+            let l = await WebEngine.linkTracks(site, c.base)
             PlaylistCache.put(c.id, l)
             return l
         }
@@ -1826,6 +1826,7 @@ struct MorePage: View {
     @State private var suggestions: [String] = []
     @State private var recentSearches = RecentSearches.list
     @State private var pull = 0
+    @StateObject private var bulk = BulkSearch()
     @AppStorage("music_show_playlists") private var showPlaylists = true
     @AppStorage("music_show_recommended") private var showRecommended = true
     @State private var askLink: LinkImport.Link?
@@ -1859,7 +1860,7 @@ struct MorePage: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Color.ink.opacity(0.5))
-                TextField("Search songs online", text: $q)
+                TextField("Search, or paste a list of songs", text: $q, axis: .vertical).lineLimit(1...4)
                     .focused($focused).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.search).onSubmit { suggestions = []; run() }
                 if q.isEmpty, UIPasteboard.general.hasStrings {
@@ -1923,8 +1924,10 @@ struct MorePage: View {
                 if searching { run(keepKeyboard: true) } else { await loadMixes(force: true) }
             }
             .scrollDismissesKeyboard(.interactively)
+            .opacity(bulk.lines.isEmpty ? 1 : 0).allowsHitTesting(bulk.lines.isEmpty)
+            .overlay { if !bulk.lines.isEmpty { ScrollView { BulkList(bulk: bulk) } } }
         }
-        .onChange(of: q) { _, v in schedule(v); fetchSuggestions(v) }
+        .onChange(of: q) { _, v in typed(v) }
         // the pager builds this page early: load websites only once it is really on screen
         .task(id: ui.mainPage == 5) {
             guard ui.mainPage == 5 else { return }
@@ -2224,7 +2227,25 @@ struct MorePage: View {
         }
     }
 
+    /// What the box holds now: several lines = a list of songs to look up.
+    private func typed(_ v: String) {
+        if !v.contains("\n") {
+            bulk.stop(); schedule(v); fetchSuggestions(v)
+            return
+        }
+        var wanted: [String] = []
+        for l in v.components(separatedBy: "\n").map({ $0.trimmingCharacters(in: .whitespaces) }) where !l.isEmpty && !wanted.contains(l) { wanted.append(l) }
+        if wanted.count < 2 {                  // the Return key on a single line
+            q = wanted.first ?? ""
+            if !q.isEmpty { suggestions = []; run() }
+            return
+        }
+        task?.cancel(); suggestions = []; results = []; collections = []; searched = false; loading = false; lastQuery = ""; focused = false
+        bulk.start(OnlineSource.all(st.onlineSources), Array(wanted.prefix(50)))
+    }
+
     private func run(keepKeyboard: Bool = false, webToo: Bool = true) {
+        if q.contains("\n") { return }
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines)
         task?.cancel()
         guard !t.isEmpty else { results = []; collections = []; searched = false; loading = false; lastQuery = ""; return }
@@ -2325,6 +2346,7 @@ struct OnlineCollectionSheet: View {
     @State private var loading = true
     @State private var shownTitle = ""
     private var name: String { shownTitle.isEmpty ? coll.title : shownTitle }
+    @State private var finding = false
 
     var body: some View {
         NavigationStack {
@@ -2358,7 +2380,11 @@ struct OnlineCollectionSheet: View {
             }
             .background(Color.black.ignoresSafeArea())
             .navigationTitle(coll.kind == .artist ? "Artist" : (coll.kind == .album ? "Album" : "Playlist")).navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Find on…") { finding = true }.disabled(songs.isEmpty || coll.kind != .playlist) }
+            }
+            .sheet(isPresented: $finding) { FindSheet(name: name, songs: songs.map { Wanted(title: $0.title, artist: $0.artist) }).environmentObject(st) }
             .task {
                 songs = await OnlineSearch.tracks(of: coll)
                 loading = false
@@ -2472,6 +2498,7 @@ struct OnlineSourcesPage: View {
                                     Toggle("", isOn: Binding(get: { OnlinePrefs.siteOn(w.id) }, set: { OnlinePrefs.setSiteOn(w.id, $0); rev += 1 })).labelsHidden()
                                     Button { OnlinePrefs.removeWebSite(w.id); rev += 1 } label: { Image(systemName: "xmark").foregroundStyle(Color.ink.opacity(0.6)) }
                                 }
+                                GlassPlaque(title: w.name, address: w.home)
                                 WebLoginRow(site: w) { loginSite = w }
                                 SiteHealthRow(site: w)
                             }
@@ -2625,7 +2652,7 @@ struct WebSiteSheet: View {
                     field("https://mysite.com", $home).keyboardType(.URL)
                     field("Search page, e.g. https://mysite.com/search?q={q}  (optional)", $search).keyboardType(.URL)
                     field("Search history page (optional)", $historyPage).keyboardType(.URL)
-                    Picker("Site type", selection: $type) { Text("Type 1").tag(1); Text("Type 2").tag(2) }.pickerStyle(.segmented)
+                    SlideRadio(labels: ["Type 1", "Type 2"], selected: type == 2 ? 1 : 0) { type = $0 + 1 }
                     if !search.isEmpty { Button("Clear the search page") { search = "" } }
                 }
                 Section {

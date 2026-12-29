@@ -158,6 +158,7 @@ private struct OrbitRing: View, Animatable {
                 Group { if centre { MarqueeText(text: s.title) } else { Text(s.title) } }
                     .font(.system(size: 19, weight: .semibold)).foregroundStyle(tint)
                 Text(s.artist).font(.system(size: 15)).foregroundStyle(Color.ink.opacity(0.55))
+                if centre && current { PlayingSnail(online: OnlinePlayer.shared.active) }
             }
             .lineLimit(1)
             Spacer(minLength: 0)
